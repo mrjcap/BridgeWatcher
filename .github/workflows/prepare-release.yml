@@ -141,19 +141,17 @@ jobs:
           if ($heading -cnotmatch "^## \[$escaped\](?:\s.*)?$" -or [string]::IsNullOrWhiteSpace($body)) {
             throw "Extracted release notes for v$env:NEXT_VERSION are invalid."
           }
-          $prBody = @(
-            "## Summary"
-            ""
-            "- Promote ``## [Unreleased]`` entries in ``CHANGELOG.md`` to ``## [$env:NEXT_VERSION]``."
-            "- Bump ``BridgeWatcher/BridgeWatcher.psd1`` to ``$env:NEXT_VERSION``."
-            "- Sync generated ``docs/cmdlets/*.md``."
-            ""
-            "Merging this PR into ``main`` automatically triggers ``Release Orchestrator`` to tag ``v$env:NEXT_VERSION``, create the Greek GitHub Release, publish to PowerShell Gallery, and build/E2E-test/push the Docker image."
-            ""
-            "## Release Notes Preview"
-            ""
+          $bt = [char]96
+          $nl = [Environment]::NewLine
+          $prBody = (
+            '## Summary' + $nl + $nl +
+            "- Promote ${bt}## [Unreleased]${bt} entries in ${bt}CHANGELOG.md${bt} to ${bt}## [$env:NEXT_VERSION]${bt}." + $nl +
+            "- Bump ${bt}BridgeWatcher/BridgeWatcher.psd1${bt} to ${bt}$env:NEXT_VERSION${bt}." + $nl +
+            "- Sync generated ${bt}docs/cmdlets/*.md${bt}." + $nl + $nl +
+            "Merging this PR into ${bt}main${bt} automatically triggers ${bt}Release Orchestrator${bt} to tag ${bt}v$env:NEXT_VERSION${bt}, create the Greek GitHub Release, publish to PowerShell Gallery, and build/E2E-test/push the Docker image." + $nl + $nl +
+            '## Release Notes Preview' + $nl + $nl +
             $notes
-          ) -join "`n"
+          )
           Set-Content -LiteralPath '/tmp/release-pr-body.md' -Value $prBody -Encoding utf8
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $prBody
 
