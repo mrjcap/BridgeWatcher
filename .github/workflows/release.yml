@@ -58,18 +58,28 @@ jobs:
         run: |
           echo " Validating release conditions..."
 
+          deny_release() {
+            local summary="$1"
+            echo "can_proceed=false" >> "$GITHUB_OUTPUT"
+            echo "summary=${summary}" >> "$GITHUB_OUTPUT"
+          }
+
+          allow_release() {
+            local summary="$1"
+            echo "can_proceed=true" >> "$GITHUB_OUTPUT"
+            echo "summary=${summary}" >> "$GITHUB_OUTPUT"
+          }
+
           if ! git diff --quiet; then
             echo " Uncommitted changes detected"
-            echo "can_proceed=false" >> $GITHUB_OUTPUT
-            echo "summary=Uncommitted changes detected" >> $GITHUB_OUTPUT
+            deny_release "Uncommitted changes detected"
             exit 1
           fi
 
           CURRENT_BRANCH=$(git branch --show-current)
           if [[ "$CURRENT_BRANCH" != "main" && "$CURRENT_BRANCH" != "master" ]]; then
             echo " Release must be run from main/master branch (current: $CURRENT_BRANCH)"
-            echo "can_proceed=false" >> $GITHUB_OUTPUT
-            echo "summary=Not on main branch" >> $GITHUB_OUTPUT
+            deny_release "Not on main branch"
             exit 1
           fi
 
@@ -77,25 +87,21 @@ jobs:
             MANIFEST_VERSION=$(grep -E "^\s*ModuleVersion\s*=" BridgeWatcher/BridgeWatcher.psd1 | head -n 1 | tr -d '\r' | sed -E "s/.*=[[:space:]]*['\"]([^'\"]+)['\"].*/\1/")
             if [[ -z "$MANIFEST_VERSION" ]]; then
               echo " Could not read ModuleVersion from BridgeWatcher.psd1"
-              echo "can_proceed=false" >> $GITHUB_OUTPUT
-              echo "summary=Missing ModuleVersion" >> $GITHUB_OUTPUT
+              deny_release "Missing ModuleVersion"
               exit 0
             fi
             if git rev-parse -q --verify "refs/tags/v${MANIFEST_VERSION}" >/dev/null 2>&1; then
               echo " Tag v${MANIFEST_VERSION} already exists; skipping automatic release."
-              echo "can_proceed=false" >> $GITHUB_OUTPUT
-              echo "summary=Tag v${MANIFEST_VERSION} already exists" >> $GITHUB_OUTPUT
+              deny_release "Tag v${MANIFEST_VERSION} already exists"
               exit 0
             fi
             if ! grep -qF "## [${MANIFEST_VERSION}]" CHANGELOG.md 2>/dev/null; then
               echo " No curated CHANGELOG.md section found for [${MANIFEST_VERSION}]; skipping automatic release."
-              echo "can_proceed=false" >> $GITHUB_OUTPUT
-              echo "summary=No changelog entry for v${MANIFEST_VERSION}" >> $GITHUB_OUTPUT
+              deny_release "No changelog entry for v${MANIFEST_VERSION}"
               exit 0
             fi
             echo " Prepared release v${MANIFEST_VERSION} detected on main"
-            echo "can_proceed=true" >> $GITHUB_OUTPUT
-            echo "summary=Prepared release v${MANIFEST_VERSION} ready" >> $GITHUB_OUTPUT
+            allow_release "Prepared release v${MANIFEST_VERSION} ready"
             exit 0
           fi
 
@@ -103,15 +109,13 @@ jobs:
             COMMITS_SINCE_LAST_TAG=$(git rev-list --count $(git describe --tags --abbrev=0 2>/dev/null || echo "HEAD~10")..HEAD 2>/dev/null || echo "10")
             if [[ "$COMMITS_SINCE_LAST_TAG" -lt "1" ]]; then
               echo " No new commits since last release"
-              echo "can_proceed=false" >> $GITHUB_OUTPUT
-              echo "summary=No new commits since last release" >> $GITHUB_OUTPUT
+              deny_release "No new commits since last release"
               exit 1
             fi
           fi
 
           echo " Pre-release validation passed"
-          echo "can_proceed=true" >> $GITHUB_OUTPUT
-          echo "summary=All validations passed" >> $GITHUB_OUTPUT
+          allow_release "All validations passed"
   ci:
     name: PowerShell CI
     needs: [pre-release]
