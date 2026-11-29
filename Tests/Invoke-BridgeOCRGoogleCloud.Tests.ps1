@@ -94,14 +94,15 @@ Describe -Name 'Invoke-BridgeOCRGoogleCloud' -Fixture {
         $parsedBody.requests[0].image.content | Should -Be -ExpectedValue $expectedBase64
     }
 
-    It -Name 'Εκκαθαρίζει τη cache όταν το πλήθος φτάσει τα 4 αντικείμενα πριν την εισαγωγή νέου' -Test {
+    It -Name 'Evicts only the oldest cached image when the cache exceeds 4 entries so recent entries remain cached' -Test {
         $script:BridgeImageBytesByUrl.Clear()
+        $script:BridgeImageCacheOrder.Clear()
         Mock -CommandName Get-BridgeImageBuffer -MockWith {
             return [byte[]]@(1, 2, 3, 4)
         }
 
-        foreach ($idx in 1..4) {
-            $null = Get-BridgeStatusObject -Configuration $script:Config -Location 'isthmia' `
+        $created = foreach ($idx in 1..4) {
+            Get-BridgeStatusObject -Configuration $script:Config -Location 'isthmia' `
                 -Status $script:Config.Statuses.ClosedWithSchedule -Timestamp '2025-04-10T13:00:00Z' `
                 -ImageSrc "schedule-$idx.php"
         }
@@ -111,7 +112,9 @@ Describe -Name 'Invoke-BridgeOCRGoogleCloud' -Fixture {
             -Status $script:Config.Statuses.ClosedWithSchedule -Timestamp '2025-04-10T13:00:00Z' `
             -ImageSrc 'schedule-5.php'
 
-        $script:BridgeImageBytesByUrl.Count | Should -Be -ExpectedValue 1
+        $script:BridgeImageBytesByUrl.Count | Should -Be -ExpectedValue 4
+        $script:BridgeImageBytesByUrl.ContainsKey($created[0].ImageUrl) | Should -BeFalse
+        $script:BridgeImageBytesByUrl.ContainsKey($created[3].ImageUrl) | Should -BeTrue
         $script:BridgeImageBytesByUrl.ContainsKey($fifth.ImageUrl) | Should -BeTrue
     }
 

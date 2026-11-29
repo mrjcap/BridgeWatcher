@@ -33,8 +33,13 @@ function Get-BridgeImage {
     $bridgePattern = if ($Location -eq 'poseidonia') { 'Ποσειδων[ιίΙΊ]α' } else { 'Ισθμ[ιίΙΊ]α' }
 
     $blocks = [regex]::Split($HtmlContent, '(?i)<div[^>]+class=["''][^"'']*panel-primary[^"'']*["''][^>]*>')
+    $panelBlocks = @($blocks | Select-Object -Skip 1)
 
-    $block = $blocks | Where-Object -FilterScript { $_ -match "(?i)$bridgePattern" }
+    $headingPattern = "(?is)<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?$bridgePattern(?:(?!</?h[1-6]\b).)*?</h\1\s*>"
+    $block = $panelBlocks | Where-Object -FilterScript { $_ -match $headingPattern } | Select-Object -First 1
+    if (-not $block) {
+        $block = $panelBlocks | Where-Object -FilterScript { $_ -notmatch '(?i)<h[1-6]\b' -and $_ -match "(?i)$bridgePattern" } | Select-Object -First 1
+    }
     if (-not $block) {
         $writeBridgeLogSplat = @{
             Stage   = 'Ανάλυση'

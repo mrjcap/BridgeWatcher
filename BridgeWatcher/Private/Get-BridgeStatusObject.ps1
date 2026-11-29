@@ -1,4 +1,92 @@
-﻿$script:BridgeImageBytesByUrl = @{}
+﻿$script:BridgeImageBytesByUrl = [System.Collections.Generic.Dictionary[string, byte[]]]::new([System.StringComparer]::Ordinal)
+$script:BridgeImageCacheOrder = [System.Collections.Generic.List[string]]::new()
+
+<#
+.SYNOPSIS
+Normalizes a bridge image URL into a canonical cache key.
+
+.DESCRIPTION
+Lowercases the URI scheme and authority while preserving path, query, and fragment casing so cache lookup, refresh, removal, and eviction share one identity.
+
+.PARAMETER Url
+The image URL to normalize.
+#>
+function Get-BridgeImageCacheKey {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Url
+    )
+
+    $parsedUri = $null
+    if ([uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$parsedUri)) {
+        $authority = $parsedUri.GetLeftPart([System.UriPartial]::Authority).ToLowerInvariant()
+        return "$authority$($parsedUri.PathAndQuery)$($parsedUri.Fragment)"
+    }
+    return $Url
+}
+
+<#
+.SYNOPSIS
+Computes an uppercase hexadecimal MD5 hash for raw image bytes.
+
+.DESCRIPTION
+Hashes the provided byte array with MD5 and disposes the hash provider before returning the hexadecimal digest.
+
+.PARAMETER Bytes
+The raw image bytes to hash.
+#>
+function Get-BridgeImageMd5Hash {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][byte[]]$Bytes
+    )
+
+    $md5 = [System.Security.Cryptography.MD5]::Create()
+    try {
+        $hashBytes = $md5.ComputeHash($Bytes)
+        return ([System.BitConverter]::ToString($hashBytes) -replace '-')
+    } finally {
+        if ($null -ne $md5) { $md5.Dispose() }
+    }
+}
+
+<#
+.SYNOPSIS
+Stores downloaded image bytes in the bounded in-memory cache.
+
+.DESCRIPTION
+Inserts or refreshes image bytes under a normalized cache key, moves the key to the tail of the eviction queue, and evicts untracked or oldest entries when the cache exceeds four items.
+
+.PARAMETER Url
+The image URL associated with the downloaded bytes.
+
+.PARAMETER Bytes
+The raw image bytes to cache.
+#>
+function Save-BridgeImageCacheEntry {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Url,
+        [Parameter(Mandatory)][byte[]]$Bytes
+    )
+
+    $cacheKey = Get-BridgeImageCacheKey -Url $Url
+    $script:BridgeImageBytesByUrl[$cacheKey] = [byte[]]$Bytes
+    $null = $script:BridgeImageCacheOrder.Remove($cacheKey)
+    $script:BridgeImageCacheOrder.Add($cacheKey)
+    while ($script:BridgeImageBytesByUrl.Count -gt 4) {
+        $untracked = @($script:BridgeImageBytesByUrl.Keys | Where-Object -FilterScript { -not $script:BridgeImageCacheOrder.Contains($_) })
+        $evictKey = if ($untracked.Count -gt 0) {
+            $untracked[0]
+        } else {
+            $script:BridgeImageCacheOrder | Where-Object -FilterScript { $script:BridgeImageBytesByUrl.ContainsKey($_) } | Select-Object -First 1
+        }
+        $null = $script:BridgeImageCacheOrder.Remove($evictKey)
+        $null = $script:BridgeImageBytesByUrl.Remove($evictKey)
+    }
+}
 
 <#
 .SYNOPSIS
@@ -59,8 +147,9 @@ function Get-BridgeCachedImageBytes {
         [int]$TimeoutSec = 60
     )
 
-    $cachedBytes = $script:BridgeImageBytesByUrl[$Url]
-    if ($null -ne $cachedBytes -and $cachedBytes.Count -gt 0) {
+    $cacheKey = Get-BridgeImageCacheKey -Url $Url
+    [byte[]]$cachedBytes = $null
+    if ($script:BridgeImageBytesByUrl.TryGetValue($cacheKey, [ref]$cachedBytes) -and $null -ne $cachedBytes -and $cachedBytes.Count -gt 0) {
         return [byte[]]$cachedBytes
     }
 
@@ -142,19 +231,12 @@ function Get-BridgeStatusObject {
     if ($Status -eq $Configuration.Statuses.ClosedWithSchedule) {
         try {
             $bytes = Get-BridgeImageBuffer -Url $ImageUrl -TimeoutSec $Configuration.Defaults.HttpRequestTimeout
-            $md5 = [System.Security.Cryptography.MD5]::Create()
-            try {
-                $hashBytes = $md5.ComputeHash($bytes)
-                $ImageHash = [System.BitConverter]::ToString($hashBytes) -replace '-'
-            } finally {
-                if ($null -ne $md5) { $md5.Dispose() }
-            }
-            if ($script:BridgeImageBytesByUrl.Count -ge 4) {
-                $script:BridgeImageBytesByUrl.Clear()
-            }
-            $script:BridgeImageBytesByUrl[$ImageUrl] = [byte[]]$bytes
+            $ImageHash = Get-BridgeImageMd5Hash -Bytes $bytes
+            Save-BridgeImageCacheEntry -Url $ImageUrl -Bytes $bytes
         } catch {
-            $script:BridgeImageBytesByUrl.Remove($ImageUrl)
+            $cacheKey = Get-BridgeImageCacheKey -Url $ImageUrl
+            $null = $script:BridgeImageCacheOrder.Remove($cacheKey)
+            $null = $script:BridgeImageBytesByUrl.Remove($cacheKey)
             $writeBridgeLogSplat = @{
                 Stage   = 'Σφάλμα'
                 Message = "❌ Αποτυχία λήψης/hashing εικόνας για $ImageUrl`: $($_.Exception.Message)"

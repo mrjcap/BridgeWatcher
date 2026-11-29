@@ -115,5 +115,64 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             $obj.ImageHash | Should -BeNullOrEmpty
             Should -Invoke -CommandName Write-BridgeLog -Times 1 -ParameterFilter { $Stage -eq 'Σφάλμα' -and $Level -eq 'Warning' }
         }
+
+        It -Name 'Retains both current-poll schedule images when a warm cache exceeds 4 entries' -Test {
+            $script:BridgeImageBytesByUrl.Clear()
+            $script:BridgeImageCacheOrder.Clear()
+            $script:BridgeImageBytesByUrl["$($script:Config.Urls.BaseImage)/old-1.php"] = [byte[]]@(1)
+            $script:BridgeImageBytesByUrl["$($script:Config.Urls.BaseImage)/old-2.php"] = [byte[]]@(2)
+            $script:BridgeImageBytesByUrl["$($script:Config.Urls.BaseImage)/old-3.php"] = [byte[]]@(3)
+
+            Mock -CommandName Get-BridgeImageBuffer -MockWith { return [byte[]]@(10, 20, 30) }
+
+            $first = Get-BridgeStatusObject -Location 'poseidonia' -Status $script:Config.Statuses.ClosedWithSchedule `
+                -Timestamp '2025-04-10T13:00:00Z' -ImageSrc 'pos-current.php?1' -Configuration $script:Config
+            $second = Get-BridgeStatusObject -Location 'isthmia' -Status $script:Config.Statuses.ClosedWithSchedule `
+                -Timestamp '2025-04-10T13:00:00Z' -ImageSrc 'ist-current.php?1' -Configuration $script:Config
+
+            $script:BridgeImageBytesByUrl.Count | Should -Be -ExpectedValue 4
+            $script:BridgeImageBytesByUrl.ContainsKey($first.ImageUrl) | Should -BeTrue
+            $script:BridgeImageBytesByUrl.ContainsKey($second.ImageUrl) | Should -BeTrue
+            $null = Get-BridgeCachedImageBytes -Url $first.ImageUrl -TimeoutSec 60
+            Should -Invoke -CommandName Get-BridgeImageBuffer -Times 2 -Exactly -Scope It
+        }
+
+        It -Name 'Normalizes host casing across cache refresh and eviction while preserving path casing' -Test {
+            $script:BridgeImageBytesByUrl.Clear()
+            $script:BridgeImageCacheOrder.Clear()
+            $script:FetchCount = 0
+            Mock -CommandName Get-BridgeImageBuffer -MockWith {
+                $script:FetchCount++
+                return [byte[]]@($script:FetchCount)
+            }
+
+            $base = $script:Config.Urls.BaseImage.TrimEnd('/')
+            $common = @{
+                Location      = 'isthmia'
+                Status        = $script:Config.Statuses.ClosedWithSchedule
+                Timestamp     = '2025-04-10T13:00:00Z'
+                Configuration = $script:Config
+            }
+            foreach ($path in @('CasePath.php', 'casepath.php', 'third.php', 'fourth.php')) {
+                $null = Get-BridgeStatusObject @common -ImageSrc "$base/$path"
+            }
+
+            $script:BridgeImageBytesByUrl.Count | Should -Be -ExpectedValue 4
+            (Get-BridgeCachedImageBytes -Url "$base/CasePath.php")[0] | Should -Be -ExpectedValue 1
+            (Get-BridgeCachedImageBytes -Url "$base/casepath.php")[0] | Should -Be -ExpectedValue 2
+
+            $upperHostUrl = ($base -replace 'https://www\.topvision\.gr', 'HTTPS://WWW.TOPVISION.GR') + '/CasePath.php'
+            foreach ($src in @($upperHostUrl, "$base/fifth.php")) {
+                $null = Get-BridgeStatusObject @common -ImageSrc $src
+            }
+
+            $script:BridgeImageBytesByUrl.Count | Should -Be -ExpectedValue 4
+            $script:BridgeImageCacheOrder.Count | Should -Be -ExpectedValue 4
+            $script:BridgeImageBytesByUrl.ContainsKey("$base/casepath.php") | Should -BeFalse
+            $script:BridgeImageBytesByUrl.ContainsKey("$base/CasePath.php") | Should -BeTrue
+            (Get-BridgeCachedImageBytes -Url $upperHostUrl)[0] | Should -Be -ExpectedValue 5
+            Get-BridgeImageCacheKey -Url 'relative/Schedule.php' | Should -Be -ExpectedValue 'relative/Schedule.php'
+            Should -Invoke -CommandName Get-BridgeImageBuffer -Times 6 -Exactly -Scope It
+        }
     }
 }
