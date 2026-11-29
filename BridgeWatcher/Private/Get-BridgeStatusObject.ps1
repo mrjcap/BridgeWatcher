@@ -1,4 +1,5 @@
 ﻿$script:BridgeImageBytesByUrl = @{}
+$script:BridgeImageCacheOrder = [System.Collections.Generic.List[string]]::new()
 
 <#
 .SYNOPSIS
@@ -149,11 +150,21 @@ function Get-BridgeStatusObject {
             } finally {
                 if ($null -ne $md5) { $md5.Dispose() }
             }
-            if ($script:BridgeImageBytesByUrl.Count -ge 4) {
-                $script:BridgeImageBytesByUrl.Clear()
-            }
             $script:BridgeImageBytesByUrl[$ImageUrl] = [byte[]]$bytes
+            $null = $script:BridgeImageCacheOrder.Remove($ImageUrl)
+            $script:BridgeImageCacheOrder.Add($ImageUrl)
+            while ($script:BridgeImageBytesByUrl.Count -gt 4) {
+                $untracked = @($script:BridgeImageBytesByUrl.Keys | Where-Object -FilterScript { -not $script:BridgeImageCacheOrder.Contains($_) })
+                $evictKey = if ($untracked.Count -gt 0) {
+                    $untracked[0]
+                } else {
+                    $script:BridgeImageCacheOrder | Where-Object -FilterScript { $script:BridgeImageBytesByUrl.ContainsKey($_) } | Select-Object -First 1
+                }
+                $null = $script:BridgeImageCacheOrder.Remove($evictKey)
+                $script:BridgeImageBytesByUrl.Remove($evictKey)
+            }
         } catch {
+            $null = $script:BridgeImageCacheOrder.Remove($ImageUrl)
             $script:BridgeImageBytesByUrl.Remove($ImageUrl)
             $writeBridgeLogSplat = @{
                 Stage   = 'Σφάλμα'

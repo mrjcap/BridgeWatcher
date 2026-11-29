@@ -69,5 +69,49 @@ Describe -Name 'Get-BridgeImage' -Fixture {
             $result[0].src | Should -Be -ExpectedValue 'image-bridge-open-no-schedule.php?12345'
             $result[1].src | Should -Be -ExpectedValue 'info.php?12345'
         }
+
+        It -Name 'Ignores bridge names and images in HTML preamble before the first panel-primary block' -Test {
+            $html = @'
+<div class="header">Ποσειδωνία και Ισθμία <img src="image-bridge-always-close.php?99"></div>
+<div class="panel panel-primary">
+    <h4><b>ΙΣΘΜΊΑ</b></h4>
+    <img src="image-bridge-open-no-schedule.php?1">
+    <img src="info.php?1">
+</div>
+'@
+            $result = Get-BridgeImage -Configuration $script:Config -HtmlContent $html -Location 'isthmia'
+            $result.Count | Should -Be -ExpectedValue 2
+            $result.src | Should -Not -Contain -ExpectedValue 'image-bridge-always-close.php?99'
+            { Get-BridgeImage -Configuration $script:Config -HtmlContent $html -Location 'poseidonia' } | Should -Throw -ErrorId '*BridgeImageBlockNotFound*'
+        }
+
+        It -Name 'Prefers the panel whose heading matches the bridge instead of bleeding from another panel body' -Test {
+            $html = @'
+<div class="panel panel-primary">
+    <h4><b>ΠΟΣΕΙΔΩΝΊΑ</b></h4>
+    <p>Εναλλακτική διαδρομή μέσω Ισθμίας</p>
+    <img src="image-bridge-always-close.php?10">
+</div>
+<div class="panel panel-primary">
+    <h4><b>ΙΣΘΜΊΑ</b></h4>
+    <img src="image-bridge-open-no-schedule.php?20">
+</div>
+'@
+            $result = Get-BridgeImage -Configuration $script:Config -HtmlContent $html -Location 'isthmia'
+            $result.Count | Should -Be -ExpectedValue 1
+            $result[0].src | Should -Be -ExpectedValue 'image-bridge-open-no-schedule.php?20'
+        }
+
+        It -Name 'Falls back to matching panel text when no heading tag is present inside panel-primary' -Test {
+            $html = @'
+<div class="panel panel-primary">
+    <div class="panel-heading"><b>ΙΣΘΜΊΑ</b></div>
+    <img src="image-bridge-open-no-schedule.php?30">
+</div>
+'@
+            $result = Get-BridgeImage -Configuration $script:Config -HtmlContent $html -Location 'isthmia'
+            $result.Count | Should -Be -ExpectedValue 1
+            $result[0].src | Should -Be -ExpectedValue 'image-bridge-open-no-schedule.php?30'
+        }
     }
 }
