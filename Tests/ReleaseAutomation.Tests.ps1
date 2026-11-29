@@ -65,6 +65,40 @@
             $null = git -C $RepoPath add -A
             $null = git -C $RepoPath commit -q -m $Message
         }
+
+        <#
+        .SYNOPSIS
+        Writes a baseline Greek CHANGELOG.md fixture for promotion tests.
+        .DESCRIPTION
+        Creates CHANGELOG.md in the specified directory with optional Unreleased fix bullets
+        above a baseline 1.0.102 entry, encoded as UTF-8 with BOM and LF line endings.
+        .PARAMETER Directory
+        Target directory where CHANGELOG.md will be written.
+        .PARAMETER UnreleasedFixBullets
+        Optional bullet lines placed under the Unreleased Fixes subsection.
+        #>
+        function script:New-ReleaseTestChangelog {
+            param(
+                [Parameter(Mandatory)][string]$Directory,
+                [Parameter()][string[]]$UnreleasedFixBullets = @()
+            )
+            $changelogPath = Join-Path -Path $Directory -ChildPath 'CHANGELOG.md'
+            $lines = [System.Collections.Generic.List[string]]::new()
+            foreach ($line in @('# Αρχείο Αλλαγών', '', '## [Unreleased]', '', '### ✨ Χαρακτηριστικά', '', '### 🐛 Διορθώσεις', '')) {
+                $lines.Add($line)
+            }
+            if ($UnreleasedFixBullets.Count -gt 0) {
+                foreach ($bullet in $UnreleasedFixBullets) {
+                    $lines.Add($bullet)
+                }
+                $lines.Add('')
+            }
+            foreach ($line in @('### 🔒 Ασφάλεια', '', '### 🔄 Αλλαγές', '', '## [1.0.102] - 2026-11-28', '', '### 🐛 Διορθώσεις', '', '- Προηγούμενη διόρθωση.', '')) {
+                $lines.Add($line)
+            }
+            [System.IO.File]::WriteAllText($changelogPath, ($lines -join "`n"), [System.Text.UTF8Encoding]::new($true))
+            return $changelogPath
+        }
     }
 
     Context -Name 'Promote-UnreleasedChangelog.ps1' -Fixture {
@@ -227,7 +261,7 @@
     }
 
     Context -Name 'Get-ReleasableChangelogEntry.ps1 and deterministic git fallback' -Fixture {
-        It -Name 'Collects only runtime commits, filters housekeeping, categorizes Greek and English titles, and wraps lines' -Test {
+        It -Name 'Collects only runtime commits, handles Unicode paths, classifies Greek and English titles, and wraps lines' -Test {
             $repo = Join-Path -Path $TestDrive -ChildPath "repo-$(([guid]::NewGuid()).ToString('N'))"
             Initialize-ReleaseTestRepo -RepoPath $repo
 
@@ -236,6 +270,7 @@
             Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'scripts/helper.ps1' -Content '1' -Message 'feat(release): add helper script'
             Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'Docker/Dockerfile' -Content 'FROM alpine' -Message 'refactor(lint): wrap long dockerfile line'
             Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'BridgeWatcher/Private/Write-BridgeLog.ps1' -Content '2' -Message 'fix(logging): resolve literal log paths (#142)'
+            Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'BridgeWatcher/Private/Δοκιμή.ps1' -Content '5' -Message 'Διόρθωση απόκρισης OCR'
             Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'BridgeWatcher/Public/Send-BridgePushover.ps1' -Content '3' -Message 'feat(alerts): προσθήκη ελέγχου προτεραιότητας με αναλυτική περιγραφή που υπερβαίνει το όριο των εκατόν είκοσι χαρακτήρων για αυτόματη αναδίπλωση γραμμής (#150)'
             Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'Docker/Dockerfile' -Content 'FROM alpine:3.24' -Message 'fix(security): upgrade Alpine packages for CVE-2026-9999 (#151)'
             Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'run.ps1' -Content '4' -Message 'refactor(monitor): simplify startup polling loop (#152)'
@@ -243,12 +278,13 @@
             $collected = & $script:collectorScript -RepositoryPath $repo -MaxLineLength 120
 
             $collected.FromRef | Should -Be -ExpectedValue 'v1.0.102'
-            $collected.BulletCount | Should -Be -ExpectedValue 4
-            $collected.CommitCount | Should -Be -ExpectedValue 4
+            $collected.BulletCount | Should -Be -ExpectedValue 5
+            $collected.CommitCount | Should -Be -ExpectedValue 5
             $collected.Body | Should -Match -RegularExpression '(?m)^### ✨ Χαρακτηριστικά$'
             $collected.Body | Should -Match -RegularExpression '(?m)^### 🐛 Διορθώσεις$'
             $collected.Body | Should -Match -RegularExpression '(?m)^### 🔒 Ασφάλεια$'
             $collected.Body | Should -Match -RegularExpression '(?m)^### 🔄 Αλλαγές$'
+            $collected.Body | Should -Match -RegularExpression '(?s)### 🐛 Διορθώσεις\n\n.*?- Διόρθωση απόκρισης OCR\..*?### 🔒 Ασφάλεια'
             $collected.Body | Should -Match -RegularExpression '- Resolve literal log paths \(#142\)\.'
             $collected.Body | Should -Match -RegularExpression '- Προσθήκη ελέγχου προτεραιότητας'
             $collected.Body | Should -Match -RegularExpression '- Upgrade Alpine packages for CVE-2026-9999 \(#151\)\.'
@@ -264,29 +300,7 @@
             $repo = Join-Path -Path $TestDrive -ChildPath "repo-$(([guid]::NewGuid()).ToString('N'))"
             Initialize-ReleaseTestRepo -RepoPath $repo
             Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'BridgeWatcher/Public/Update-BridgeStatus.ps1' -Content '2' -Message 'fix(export): απομόνωση σφαλμάτων καταγραφής (#146)'
-
-            $changelogPath = Join-Path -Path $repo -ChildPath 'CHANGELOG.md'
-            $initial = @(
-                '# Αρχείο Αλλαγών'
-                ''
-                '## [Unreleased]'
-                ''
-                '### ✨ Χαρακτηριστικά'
-                ''
-                '### 🐛 Διορθώσεις'
-                ''
-                '### 🔒 Ασφάλεια'
-                ''
-                '### 🔄 Αλλαγές'
-                ''
-                '## [1.0.102] - 2026-11-28'
-                ''
-                '### 🐛 Διορθώσεις'
-                ''
-                '- Προηγούμενη διόρθωση.'
-                ''
-            ) -join "`n"
-            [System.IO.File]::WriteAllText($changelogPath, $initial, [System.Text.UTF8Encoding]::new($true))
+            $changelogPath = New-ReleaseTestChangelog -Directory $repo
 
             $result = & $script:promoteScript -Version '1.0.103' -ChangelogPath $changelogPath -Date '2026-12-01' -AutoPopulateFromGit -RepositoryPath $repo
 
@@ -304,25 +318,7 @@
             $repo = Join-Path -Path $TestDrive -ChildPath "repo-$(([guid]::NewGuid()).ToString('N'))"
             Initialize-ReleaseTestRepo -RepoPath $repo
             Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'BridgeWatcher/Public/Update-BridgeStatus.ps1' -Content '2' -Message 'fix(export): fallback commit that should not override'
-
-            $changelogPath = Join-Path -Path $repo -ChildPath 'CHANGELOG.md'
-            $initial = @(
-                '# Αρχείο Αλλαγών'
-                ''
-                '## [Unreleased]'
-                ''
-                '### 🐛 Διορθώσεις'
-                ''
-                '- Χειροκίνητη ελληνική σημείωση.'
-                ''
-                '## [1.0.102] - 2026-11-28'
-                ''
-                '### 🐛 Διορθώσεις'
-                ''
-                '- Προηγούμενη διόρθωση.'
-                ''
-            ) -join "`n"
-            [System.IO.File]::WriteAllText($changelogPath, $initial, [System.Text.UTF8Encoding]::new($true))
+            $changelogPath = New-ReleaseTestChangelog -Directory $repo -UnreleasedFixBullets @('- Χειροκίνητη ελληνική σημείωση.')
 
             $result = & $script:promoteScript -Version '1.0.103' -ChangelogPath $changelogPath -Date '2026-12-01' -AutoPopulateFromGit -RepositoryPath $repo
 
@@ -337,23 +333,7 @@
             $repo = Join-Path -Path $TestDrive -ChildPath "repo-$(([guid]::NewGuid()).ToString('N'))"
             Initialize-ReleaseTestRepo -RepoPath $repo
             Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'Tests/Unit.Tests.ps1' -Content '1' -Message 'test: update unit test'
-
-            $changelogPath = Join-Path -Path $repo -ChildPath 'CHANGELOG.md'
-            $initial = @(
-                '# Αρχείο Αλλαγών'
-                ''
-                '## [Unreleased]'
-                ''
-                '### 🐛 Διορθώσεις'
-                ''
-                '## [1.0.102] - 2026-11-28'
-                ''
-                '### 🐛 Διορθώσεις'
-                ''
-                '- Προηγούμενη διόρθωση.'
-                ''
-            ) -join "`n"
-            [System.IO.File]::WriteAllText($changelogPath, $initial, [System.Text.UTF8Encoding]::new($true))
+            $changelogPath = New-ReleaseTestChangelog -Directory $repo
 
             { & $script:promoteScript -Version '1.0.103' -ChangelogPath $changelogPath -AutoPopulateFromGit -RepositoryPath $repo } |
                 Should -Throw -ExpectedMessage '*no releasable runtime commits*'

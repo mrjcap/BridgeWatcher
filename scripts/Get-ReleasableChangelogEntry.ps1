@@ -109,11 +109,72 @@ function Resolve-StartingGitRef {
 
 <#
 .SYNOPSIS
+Executes git log with NUL-delimited output and returns raw UTF-8 stdout.
+
+.DESCRIPTION
+Starts git with explicit argument list, UTF-8 stdout decoding, asynchronous stderr capture,
+and deterministic process disposal so filenames with Unicode or special characters are
+never C-quoted or split across lines.
+
+.PARAMETER RepositoryPath
+Path to the git repository root.
+
+.PARAMETER RangeSpec
+Git revision range specification passed to git log.
+
+.PARAMETER Marker
+Sentinel string emitted before each commit subject.
+#>
+function Invoke-GitLogNulOutput {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$RepositoryPath,
+
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$RangeSpec,
+
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Marker
+    )
+
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new('git')
+    $gitArgs = @('-C', $RepositoryPath, 'log', $RangeSpec, '--no-merges', '--name-only', '-z', "--pretty=format:$Marker%x00%s%x00")
+    foreach ($arg in $gitArgs) {
+        $null = $startInfo.ArgumentList.Add($arg)
+    }
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $startInfo.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+    $startInfo.UseShellExecute = $false
+
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    try {
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $stdout = $process.StandardOutput.ReadToEnd()
+        $process.WaitForExit()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0) {
+            throw "Failed to read git commit history for range '$RangeSpec': $stderr"
+        }
+        return $stdout
+    } finally {
+        $process.Dispose()
+    }
+}
+
+<#
+.SYNOPSIS
 Reads non-merge commit subjects and changed file lists from git history.
 
 .DESCRIPTION
-Executes a single git log call with a commit marker and parses each commit into an object
-containing its Subject and Files array.
+Parses NUL-delimited git log output into objects containing each commit's Subject and
+unquoted repository-relative Files array.
 
 .PARAMETER RepositoryPath
 Path to the git repository root.
@@ -135,50 +196,55 @@ function Get-GitCommitRecord {
     )
 
     $marker = '<<<BW_COMMIT>>>'
-    $rawLines = @(git -C $RepositoryPath log $RangeSpec --no-merges --name-only "--pretty=format:$marker%n%s")
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to read git commit history for range '$RangeSpec'."
+    $rawOutput = Invoke-GitLogNulOutput -RepositoryPath $RepositoryPath -RangeSpec $RangeSpec -Marker $marker
+    $records = [System.Collections.Generic.List[PSCustomObject]]::new()
+    if ([string]::IsNullOrEmpty($rawOutput)) {
+        return $records.ToArray()
     }
 
-    $records = [System.Collections.Generic.List[PSCustomObject]]::new()
+    $tokens = $rawOutput -split "`0"
     $currentSubject = $null
     $currentFiles = [System.Collections.Generic.List[string]]::new()
     $expectSubject = $false
+    $expectFirstFile = $false
 
-    foreach ($line in $rawLines) {
-        if ($line -eq $marker) {
+    foreach ($token in $tokens) {
+        if ($token -eq $marker) {
             if ($null -ne $currentSubject) {
                 $records.Add([PSCustomObject]@{
                     Subject = $currentSubject
-                    Files   = @($currentFiles)
+                    Files   = $currentFiles.ToArray()
                 })
             }
             $currentSubject = $null
             $currentFiles.Clear()
             $expectSubject = $true
+            $expectFirstFile = $false
             continue
         }
 
         if ($expectSubject) {
-            $currentSubject = $line.Trim()
+            $currentSubject = $token.Trim()
             $expectSubject = $false
+            $expectFirstFile = $true
             continue
         }
 
-        $trimmedPath = $line.Trim()
-        if (-not [string]::IsNullOrWhiteSpace($trimmedPath)) {
-            $currentFiles.Add($trimmedPath)
+        $filePath = if ($expectFirstFile -and $token.StartsWith("`n")) { $token.Substring(1) } else { $token }
+        $expectFirstFile = $false
+        if (-not [string]::IsNullOrWhiteSpace($filePath)) {
+            $currentFiles.Add($filePath)
         }
     }
 
     if ($null -ne $currentSubject) {
         $records.Add([PSCustomObject]@{
             Subject = $currentSubject
-            Files   = @($currentFiles)
+            Files   = $currentFiles.ToArray()
         })
     }
 
-    return @($records)
+    return $records.ToArray()
 }
 
 <#
@@ -250,11 +316,11 @@ function Get-CommitChangelogSection {
         return 'Security'
     }
 
-    if ($Subject -match '(?i)(?:^feat(?:\([^)]*\))?!?\s*:|^(?:προσθήκη|προστέθ|νέο|υποστήριξη)\b)') {
+    if ($Subject -match '(?i)(?:^feat(?:\([^)]*\))?!?\s*:|^(?:προσθήκη|προστέθ\p{L}*|νέ[αο]\p{L}*|υποστήριξη)\b)') {
         return 'Features'
     }
 
-    if ($Subject -match '(?i)(?:^fix(?:\([^)]*\))?!?\s*:|^(?:διόρθ|διορθ|επίλυση|αποκατάστ)\b)') {
+    if ($Subject -match '(?i)(?:^fix(?:\([^)]*\))?!?\s*:|^(?:διόρθ\p{L}*|διορθ\p{L}*|επίλυση|αποκατάστ\p{L}*)\b)') {
         return 'Fixes'
     }
 
