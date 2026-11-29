@@ -995,6 +995,69 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
         $events[0].BridgeName | Should -Be -ExpectedValue 'Ισθμία'
         $events[0].Type | Should -Be -ExpectedValue 'Closed'
     }
+
+    It -Name 'Suppresses spurious Closed event when prior record omits ImageHash property and current ImageHash is null (dictionary: <AsDictionary>)' -TestCases @(
+        @{ AsDictionary = $false }
+        @{ AsDictionary = $true }
+    ) -Test {
+        param([bool]$AsDictionary)
+        $prev = @{
+            GefyraName   = 'Ισθμία'
+            GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+        }
+        $curr = @{
+            GefyraName   = 'Ισθμία'
+            GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+            ImageHash    = $null
+        }
+        if (-not $AsDictionary) {
+            $prev = [pscustomobject]$prev
+            $curr = [pscustomobject]$curr
+        }
+        $events = @(Invoke-BridgeStatusComparison -PreviousState @($prev) -CurrentState @($curr) -Configuration $script:Config)
+        $events.Count | Should -Be -ExpectedValue 0
+    }
+
+    It -Name 'Suppresses and backfills OCR metadata when current record omits ImageHash and URL is unchanged' -Test {
+        $prev = [pscustomobject]@{
+            GefyraName    = 'Ισθμία'
+            GefyraStatus  = $script:Config.Statuses.ClosedWithSchedule
+            ImageUrl      = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+            ImageHash     = 'hashA'
+            From          = '15/01/2030 10:00'
+            To            = '15/01/2030 12:00'
+            ScheduleState = 'Active'
+        }
+        $curr = [pscustomobject]@{
+            GefyraName   = 'Ισθμία'
+            GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+        }
+        $events = @(Invoke-BridgeStatusComparison -PreviousState @($prev) -CurrentState @($curr) -Configuration $script:Config)
+        $events.Count | Should -Be -ExpectedValue 0
+        $curr.ImageHash | Should -Be -ExpectedValue 'hashA'
+        $curr.From | Should -Be -ExpectedValue '15/01/2030 10:00'
+        $curr.To | Should -Be -ExpectedValue '15/01/2030 12:00'
+    }
+
+    It -Name 'Keeps changed ImageUrl actionable when previous record has ImageHash and current record omits ImageHash' -Test {
+        $prev = [pscustomobject]@{
+            GefyraName   = 'Ισθμία'
+            GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+            ImageHash    = 'hashA'
+        }
+        $curr = [pscustomobject]@{
+            GefyraName   = 'Ισθμία'
+            GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?2'
+        }
+        $events = @(Invoke-BridgeStatusComparison -PreviousState @($prev) -CurrentState @($curr) -Configuration $script:Config)
+        $events.Count | Should -Be -ExpectedValue 1
+        $events[0].Type | Should -Be -ExpectedValue 'Closed'
+    }
 }
 }
 
