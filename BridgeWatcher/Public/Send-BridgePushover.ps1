@@ -75,11 +75,17 @@ function Send-BridgePushover {
         [string]$Sound,
         [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration
     )
+    if ($PSBoundParameters.ContainsKey('Priority') -and $Priority -eq 2 -and (-not $PSBoundParameters.ContainsKey('Retry') -or -not $PSBoundParameters.ContainsKey('Expire'))) {
+        $PSCmdlet.ThrowTerminatingError(
+            [System.Management.Automation.ErrorRecord]::new(
+                [System.ArgumentException]::new('Οι παράμετροι Retry και Expire είναι υποχρεωτικές όταν το Priority είναι 2 (Emergency).'),
+                'PushoverEmergencyParamsMissing',
+                [System.Management.Automation.ErrorCategory]::InvalidArgument,
+                $Priority
+            )
+        )
+    }
     try {
-        if ($PSBoundParameters.ContainsKey('Priority') -and $Priority -eq 2 -and (-not $PSBoundParameters.ContainsKey('Retry') -or -not $PSBoundParameters.ContainsKey('Expire'))) {
-            throw [System.ArgumentException]::new('Οι παράμετροι Retry και Expire είναι υποχρεωτικές όταν το Priority είναι 2 (Emergency).')
-        }
-
         $payload = @{
             token   = $PoApiKey
             user    = $PoUserKey

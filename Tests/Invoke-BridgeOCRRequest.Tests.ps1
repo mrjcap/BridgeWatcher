@@ -80,6 +80,21 @@ Describe -Name 'Invoke-BridgeOCRRequest' -Fixture {
         Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly
     }
 
+    It -Name 'Aborts immediately without retries when the API returns 403 Forbidden' -Test {
+        Mock -CommandName Invoke-RestMethod -MockWith {
+            $response = [PSCustomObject]@{ StatusCode = 403 }
+            $ex = New-Object -TypeName System.Net.WebException -ArgumentList ('Forbidden')
+            $ex | Add-Member -MemberType NoteProperty -Name Response -Value $response -Force
+            throw $ex
+        }
+        Mock -CommandName Start-Sleep -MockWith {}
+        Mock -CommandName Write-BridgeLog -MockWith {}
+
+        { Invoke-BridgeOCRRequest -Configuration $script:Config -ApiKey 'abc' -RequestBody '{}' } | Should -Throw -ExpectedMessage '❌ Αποτυχία OCR: Forbidden'
+        Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly -Scope It
+        Should -Invoke -CommandName Start-Sleep -Times 0 -Exactly -Scope It
+    }
+
     It -Name 'Κάνει retries και πετάει το σφάλμα αν εξαντληθούν (π.χ. 500 Internal Server Error)' -Test {
         Mock -CommandName Invoke-RestMethod -MockWith {
             $response = [PSCustomObject]@{ StatusCode = 500 }
