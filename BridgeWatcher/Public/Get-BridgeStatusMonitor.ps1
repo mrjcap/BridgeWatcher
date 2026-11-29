@@ -108,6 +108,83 @@ function Test-BridgeMonitorIterationPending {
 }
 
 <#
+.SYNOPSIS
+Writes a monitoring loop failure to the bridge log with a warning fallback.
+
+.DESCRIPTION
+Logs a failed poll iteration via Write-BridgeLog and emits a warning without throwing if writing the log file itself fails.
+
+.PARAMETER Configuration
+The BridgeWatcher configuration object.
+
+.PARAMETER PollError
+The error record captured from the failed monitoring iteration.
+
+.PARAMETER Iteration
+The 1-based iteration number that failed.
+#>
+function Write-BridgeMonitorErrorLog {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration,
+        [Parameter(Mandatory)][object]$PollError,
+        [Parameter(Mandatory)][int]$Iteration
+    )
+
+    $errorMessage = $Configuration.ErrorMessages.MonitoringError
+    $writeBridgeLogSplat = @{
+        Stage   = $Configuration.LoggingConfig.ErrorStage
+        Message = "${errorMessage}: $PollError $Iteration"
+        Level   = $Configuration.LoggingConfig.WarningLevel
+    }
+    $appendFailure = $null
+    try {
+        Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration -ErrorAction Stop
+    } catch {
+        $appendFailure = $_
+    }
+    if ($null -ne $appendFailure) {
+        Write-Warning -Message "Monitoring error could not be written to log file: $($appendFailure.Exception.Message)" -WarningAction Continue
+    }
+}
+
+<#
+.SYNOPSIS
+Sleeps between monitoring iterations when more iterations remain.
+
+.DESCRIPTION
+Checks whether the monitor loop has another pending iteration and waits for the configured interval before the next poll.
+
+.PARAMETER InfiniteLoop
+Indicates whether the monitor runs indefinitely.
+
+.PARAMETER Iteration
+The current completed iteration count.
+
+.PARAMETER MaxIterations
+The configured maximum number of iterations.
+
+.PARAMETER IntervalSeconds
+The delay in seconds between iterations.
+#>
+function Wait-BridgeMonitorNextIteration {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][bool]$InfiniteLoop,
+        [Parameter(Mandatory)][int]$Iteration,
+        [Parameter(Mandatory)][int]$MaxIterations,
+        [Parameter(Mandatory)][int]$IntervalSeconds
+    )
+
+    if (Test-BridgeMonitorIterationPending -InfiniteLoop $InfiniteLoop -Iteration $Iteration -MaxIterations $MaxIterations) {
+        $startSleepSplat = @{
+            Seconds = $IntervalSeconds
+        }
+        Start-Sleep @startSleepSplat
+    }
+}
+
+<#
     .SYNOPSIS
     Ξεκινά συνεχή παρακολούθηση της κατάστασης γεφυρών.
 
@@ -221,22 +298,7 @@ function Get-BridgeStatusMonitor {
                 }
                 $pollError = $_
                 $consecutiveFailures++
-                $errorMessage = $Configuration.ErrorMessages.MonitoringError
-
-                $writeBridgeLogSplat = @{
-                    Stage   = $Configuration.LoggingConfig.ErrorStage
-                    Message = "${errorMessage}: $pollError $iteration"
-                    Level   = $Configuration.LoggingConfig.WarningLevel
-                }
-                $appendFailure = $null
-                try {
-                    Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration -ErrorAction Stop
-                } catch {
-                    $appendFailure = $_
-                }
-                if ($null -ne $appendFailure) {
-                    Write-Warning -Message "Monitoring error could not be written to log file: $($appendFailure.Exception.Message)" -WarningAction Continue
-                }
+                Write-BridgeMonitorErrorLog -Configuration $Configuration -PollError $pollError -Iteration $iteration
 
                 if ($consecutiveFailures -ge $maxConsecutiveFailures) {
                     $PSCmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(
@@ -248,12 +310,7 @@ function Get-BridgeStatusMonitor {
                 }
             }
 
-            if (Test-BridgeMonitorIterationPending -InfiniteLoop $infiniteLoop -Iteration $iteration -MaxIterations $MaxIterations) {
-                $startSleepSplat = @{
-                    Seconds = $IntervalSeconds
-                }
-                Start-Sleep @startSleepSplat
-            }
+            Wait-BridgeMonitorNextIteration -InfiniteLoop $infiniteLoop -Iteration $iteration -MaxIterations $MaxIterations -IntervalSeconds $IntervalSeconds
         }
 
         if ($iteration -gt 0 -and $consecutiveFailures -eq $iteration) {
