@@ -466,6 +466,43 @@ Describe -Name 'Invoke-BridgeClosedNotification' -Fixture {
             $htEntry.ContainsKey('From') | Should -BeFalse
         }
 
+        It -Name 'Backfills missing ImageHash from OCR result for both PSCustomObject and hashtable entries' -Test {
+            Mock -CommandName Invoke-BridgeOCRGoogleCloud -MockWith {
+                return [pscustomobject]@{
+                    ScheduleState = 'Future'
+                    From          = '25/12/2099 10:00'
+                    To            = '25/12/2099 11:00'
+                    ClosedFor     = '1 ώρα'
+                    OpensIn       = ''
+                    Note1         = ''
+                    Note2         = 'Η γέφυρα θα κλείσει στις 10:00 για 1 ώρα.'
+                    ImageHash     = 'BACKFILLEDHASH123'
+                }
+            }
+            Mock -CommandName Send-BridgePushover -MockWith { }
+            Mock -CommandName Write-BridgeLog -MockWith { }
+
+            $psEntry = [pscustomobject]@{
+                GefyraName   = 'Ισθμία'
+                GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+                Timestamp    = '2025-04-25T10:15:00'
+                ImageUrl     = 'https://example.com/schedule.jpg'
+                ImageHash    = $null
+            }
+            $htEntry = @{
+                GefyraName   = 'Ποσειδωνία'
+                GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+                Timestamp    = '2025-04-25T10:15:00'
+                ImageUrl     = 'https://example.com/schedule2.jpg'
+                ImageHash    = $null
+            }
+
+            Invoke-BridgeClosedNotification -Configuration $script:Config -CurrentState @($psEntry, $htEntry) -ApiKey 'x' -PoUserKey 'u' -PoApiKey 'p'
+
+            $psEntry.ImageHash | Should -BeExactly -ExpectedValue 'BACKFILLEDHASH123'
+            $htEntry['ImageHash'] | Should -BeExactly -ExpectedValue 'BACKFILLEDHASH123'
+        }
+
     }
 
 }

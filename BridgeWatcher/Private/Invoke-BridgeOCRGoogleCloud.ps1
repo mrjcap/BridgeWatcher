@@ -68,6 +68,19 @@ function Invoke-BridgeOCRGoogleCloud {
             Configuration = $Configuration
         }
         $result = ConvertFrom-BridgeOCRResult @convertFromOCRResultSplat
+        if ($null -ne $result) {
+            $md5 = [System.Security.Cryptography.MD5]::Create()
+            try {
+                $imageHash = [System.BitConverter]::ToString($md5.ComputeHash($imageBytes)) -replace '-'
+            } finally {
+                if ($null -ne $md5) { $md5.Dispose() }
+            }
+            if ($result -is [System.Collections.IDictionary]) {
+                $result['ImageHash'] = $imageHash
+            } else {
+                $result | Add-Member -MemberType NoteProperty -Name 'ImageHash' -Value $imageHash -Force
+            }
+        }
         return $result
     } catch {
         $writeBridgeLogSplat = @{

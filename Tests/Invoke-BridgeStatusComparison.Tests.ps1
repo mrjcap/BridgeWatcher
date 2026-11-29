@@ -995,6 +995,30 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
         $events[0].BridgeName | Should -Be -ExpectedValue 'Ισθμία'
         $events[0].Type | Should -Be -ExpectedValue 'Closed'
     }
+
+    It -Name 'Suppresses spurious Closed event when prior record omits ImageHash property and current ImageHash is null (dictionary: <AsDictionary>)' -TestCases @(
+        @{ AsDictionary = $false }
+        @{ AsDictionary = $true }
+    ) -Test {
+        param([bool]$AsDictionary)
+        $prev = @{
+            GefyraName   = 'Ισθμία'
+            GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+        }
+        $curr = @{
+            GefyraName   = 'Ισθμία'
+            GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+            ImageHash    = $null
+        }
+        if (-not $AsDictionary) {
+            $prev = [pscustomobject]$prev
+            $curr = [pscustomobject]$curr
+        }
+        $events = @(Invoke-BridgeStatusComparison -PreviousState @($prev) -CurrentState @($curr) -Configuration $script:Config)
+        $events.Count | Should -Be -ExpectedValue 0
+    }
 }
 }
 

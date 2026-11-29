@@ -10,6 +10,13 @@
         'Private/Get-BridgeStatusFromHtml.ps1'
         'Private/Resolve-BridgeStateForChange.ps1'
         'Private/Export-BridgeStatusJson.ps1'
+        'Private/Get-BridgeHttpExceptionInfo.ps1'
+        'Private/ConvertTo-BridgeClosedDuration.ps1'
+        'Private/ConvertTo-BridgeTimeRange.ps1'
+        'Private/Get-BridgeStatusAdvice.ps1'
+        'Private/ConvertFrom-BridgeOCRResult.ps1'
+        'Private/Invoke-BridgeOCRRequest.ps1'
+        'Private/Invoke-BridgeOCRGoogleCloud.ps1'
         'Private/Invoke-BridgeClosedNotification.ps1'
         'Private/Invoke-BridgeOpenedNotification.ps1'
         'Public/Get-BridgeStatus.ps1'
@@ -145,5 +152,72 @@ Describe -Name 'Status update with an unavailable schedule image' -Fixture {
             $saved = Get-BridgePreviousStatus -InputFile $script:Path -Configuration $script:Config | Where-Object -Property GefyraName -EQ -Value $script:Config.BridgeNames.isthmia
             $saved.ImageHash | Should -Not -BeNullOrEmpty
         }
+    }
+
+    It -Name 'Backfills ImageHash after transient status-fetch failure so unchanged schedule does not alert twice' -Test {
+        $script:BridgeImageBytesByUrl.Clear()
+        $config = New-BridgeConfiguration -LogDirectory (Join-Path -Path $TestDrive -ChildPath 'logs-backfill')
+        $path = Join-Path -Path $TestDrive -ChildPath 'status-backfill.json'
+        $previous = @(
+            [pscustomobject]@{
+                GefyraName   = $config.BridgeNames.poseidonia
+                GefyraStatus = $config.Statuses.Open
+                ImageUrl     = "$($config.Urls.BaseImage)/image-bridge-open-no-schedule.php?1"
+                ImageHash    = $null
+            }
+            [pscustomobject]@{
+                GefyraName   = $config.BridgeNames.isthmia
+                GefyraStatus = $config.Statuses.Open
+                ImageUrl     = "$($config.Urls.BaseImage)/image-bridge-open-no-schedule.php?1"
+                ImageHash    = $null
+            }
+        )
+        Mock -CommandName Write-BridgeLog -MockWith { }
+        $null = Export-BridgeStatusJson -Data $previous -Path $path -Configuration $config -Confirm:$false
+        $script:BufferAttempt = 0
+        $script:OcrCount = 0
+        $script:DeliveredCount = 0
+
+        Mock -CommandName Invoke-WebRequest -MockWith {
+            [pscustomobject]@{ Content = @'
+<div class="panel-primary"><h2>Ποσειδωνία</h2><img src="image-bridge-open-no-schedule.php?1"><img src="info.php?1"></div>
+<div class="panel-primary"><h2>Ισθμία</h2><img src="image-bridge-open-with-schedule-isthmia.php?1"></div>
+'@ }
+        }
+        Mock -CommandName Get-BridgeImageBuffer -MockWith {
+            $script:BufferAttempt++
+            if ($script:BufferAttempt -eq 1) { throw 'Transient status-fetch image timeout' }
+            return ,([byte[]](7, 8, 9))
+        }
+        Mock -CommandName Invoke-BridgeOCRRequest -MockWith {
+            $script:OcrCount++
+            return [pscustomobject]@{
+                responses = @([pscustomobject]@{
+                    textAnnotations = @([pscustomobject]@{
+                        description = '15/01/2030 10:00 15/01/2030 12:00'
+                    })
+                })
+            }
+        }
+        Mock -CommandName Send-BridgeNotification -MockWith {
+            $script:DeliveredCount++
+        }
+
+        $updateParams = @{
+            OutputFile    = $path
+            Configuration = $config
+            ApiKey        = 'test'
+            PoUserKey     = 'test'
+            PoApiKey      = 'test'
+            Confirm       = $false
+        }
+        $null = Update-BridgeStatus @updateParams
+        $afterPoll1 = Get-BridgePreviousStatus -InputFile $path -Configuration $config | Where-Object -Property GefyraName -EQ -Value $config.BridgeNames.isthmia
+        $afterPoll1.To | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
+        $afterPoll1.ImageHash | Should -Not -BeNullOrEmpty
+
+        $null = Update-BridgeStatus @updateParams
+        $script:OcrCount | Should -Be -ExpectedValue 1
+        $script:DeliveredCount | Should -Be -ExpectedValue 1
     }
 }

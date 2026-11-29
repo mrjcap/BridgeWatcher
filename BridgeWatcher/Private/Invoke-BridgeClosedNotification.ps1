@@ -25,6 +25,15 @@ function Set-BridgeEntryOcrMetadata {
             $Entry | Add-Member -MemberType NoteProperty -Name $prop -Value $val -Force
         }
     }
+    $entryHash = Get-BridgeOptionalProperty -InputObject $Entry -PropertyName 'ImageHash'
+    $ocrHash = Get-BridgeOptionalProperty -InputObject $OcrResult -PropertyName 'ImageHash'
+    if ([string]::IsNullOrEmpty([string]$entryHash) -and -not [string]::IsNullOrEmpty([string]$ocrHash)) {
+        if ($Entry -is [System.Collections.IDictionary]) {
+            $Entry['ImageHash'] = $ocrHash
+        } else {
+            $Entry | Add-Member -MemberType NoteProperty -Name 'ImageHash' -Value $ocrHash -Force
+        }
+    }
 }
 
 <#

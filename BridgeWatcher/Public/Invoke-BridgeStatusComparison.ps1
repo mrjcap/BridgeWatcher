@@ -154,7 +154,15 @@ function Test-BridgeChangeIsActionable {
         return $false
     }
 
-    if ($currentBridge -and [string]::IsNullOrEmpty([string](Get-BridgeOptionalProperty -InputObject $currentBridge -PropertyName 'ImageHash')) -and -not [string]::IsNullOrEmpty([string](Get-BridgeOptionalProperty -InputObject $prevBridge -PropertyName 'ImageHash'))) {
+    $currentHasHashProperty = $false
+    if ($currentBridge) {
+        $currentHasHashProperty = if ($currentBridge -is [System.Collections.IDictionary]) {
+            $currentBridge.Contains('ImageHash')
+        } else {
+            $null -ne $currentBridge.PSObject.Properties['ImageHash']
+        }
+    }
+    if ($currentHasHashProperty -and [string]::IsNullOrEmpty([string](Get-BridgeOptionalProperty -InputObject $currentBridge -PropertyName 'ImageHash'))) {
         $logSplat.Message = "Αποτυχία λήψης νέου hash. Επαναχρησιμοποίηση προηγούμενου hash για την $($Change.GefyraName)."
         Write-BridgeLog @logSplat -Configuration $Configuration
         Copy-BridgePreviousOcrProperty -PreviousBridge $prevBridge -CurrentBridge $currentBridge -PropertyNames $ocrProps
