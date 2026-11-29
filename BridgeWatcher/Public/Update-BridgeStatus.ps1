@@ -275,9 +275,9 @@ function Update-BridgeStatus {
             }
             $exportResult = Export-BridgeStatusJson @exportBridgeStatusJsonSplat
             Assert-BridgeSnapshotExport -ExportResult $exportResult -OutputFile $OutputFile -Cmdlet $PSCmdlet
+            $writeBridgeLogSplat.Message = 'Finished comparison and saved snapshot.'
+            Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
         }
-        $writeBridgeLogSplat.Message = 'Finished comparison and saved snapshot.'
-        Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
         return $currentState
     }
 }

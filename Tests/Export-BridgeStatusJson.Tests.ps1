@@ -358,6 +358,45 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
     }
 
+    Context -Name 'Log Write Failure Isolation' -Fixture {
+        It -Name 'Returns Success = $true and warns when the post-save success log fails' -Test {
+            $targetPath = Join-Path -Path $TestDrive -ChildPath 'post-save-log-fail.json'
+            Mock -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Disk full for log') }
+            Mock -CommandName Write-Warning -MockWith {}
+
+            $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ GefyraName = 'Ισθμία' }) -Path $targetPath -Confirm:$false
+
+            $result.Success | Should -BeTrue
+            Test-Path -LiteralPath $targetPath | Should -BeTrue
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Disk full for log*' }
+        }
+
+        It -Name 'Returns structured DIRECTORY_NOT_EXISTS result when both directory creation and error logging fail' -Test {
+            Mock -CommandName New-Item -MockWith { throw [System.IO.IOException]::new('Cannot create directory') }
+            Mock -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Disk full for log') }
+            Mock -CommandName Write-Warning -MockWith {}
+
+            $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ GefyraName = 'Ισθμία' }) -Path 'bad-parent/out.json' -Confirm:$false
+
+            $result.Success | Should -BeFalse
+            $result.ErrorCode | Should -BeExactly -ExpectedValue 'DIRECTORY_NOT_EXISTS'
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Disk full for log*' }
+        }
+
+        It -Name 'Returns structured JSON_EXPORT_FAILURE result when both JSON write and error logging fail' -Test {
+            $targetPath = Join-Path -Path $TestDrive -ChildPath 'write-and-log-fail.json'
+            Mock -CommandName Move-Item -MockWith { throw [System.IO.IOException]::new('Target locked') }
+            Mock -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Disk full for log') }
+            Mock -CommandName Write-Warning -MockWith {}
+
+            $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ GefyraName = 'Ισθμία' }) -Path $targetPath -Confirm:$false
+
+            $result.Success | Should -BeFalse
+            $result.ErrorCode | Should -BeExactly -ExpectedValue 'JSON_EXPORT_FAILURE'
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Disk full for log*' }
+        }
+    }
+
 }
 }
 

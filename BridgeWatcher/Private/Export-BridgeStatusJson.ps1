@@ -54,6 +54,44 @@ function Write-BridgeAtomicJson {
 
 <#
 .SYNOPSIS
+Writes an export log message without aborting snapshot persistence or structured error returns.
+
+.DESCRIPTION
+Calls Write-BridgeLog and converts log-write exceptions into warnings so callers receive the export outcome.
+
+.PARAMETER Stage
+The logging stage name.
+
+.PARAMETER Message
+The log message to write.
+
+.PARAMETER Level
+The logging level to use.
+
+.PARAMETER Configuration
+The BridgeWatcher configuration object.
+#>
+function Write-BridgeExportLogSafe {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Stage,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Message,
+        [Parameter()][ValidateSet('Verbose', 'Debug', 'Warning')][string]$Level = 'Verbose',
+        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration
+    )
+    $appendFailure = $null
+    try {
+        Write-BridgeLog -Stage $Stage -Message $Message -Level $Level -Configuration $Configuration -ErrorAction Stop
+    } catch {
+        $appendFailure = $_
+    }
+    if ($null -ne $appendFailure) {
+        Write-Warning -Message "Export log write failed: $($appendFailure.Exception.Message)" -WarningAction Continue
+    }
+}
+
+<#
+.SYNOPSIS
 Εξάγει την κατάσταση γέφυρας σε αρχείο JSON.
 
 .DESCRIPTION
@@ -126,7 +164,7 @@ function Export-BridgeStatusJson {
                         Message = $errorMessage
                         Level   = 'Warning'
                     }
-                    Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+                    Write-BridgeExportLogSafe @writeBridgeLogSplat -Configuration $Configuration
 
                     return [PSCustomObject]@{
                         Success      = $false
@@ -145,7 +183,7 @@ function Export-BridgeStatusJson {
                     Stage   = $analysisStage
                     Message = "$successMessage`: $Path"
                 }
-                Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+                Write-BridgeExportLogSafe @writeBridgeLogSplat -Configuration $Configuration
             }
 
             return [PSCustomObject]@{
@@ -163,7 +201,7 @@ function Export-BridgeStatusJson {
                 Message = $errorMessage
                 Level   = 'Warning'
             }
-            Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+            Write-BridgeExportLogSafe @writeBridgeLogSplat -Configuration $Configuration
 
             return [PSCustomObject]@{
                 Success      = $false
