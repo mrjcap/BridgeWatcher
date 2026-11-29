@@ -351,14 +351,16 @@
             $firstReleaseIdx | Should -BeGreaterThan -ExpectedValue $unreleasedIdx
         }
 
-        It -Name 'Configures prepare-release.yml to promote Unreleased, bump manifest, regenerate docs, and open a PR with RELEASE_TOKEN' -Test {
+        It -Name 'Configures prepare-release.yml to promote Unreleased, bump manifest, regenerate and lint docs, and open a PR with token fallback' -Test {
             $script:prepareWorkflow | Should -Match -RegularExpression 'git tag --list "v\$next"'
             $script:prepareWorkflow | Should -Match -RegularExpression 'Promote-UnreleasedChangelog\.ps1[^\r\n]*-AutoPopulateFromGit'
             $script:prepareWorkflow | Should -Match -RegularExpression 'Update-ModuleVersion\.ps1'
             $script:prepareWorkflow | Should -Match -RegularExpression 'Format-PlatyPSMarkdown\.ps1'
+            $script:prepareWorkflow | Should -Match -RegularExpression 'markdownlint-cli2 "docs/cmdlets/\*\.md"'
             $script:prepareWorkflow | Should -Match -RegularExpression 'Get-ReleaseNotes\.ps1[^\r\n]*-IncludeCompareLink'
             $script:prepareWorkflow | Should -Match -RegularExpression 'secrets\.RELEASE_TOKEN\s*\|\|\s*secrets\.GITHUB_TOKEN'
-            $script:prepareWorkflow | Should -Match -RegularExpression 'gh pr create --base main --head "\$RELEASE_BRANCH"'
+            $script:prepareWorkflow | Should -Match -RegularExpression 'GH_TOKEN="\$GITHUB_TOKEN" gh "\$@"'
+            $script:prepareWorkflow | Should -Match -RegularExpression 'run_gh_with_fallback pr create --base main --head "\$RELEASE_BRANCH"'
             $script:prepareWorkflow | Should -Not -Match -RegularExpression 'git push[^\r\n]*\bmain\b'
         }
 

@@ -31,6 +31,8 @@ env:
   POWERSHELL_VERSION: '7.7.0'
   # renovate: datasource=nuget depName=platyPS registryUrl=https://www.powershellgallery.com/api/v2
   PLATYPS_VERSION: '0.14.2'
+  # renovate: datasource=npm depName=markdownlint-cli2
+  MARKDOWNLINT_CLI2_VERSION: '0.24.2'
 
 jobs:
   prepare-release:
@@ -129,6 +131,22 @@ jobs:
           }
           & ./scripts/Format-PlatyPSMarkdown.ps1 -Path $docsPath
 
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+
+      - name: Lint and auto-fix generated cmdlet docs
+        run: |
+          set -euo pipefail
+          trap 'rm -rf node_modules package-lock.json' EXIT
+          npm install --no-save --ignore-scripts "markdownlint-cli2@${MARKDOWNLINT_CLI2_VERSION}"
+          EXIT_CODE=0
+          ./node_modules/.bin/markdownlint-cli2 "docs/cmdlets/*.md" || EXIT_CODE=$?
+          if [[ "$EXIT_CODE" -ne 0 ]]; then
+            echo "::warning file=docs/cmdlets::markdownlint-cli2 exited with code ${EXIT_CODE} after auto-fixing."
+          fi
+
       - name: Validate Greek release notes and build PR body
         shell: pwsh
         env:
@@ -159,14 +177,34 @@ jobs:
         if: ${{ !inputs.dry_run }}
         env:
           NEXT_VERSION: ${{ steps.version.outputs.next_version }}
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          GIT_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           RELEASE_BRANCH="release/v${NEXT_VERSION}"
-          ENCODED_TOKEN=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)
+          PR_TITLE="chore(release): prepare v${NEXT_VERSION}"
+          PR_BODY_FILE="/tmp/release-pr-body.md"
+          ENCODED_TOKEN=$(printf 'x-access-token:%s' "$GIT_TOKEN" | base64 -w 0)
           git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $ENCODED_TOKEN"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          push_release_branch() {
+            git fetch origin "refs/heads/${RELEASE_BRANCH}:refs/remotes/origin/${RELEASE_BRANCH}" 2>/dev/null || true
+            git push --force-with-lease origin "HEAD:${RELEASE_BRANCH}"
+          }
+
+          run_gh_with_fallback() {
+            if [[ -n "$RELEASE_TOKEN" ]]; then
+              if GH_TOKEN="$RELEASE_TOKEN" gh "$@"; then
+                return 0
+              fi
+              echo "Retrying gh $1 $2 with GITHUB_TOKEN after RELEASE_TOKEN attempt failed." >&2
+            fi
+            USED_FALLBACK_TOKEN="true"
+            GH_TOKEN="$GITHUB_TOKEN" gh "$@"
+          }
 
           git checkout -B "$RELEASE_BRANCH"
           git add CHANGELOG.md BridgeWatcher/BridgeWatcher.psd1 docs/cmdlets/*.md
@@ -175,16 +213,21 @@ jobs:
             exit 0
           fi
 
-          git commit -m "chore(release): prepare v${NEXT_VERSION}"
-          git fetch origin "$RELEASE_BRANCH" 2>/dev/null || true
-          git push --force-with-lease origin "HEAD:$RELEASE_BRANCH"
+          git commit -m "$PR_TITLE"
+          push_release_branch
 
-          EXISTING_PR=$(gh pr list --base main --head "$RELEASE_BRANCH" --state open --json number --jq '.[0].number // empty')
+          USED_FALLBACK_TOKEN="false"
+          EXISTING_PR=$(GH_TOKEN="$GITHUB_TOKEN" gh pr list --base main --head "$RELEASE_BRANCH" --state open --json number --jq '.[0].number // empty')
           if [[ -n "$EXISTING_PR" ]]; then
-            gh pr edit "$EXISTING_PR" --title "chore(release): prepare v${NEXT_VERSION}" --body-file /tmp/release-pr-body.md
+            run_gh_with_fallback pr edit "$EXISTING_PR" --title "$PR_TITLE" --body-file "$PR_BODY_FILE"
             echo "Updated existing release PR #${EXISTING_PR}"
           else
-            gh pr create --base main --head "$RELEASE_BRANCH" --title "chore(release): prepare v${NEXT_VERSION}" --body-file /tmp/release-pr-body.md
+            run_gh_with_fallback pr create --base main --head "$RELEASE_BRANCH" --title "$PR_TITLE" --body-file "$PR_BODY_FILE"
+            if [[ "$USED_FALLBACK_TOKEN" == "true" && -n "$RELEASE_TOKEN" ]]; then
+              COMMIT_EPOCH=$(git show -s --format=%ct HEAD)
+              GIT_COMMITTER_DATE="$((COMMIT_EPOCH + 1)) +0000" git commit --amend --no-edit
+              push_release_branch
+            fi
           fi
 
       - name: Clear temporary git auth header
