@@ -96,8 +96,8 @@ jobs:
           NEXT_VERSION: ${{ steps.version.outputs.next_version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $result = & ./scripts/Promote-UnreleasedChangelog.ps1 -Version $env:NEXT_VERSION -ChangelogPath './CHANGELOG.md'
-          Write-Output "Changelog promoted for v$($result.Version) (Updated=$($result.Updated), AlreadyPresent=$($result.AlreadyPresent), Bullets=$($result.BulletCount))"
+          $result = & ./scripts/Promote-UnreleasedChangelog.ps1 -Version $env:NEXT_VERSION -ChangelogPath './CHANGELOG.md' -AutoPopulateFromGit
+          Write-Output "Changelog prepared for v$($result.Version) (Updated=$($result.Updated), AlreadyPresent=$($result.AlreadyPresent), Source=$($result.Source), Bullets=$($result.BulletCount))"
 
       - name: Bump module manifest version
         shell: pwsh

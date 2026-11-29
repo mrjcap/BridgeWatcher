@@ -19,8 +19,21 @@ Release date formatted as yyyy-MM-dd (default: current date).
 .PARAMETER AllowEmpty
 Allows promoting an Unreleased section even when it contains no bullet entries.
 
+.PARAMETER AutoPopulateFromGit
+Falls back to deterministic runtime commit collection via Get-ReleasableChangelogEntry.ps1
+when the Unreleased section contains no bullet entries.
+
+.PARAMETER From
+Optional starting git ref forwarded to Get-ReleasableChangelogEntry.ps1 when AutoPopulateFromGit is used.
+
+.PARAMETER RepositoryPath
+Git repository path forwarded to Get-ReleasableChangelogEntry.ps1 when AutoPopulateFromGit is used (default: '.').
+
 .EXAMPLE
 ./scripts/Promote-UnreleasedChangelog.ps1 -Version '1.0.103'
+
+.EXAMPLE
+./scripts/Promote-UnreleasedChangelog.ps1 -Version '1.0.103' -AutoPopulateFromGit
 
 .EXAMPLE
 ./scripts/Promote-UnreleasedChangelog.ps1 -Version '1.1.0' -ChangelogPath './CHANGELOG.md' -Date '2026-11-28'
@@ -41,7 +54,17 @@ param(
     [string]$Date = (Get-Date -Format 'yyyy-MM-dd'),
 
     [Parameter()]
-    [switch]$AllowEmpty
+    [switch]$AllowEmpty,
+
+    [Parameter()]
+    [switch]$AutoPopulateFromGit,
+
+    [Parameter()]
+    [string]$From = '',
+
+    [Parameter()]
+    [ValidateNotNullOrEmpty()]
+    [string]$RepositoryPath = '.'
 )
 
 Set-StrictMode -Version Latest
@@ -144,6 +167,7 @@ if ([regex]::IsMatch($rawContent, $existingVersionPattern)) {
         AlreadyPresent = $true
         Version        = $normalizedVersion
         BulletCount    = 0
+        Source         = 'AlreadyPresent'
     }
 }
 
@@ -154,7 +178,27 @@ if (-not $match.Success) {
 }
 
 $populated = Get-PopulatedUnreleasedContent -UnreleasedBody $match.Groups[2].Value
-if ($populated.BulletCount -eq 0 -and -not $AllowEmpty) {
+$entrySource = if ($populated.BulletCount -gt 0) { 'Unreleased' } else { 'Empty' }
+
+if ($populated.BulletCount -eq 0 -and $AutoPopulateFromGit) {
+    $collectorPath = Join-Path -Path $PSScriptRoot -ChildPath 'Get-ReleasableChangelogEntry.ps1'
+    $collectorParams = @{
+        RepositoryPath = $RepositoryPath
+    }
+    if (-not [string]::IsNullOrWhiteSpace($From)) {
+        $collectorParams['From'] = $From
+    }
+    $generated = & $collectorPath @collectorParams
+    if ($generated.BulletCount -gt 0) {
+        $populated = [PSCustomObject]@{
+            Body        = $generated.Body
+            BulletCount = $generated.BulletCount
+        }
+        $entrySource = 'GitFallback'
+    } elseif (-not $AllowEmpty) {
+        throw "No unreleased changelog entries found under '## [Unreleased]' in $ChangelogPath and no releasable runtime commits were found since '$($generated.FromRef)'."
+    }
+} elseif ($populated.BulletCount -eq 0 -and -not $AllowEmpty) {
     throw "No unreleased changelog entries found under '## [Unreleased]' in $ChangelogPath. Add at least one bullet item before preparing a release."
 }
 
@@ -182,4 +226,5 @@ return [PSCustomObject]@{
     AlreadyPresent = $false
     Version        = $normalizedVersion
     BulletCount    = $populated.BulletCount
+    Source         = $entrySource
 }
