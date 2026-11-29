@@ -147,24 +147,24 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             }
 
             $base = $script:Config.Urls.BaseImage.TrimEnd('/')
-            $null = Get-BridgeStatusObject -Location 'isthmia' -Status $script:Config.Statuses.ClosedWithSchedule `
-                -Timestamp '2025-04-10T13:00:00Z' -ImageSrc "$base/CasePath.php" -Configuration $script:Config
-            $null = Get-BridgeStatusObject -Location 'isthmia' -Status $script:Config.Statuses.ClosedWithSchedule `
-                -Timestamp '2025-04-10T13:01:00Z' -ImageSrc "$base/casepath.php" -Configuration $script:Config
-            $null = Get-BridgeStatusObject -Location 'isthmia' -Status $script:Config.Statuses.ClosedWithSchedule `
-                -Timestamp '2025-04-10T13:02:00Z' -ImageSrc "$base/third.php" -Configuration $script:Config
-            $null = Get-BridgeStatusObject -Location 'isthmia' -Status $script:Config.Statuses.ClosedWithSchedule `
-                -Timestamp '2025-04-10T13:03:00Z' -ImageSrc "$base/fourth.php" -Configuration $script:Config
+            $common = @{
+                Location      = 'isthmia'
+                Status        = $script:Config.Statuses.ClosedWithSchedule
+                Timestamp     = '2025-04-10T13:00:00Z'
+                Configuration = $script:Config
+            }
+            foreach ($path in @('CasePath.php', 'casepath.php', 'third.php', 'fourth.php')) {
+                $null = Get-BridgeStatusObject @common -ImageSrc "$base/$path"
+            }
 
             $script:BridgeImageBytesByUrl.Count | Should -Be -ExpectedValue 4
             (Get-BridgeCachedImageBytes -Url "$base/CasePath.php")[0] | Should -Be -ExpectedValue 1
             (Get-BridgeCachedImageBytes -Url "$base/casepath.php")[0] | Should -Be -ExpectedValue 2
 
             $upperHostUrl = ($base -replace 'https://www\.topvision\.gr', 'HTTPS://WWW.TOPVISION.GR') + '/CasePath.php'
-            $null = Get-BridgeStatusObject -Location 'isthmia' -Status $script:Config.Statuses.ClosedWithSchedule `
-                -Timestamp '2025-04-10T13:04:00Z' -ImageSrc $upperHostUrl -Configuration $script:Config
-            $null = Get-BridgeStatusObject -Location 'isthmia' -Status $script:Config.Statuses.ClosedWithSchedule `
-                -Timestamp '2025-04-10T13:05:00Z' -ImageSrc "$base/fifth.php" -Configuration $script:Config
+            foreach ($src in @($upperHostUrl, "$base/fifth.php")) {
+                $null = Get-BridgeStatusObject @common -ImageSrc $src
+            }
 
             $script:BridgeImageBytesByUrl.Count | Should -Be -ExpectedValue 4
             $script:BridgeImageCacheOrder.Count | Should -Be -ExpectedValue 4

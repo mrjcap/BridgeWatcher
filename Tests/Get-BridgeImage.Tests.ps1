@@ -85,68 +85,32 @@ Describe -Name 'Get-BridgeImage' -Fixture {
             { Get-BridgeImage -Configuration $script:Config -HtmlContent $html -Location 'poseidonia' } | Should -Throw -ErrorId '*BridgeImageBlockNotFound*'
         }
 
-        It -Name 'Prefers the panel whose heading matches the bridge instead of bleeding from another panel body' -Test {
-            $html = @'
-<div class="panel panel-primary">
-    <h4><b>ΠΟΣΕΙΔΩΝΊΑ</b></h4>
-    <p>Εναλλακτική διαδρομή μέσω Ισθμίας</p>
-    <img src="image-bridge-always-close.php?10">
-</div>
-<div class="panel panel-primary">
-    <h4><b>ΙΣΘΜΊΑ</b></h4>
-    <img src="image-bridge-open-no-schedule.php?20">
-</div>
-'@
-            $result = Get-BridgeImage -Configuration $script:Config -HtmlContent $html -Location 'isthmia'
+        It -Name 'Selects the isolated bridge panel when <Case>' -TestCases @(
+            @{
+                Case     = 'another panel mentions the bridge name in its body'
+                Expected = 'image-bridge-open-no-schedule.php?20'
+                Html     = '<div class="panel panel-primary"><h4><b>ΠΟΣΕΙΔΩΝΊΑ</b></h4><p>Εναλλακτική διαδρομή μέσω Ισθμίας</p><img src="image-bridge-always-close.php?10"></div><div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?20"></div>'
+            }
+            @{
+                Case     = 'the matching panel has no heading tag'
+                Expected = 'image-bridge-open-no-schedule.php?30'
+                Html     = '<div class="panel panel-primary"><div class="panel-heading"><b>ΙΣΘΜΊΑ</b></div><img src="image-bridge-open-no-schedule.php?30"></div>'
+            }
+            @{
+                Case     = 'another panel has a bridge mention between two headings'
+                Expected = 'image-bridge-open-no-schedule.php?41'
+                Html     = '<div class="panel panel-primary"><h4><b>ΠΟΣΕΙΔΩΝΊΑ</b></h4><p>Εναλλακτική διαδρομή μέσω ΙΣΘΜΊΑ</p><h5>Λεπτομέρειες</h5><img src="image-bridge-always-close.php?40"></div><div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?41"></div>'
+            }
+            @{
+                Case     = 'a panel with another bridge heading precedes a headingless matching panel'
+                Expected = 'image-bridge-open-no-schedule.php?51'
+                Html     = '<div class="panel panel-primary"><h4><b>ΠΟΣΕΙΔΩΝΊΑ</b></h4><p>Σημείωση για ΙΣΘΜΊΑ</p><img src="image-bridge-always-close.php?50"></div><div class="panel panel-primary"><div class="panel-heading"><b>ΙΣΘΜΊΑ</b></div><img src="image-bridge-open-no-schedule.php?51"></div>'
+            }
+        ) -Test {
+            param([string]$Html, [string]$Expected)
+            $result = Get-BridgeImage -Configuration $script:Config -HtmlContent $Html -Location 'isthmia'
             $result.Count | Should -Be -ExpectedValue 1
-            $result[0].src | Should -Be -ExpectedValue 'image-bridge-open-no-schedule.php?20'
-        }
-
-        It -Name 'Falls back to matching panel text when no heading tag is present inside panel-primary' -Test {
-            $html = @'
-<div class="panel panel-primary">
-    <div class="panel-heading"><b>ΙΣΘΜΊΑ</b></div>
-    <img src="image-bridge-open-no-schedule.php?30">
-</div>
-'@
-            $result = Get-BridgeImage -Configuration $script:Config -HtmlContent $html -Location 'isthmia'
-            $result.Count | Should -Be -ExpectedValue 1
-            $result[0].src | Should -Be -ExpectedValue 'image-bridge-open-no-schedule.php?30'
-        }
-
-        It -Name 'Does not match a bridge name across a closing heading tag into body text and another heading' -Test {
-            $html = @'
-<div class="panel panel-primary">
-    <h4><b>ΠΟΣΕΙΔΩΝΊΑ</b></h4>
-    <p>Εναλλακτική διαδρομή μέσω ΙΣΘΜΊΑ</p>
-    <h5>Λεπτομέρειες</h5>
-    <img src="image-bridge-always-close.php?40">
-</div>
-<div class="panel panel-primary">
-    <h4><b>ΙΣΘΜΊΑ</b></h4>
-    <img src="image-bridge-open-no-schedule.php?41">
-</div>
-'@
-            $result = Get-BridgeImage -Configuration $script:Config -HtmlContent $html -Location 'isthmia'
-            $result.Count | Should -Be -ExpectedValue 1
-            $result[0].src | Should -Be -ExpectedValue 'image-bridge-open-no-schedule.php?41'
-        }
-
-        It -Name 'Excludes panels with another bridge heading during text fallback for headingless panels' -Test {
-            $html = @'
-<div class="panel panel-primary">
-    <h4><b>ΠΟΣΕΙΔΩΝΊΑ</b></h4>
-    <p>Σημείωση για ΙΣΘΜΊΑ</p>
-    <img src="image-bridge-always-close.php?50">
-</div>
-<div class="panel panel-primary">
-    <div class="panel-heading"><b>ΙΣΘΜΊΑ</b></div>
-    <img src="image-bridge-open-no-schedule.php?51">
-</div>
-'@
-            $result = Get-BridgeImage -Configuration $script:Config -HtmlContent $html -Location 'isthmia'
-            $result.Count | Should -Be -ExpectedValue 1
-            $result[0].src | Should -Be -ExpectedValue 'image-bridge-open-no-schedule.php?51'
+            $result[0].src | Should -Be -ExpectedValue $Expected
         }
     }
 }
