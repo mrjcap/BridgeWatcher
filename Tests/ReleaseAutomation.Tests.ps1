@@ -2,11 +2,69 @@
     BeforeAll -Scriptblock {
         $script:repoRoot = [System.IO.Path]::GetFullPath((Join-Path -Path $PSScriptRoot -ChildPath '..'))
         $script:promoteScript = Join-Path -Path $script:repoRoot -ChildPath 'scripts/Promote-UnreleasedChangelog.ps1'
+        $script:collectorScript = Join-Path -Path $script:repoRoot -ChildPath 'scripts/Get-ReleasableChangelogEntry.ps1'
         $script:releaseNotesScript = Join-Path -Path $script:repoRoot -ChildPath 'scripts/Get-ReleaseNotes.ps1'
         $script:prepareWorkflow = Get-Content -LiteralPath (Join-Path -Path $script:repoRoot -ChildPath '.github/workflows/prepare-release.yml') -Raw
         $script:releaseWorkflow = Get-Content -LiteralPath (Join-Path -Path $script:repoRoot -ChildPath '.github/workflows/release.yml') -Raw
         $script:publishWorkflow = Get-Content -LiteralPath (Join-Path -Path $script:repoRoot -ChildPath '.github/workflows/publish.yml') -Raw
         $script:repoChangelog = Get-Content -LiteralPath (Join-Path -Path $script:repoRoot -ChildPath 'CHANGELOG.md') -Raw
+
+        <#
+        .SYNOPSIS
+        Initializes an isolated git repository with a baseline v1.0.102 tag for changelog tests.
+        .DESCRIPTION
+        Creates a temporary repository directory, configures local git identity, writes a seed file,
+        commits it, and tags v1.0.102 so tests can commit realistic runtime and housekeeping changes.
+        .PARAMETER RepoPath
+        Target directory path for the temporary git repository.
+        #>
+        function script:Initialize-ReleaseTestRepo {
+            param([Parameter(Mandatory)][string]$RepoPath)
+            $null = New-Item -Path $RepoPath -ItemType Directory -Force
+            $null = git -C $RepoPath init -q
+            $null = git -C $RepoPath config user.name 'Test User'
+            $null = git -C $RepoPath config user.email 'test@example.com'
+            $null = git -C $RepoPath config commit.gpgsign false
+            $null = git -C $RepoPath config tag.gpgsign false
+            $seedDir = Join-Path -Path $RepoPath -ChildPath 'BridgeWatcher'
+            $null = New-Item -Path $seedDir -ItemType Directory -Force
+            Set-Content -LiteralPath (Join-Path -Path $seedDir -ChildPath 'seed.ps1') -Value '1' -Encoding utf8
+            $null = git -C $RepoPath add -A
+            $null = git -C $RepoPath commit -q -m 'chore: initial baseline'
+            $null = git -C $RepoPath tag 'v1.0.102'
+        }
+
+        <#
+        .SYNOPSIS
+        Writes a file and commits it in a temporary test git repository.
+        .DESCRIPTION
+        Creates parent directories as needed, updates the specified relative file path, stages it,
+        and commits it with the provided commit subject message.
+        .PARAMETER RepoPath
+        Root directory of the temporary git repository.
+        .PARAMETER RelativePath
+        Repository-relative path of the file to write.
+        .PARAMETER Content
+        File contents to write.
+        .PARAMETER Message
+        Git commit subject line.
+        #>
+        function script:Add-ReleaseTestCommit {
+            param(
+                [Parameter(Mandatory)][string]$RepoPath,
+                [Parameter(Mandatory)][string]$RelativePath,
+                [Parameter(Mandatory)][string]$Content,
+                [Parameter(Mandatory)][string]$Message
+            )
+            $target = Join-Path -Path $RepoPath -ChildPath $RelativePath
+            $parent = Split-Path -Path $target -Parent
+            if (-not (Test-Path -LiteralPath $parent)) {
+                $null = New-Item -Path $parent -ItemType Directory -Force
+            }
+            Set-Content -LiteralPath $target -Value $Content -Encoding utf8
+            $null = git -C $RepoPath add -A
+            $null = git -C $RepoPath commit -q -m $Message
+        }
     }
 
     Context -Name 'Promote-UnreleasedChangelog.ps1' -Fixture {
@@ -168,6 +226,140 @@
         }
     }
 
+    Context -Name 'Get-ReleasableChangelogEntry.ps1 and deterministic git fallback' -Fixture {
+        It -Name 'Collects only runtime commits, filters housekeeping, categorizes Greek and English titles, and wraps lines' -Test {
+            $repo = Join-Path -Path $TestDrive -ChildPath "repo-$(([guid]::NewGuid()).ToString('N'))"
+            Initialize-ReleaseTestRepo -RepoPath $repo
+
+            Add-ReleaseTestCommit -RepoPath $repo -RelativePath '.github/workflows/ci.yml' -Content 'ci: 1' -Message 'chore(ci): update workflow'
+            Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'Tests/Unit.Tests.ps1' -Content 'test: 1' -Message 'test(unit): isolate temp state'
+            Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'scripts/helper.ps1' -Content '1' -Message 'feat(release): add helper script'
+            Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'Docker/Dockerfile' -Content 'FROM alpine' -Message 'refactor(lint): wrap long dockerfile line'
+            Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'BridgeWatcher/Private/Write-BridgeLog.ps1' -Content '2' -Message 'fix(logging): resolve literal log paths (#142)'
+            Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'BridgeWatcher/Public/Send-BridgePushover.ps1' -Content '3' -Message 'feat(alerts): προσθήκη ελέγχου προτεραιότητας με αναλυτική περιγραφή που υπερβαίνει το όριο των εκατόν είκοσι χαρακτήρων για αυτόματη αναδίπλωση γραμμής (#150)'
+            Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'Docker/Dockerfile' -Content 'FROM alpine:3.24' -Message 'fix(security): upgrade Alpine packages for CVE-2026-9999 (#151)'
+            Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'run.ps1' -Content '4' -Message 'refactor(monitor): simplify startup polling loop (#152)'
+
+            $collected = & $script:collectorScript -RepositoryPath $repo -MaxLineLength 120
+
+            $collected.FromRef | Should -Be -ExpectedValue 'v1.0.102'
+            $collected.BulletCount | Should -Be -ExpectedValue 4
+            $collected.CommitCount | Should -Be -ExpectedValue 4
+            $collected.Body | Should -Match -RegularExpression '(?m)^### ✨ Χαρακτηριστικά$'
+            $collected.Body | Should -Match -RegularExpression '(?m)^### 🐛 Διορθώσεις$'
+            $collected.Body | Should -Match -RegularExpression '(?m)^### 🔒 Ασφάλεια$'
+            $collected.Body | Should -Match -RegularExpression '(?m)^### 🔄 Αλλαγές$'
+            $collected.Body | Should -Match -RegularExpression '- Resolve literal log paths \(#142\)\.'
+            $collected.Body | Should -Match -RegularExpression '- Προσθήκη ελέγχου προτεραιότητας'
+            $collected.Body | Should -Match -RegularExpression '- Upgrade Alpine packages for CVE-2026-9999 \(#151\)\.'
+            $collected.Body | Should -Match -RegularExpression '- Simplify startup polling loop \(#152\)\.'
+            $collected.Body | Should -Not -Match -RegularExpression 'fix\(logging\):|feat\(alerts\):|update workflow|isolate temp state|add helper script|wrap long dockerfile line'
+
+            foreach ($line in ($collected.Body -split "`n")) {
+                $line.Length | Should -BeLessOrEqual -ExpectedValue 120
+            }
+        }
+
+        It -Name 'Auto-populates CHANGELOG.md from git commits when Unreleased is empty and AutoPopulateFromGit is set' -Test {
+            $repo = Join-Path -Path $TestDrive -ChildPath "repo-$(([guid]::NewGuid()).ToString('N'))"
+            Initialize-ReleaseTestRepo -RepoPath $repo
+            Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'BridgeWatcher/Public/Update-BridgeStatus.ps1' -Content '2' -Message 'fix(export): απομόνωση σφαλμάτων καταγραφής (#146)'
+
+            $changelogPath = Join-Path -Path $repo -ChildPath 'CHANGELOG.md'
+            $initial = @(
+                '# Αρχείο Αλλαγών'
+                ''
+                '## [Unreleased]'
+                ''
+                '### ✨ Χαρακτηριστικά'
+                ''
+                '### 🐛 Διορθώσεις'
+                ''
+                '### 🔒 Ασφάλεια'
+                ''
+                '### 🔄 Αλλαγές'
+                ''
+                '## [1.0.102] - 2026-11-28'
+                ''
+                '### 🐛 Διορθώσεις'
+                ''
+                '- Προηγούμενη διόρθωση.'
+                ''
+            ) -join "`n"
+            [System.IO.File]::WriteAllText($changelogPath, $initial, [System.Text.UTF8Encoding]::new($true))
+
+            $result = & $script:promoteScript -Version '1.0.103' -ChangelogPath $changelogPath -Date '2026-12-01' -AutoPopulateFromGit -RepositoryPath $repo
+
+            $result.Updated | Should -BeTrue
+            $result.Source | Should -Be -ExpectedValue 'GitFallback'
+            $result.BulletCount | Should -Be -ExpectedValue 1
+
+            $notes = & $script:releaseNotesScript -Version 'v1.0.103' -Path $changelogPath -IncludeCompareLink -WarningAction Stop
+            $notes | Should -Match -RegularExpression '### 🐛 Διορθώσεις'
+            $notes | Should -Match -RegularExpression '- Απομόνωση σφαλμάτων καταγραφής \(#146\)\.'
+            $notes | Should -Match -RegularExpression '\*\*Πλήρες Αρχείο Αλλαγών\*\*: https://github\.com/mrjcap/BridgeWatcher/compare/v1\.0\.102\.\.\.v1\.0\.103'
+        }
+
+        It -Name 'Prefers existing Unreleased bullets over git fallback when both exist' -Test {
+            $repo = Join-Path -Path $TestDrive -ChildPath "repo-$(([guid]::NewGuid()).ToString('N'))"
+            Initialize-ReleaseTestRepo -RepoPath $repo
+            Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'BridgeWatcher/Public/Update-BridgeStatus.ps1' -Content '2' -Message 'fix(export): fallback commit that should not override'
+
+            $changelogPath = Join-Path -Path $repo -ChildPath 'CHANGELOG.md'
+            $initial = @(
+                '# Αρχείο Αλλαγών'
+                ''
+                '## [Unreleased]'
+                ''
+                '### 🐛 Διορθώσεις'
+                ''
+                '- Χειροκίνητη ελληνική σημείωση.'
+                ''
+                '## [1.0.102] - 2026-11-28'
+                ''
+                '### 🐛 Διορθώσεις'
+                ''
+                '- Προηγούμενη διόρθωση.'
+                ''
+            ) -join "`n"
+            [System.IO.File]::WriteAllText($changelogPath, $initial, [System.Text.UTF8Encoding]::new($true))
+
+            $result = & $script:promoteScript -Version '1.0.103' -ChangelogPath $changelogPath -Date '2026-12-01' -AutoPopulateFromGit -RepositoryPath $repo
+
+            $result.Updated | Should -BeTrue
+            $result.Source | Should -Be -ExpectedValue 'Unreleased'
+            $notes = & $script:releaseNotesScript -Version 'v1.0.103' -Path $changelogPath -WarningAction Stop
+            $notes | Should -Match -RegularExpression 'Χειροκίνητη ελληνική σημείωση'
+            $notes | Should -Not -Match -RegularExpression 'fallback commit'
+        }
+
+        It -Name 'Throws when Unreleased is empty and only non-runtime commits exist under AutoPopulateFromGit' -Test {
+            $repo = Join-Path -Path $TestDrive -ChildPath "repo-$(([guid]::NewGuid()).ToString('N'))"
+            Initialize-ReleaseTestRepo -RepoPath $repo
+            Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'Tests/Unit.Tests.ps1' -Content '1' -Message 'test: update unit test'
+
+            $changelogPath = Join-Path -Path $repo -ChildPath 'CHANGELOG.md'
+            $initial = @(
+                '# Αρχείο Αλλαγών'
+                ''
+                '## [Unreleased]'
+                ''
+                '### 🐛 Διορθώσεις'
+                ''
+                '## [1.0.102] - 2026-11-28'
+                ''
+                '### 🐛 Διορθώσεις'
+                ''
+                '- Προηγούμενη διόρθωση.'
+                ''
+            ) -join "`n"
+            [System.IO.File]::WriteAllText($changelogPath, $initial, [System.Text.UTF8Encoding]::new($true))
+
+            { & $script:promoteScript -Version '1.0.103' -ChangelogPath $changelogPath -AutoPopulateFromGit -RepositoryPath $repo } |
+                Should -Throw -ExpectedMessage '*no releasable runtime commits*'
+        }
+    }
+
     Context -Name 'Repository CHANGELOG.md and two-stage release workflows' -Fixture {
         It -Name 'Keeps an Unreleased section at the top of CHANGELOG.md' -Test {
             $script:repoChangelog | Should -Match -RegularExpression '(?m)^## \[Unreleased\]$'
@@ -179,7 +371,7 @@
 
         It -Name 'Configures prepare-release.yml to promote Unreleased, bump manifest, regenerate docs, and open a PR with RELEASE_TOKEN' -Test {
             $script:prepareWorkflow | Should -Match -RegularExpression 'git tag --list "v\$next"'
-            $script:prepareWorkflow | Should -Match -RegularExpression 'Promote-UnreleasedChangelog\.ps1'
+            $script:prepareWorkflow | Should -Match -RegularExpression 'Promote-UnreleasedChangelog\.ps1[^\r\n]*-AutoPopulateFromGit'
             $script:prepareWorkflow | Should -Match -RegularExpression 'Update-ModuleVersion\.ps1'
             $script:prepareWorkflow | Should -Match -RegularExpression 'Format-PlatyPSMarkdown\.ps1'
             $script:prepareWorkflow | Should -Match -RegularExpression 'Get-ReleaseNotes\.ps1[^\r\n]*-IncludeCompareLink'
