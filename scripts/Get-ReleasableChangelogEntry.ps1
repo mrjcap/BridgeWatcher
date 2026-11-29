@@ -90,12 +90,17 @@ function Resolve-StartingGitRef {
         }
     }
 
-    $tagOutput = @(git -C $RepositoryPath describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' $To 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $tagOutput.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($tagOutput[0])) {
-        $latestTag = $tagOutput[0].Trim()
-        return [PSCustomObject]@{
-            Ref       = $latestTag
-            RangeSpec = "$latestTag..$To"
+    $tagOutput = @(git -C $RepositoryPath tag --merged $To --sort=-version:refname 'v[0-9]*.[0-9]*.[0-9]*' 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $tagOutput.Count -gt 0) {
+        $latestStableTag = $tagOutput |
+            ForEach-Object -Process { $_.Trim() } |
+            Where-Object -FilterScript { $_ -match '^v\d+\.\d+\.\d+$' } |
+            Select-Object -First 1
+        if (-not [string]::IsNullOrWhiteSpace($latestStableTag)) {
+            return [PSCustomObject]@{
+                Ref       = $latestStableTag
+                RangeSpec = "$latestStableTag..$To"
+            }
         }
     }
 
@@ -112,9 +117,9 @@ function Resolve-StartingGitRef {
 Executes git log with NUL-delimited output and returns raw UTF-8 stdout.
 
 .DESCRIPTION
-Starts git with explicit argument list, UTF-8 stdout decoding, asynchronous stderr capture,
-and deterministic process disposal so filenames with Unicode or special characters are
-never C-quoted or split across lines.
+Starts git with explicit argument list, forced UTF-8 commit encoding, UTF-8 stdout decoding,
+asynchronous stderr capture, and deterministic process disposal so filenames with Unicode or
+special characters are never C-quoted or split across lines.
 
 .PARAMETER RepositoryPath
 Path to the git repository root.
@@ -143,7 +148,7 @@ function Invoke-GitLogNulOutput {
     )
 
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new('git')
-    $gitArgs = @('-C', $RepositoryPath, 'log', $RangeSpec, '--no-merges', '--name-only', '-z', "--pretty=format:$Marker%x00%s%x00")
+    $gitArgs = @('-C', $RepositoryPath, 'log', $RangeSpec, '--no-merges', '--encoding=UTF-8', '--name-only', '-z', "--pretty=format:$Marker%x00%s%x00")
     foreach ($arg in $gitArgs) {
         $null = $startInfo.ArgumentList.Add($arg)
     }
@@ -165,6 +170,43 @@ function Invoke-GitLogNulOutput {
         return $stdout
     } finally {
         $process.Dispose()
+    }
+}
+
+<#
+.SYNOPSIS
+Parses a single NUL-delimited commit block into a Subject and Files record.
+
+.DESCRIPTION
+Extracts the commit subject from the first NUL-delimited token and collects all subsequent
+non-empty file paths while stripping Git's single leading newline separator on the first path.
+
+.PARAMETER Block
+The raw substring following a commit marker in NUL-delimited git log output.
+#>
+function ConvertFrom-GitCommitBlock {
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string]$Block
+    )
+
+    $tokens = $Block -split "`0"
+    $subject = if ($tokens.Count -gt 0) { $tokens[0].Trim() } else { '' }
+    $files = [System.Collections.Generic.List[string]]::new()
+
+    for ($i = 1; $i -lt $tokens.Count; $i++) {
+        $filePath = if ($i -eq 1 -and $tokens[$i].StartsWith("`n")) { $tokens[$i].Substring(1) } else { $tokens[$i] }
+        if (-not [string]::IsNullOrWhiteSpace($filePath)) {
+            $files.Add($filePath)
+        }
+    }
+
+    return [PSCustomObject]@{
+        Subject = $subject
+        Files   = $files.ToArray()
     }
 }
 
@@ -202,46 +244,10 @@ function Get-GitCommitRecord {
         return $records.ToArray()
     }
 
-    $tokens = $rawOutput -split "`0"
-    $currentSubject = $null
-    $currentFiles = [System.Collections.Generic.List[string]]::new()
-    $expectSubject = $false
-    $expectFirstFile = $false
-
-    foreach ($token in $tokens) {
-        if ($token -eq $marker) {
-            if ($null -ne $currentSubject) {
-                $records.Add([PSCustomObject]@{
-                    Subject = $currentSubject
-                    Files   = $currentFiles.ToArray()
-                })
-            }
-            $currentSubject = $null
-            $currentFiles.Clear()
-            $expectSubject = $true
-            $expectFirstFile = $false
-            continue
-        }
-
-        if ($expectSubject) {
-            $currentSubject = $token.Trim()
-            $expectSubject = $false
-            $expectFirstFile = $true
-            continue
-        }
-
-        $filePath = if ($expectFirstFile -and $token.StartsWith("`n")) { $token.Substring(1) } else { $token }
-        $expectFirstFile = $false
-        if (-not [string]::IsNullOrWhiteSpace($filePath)) {
-            $currentFiles.Add($filePath)
-        }
-    }
-
-    if ($null -ne $currentSubject) {
-        $records.Add([PSCustomObject]@{
-            Subject = $currentSubject
-            Files   = $currentFiles.ToArray()
-        })
+    $delimiter = "$marker`0"
+    $blocks = $rawOutput -split ([regex]::Escape($delimiter))
+    for ($i = 1; $i -lt $blocks.Count; $i++) {
+        $records.Add((ConvertFrom-GitCommitBlock -Block $blocks[$i]))
     }
 
     return $records.ToArray()

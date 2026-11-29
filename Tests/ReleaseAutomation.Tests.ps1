@@ -271,6 +271,8 @@
             Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'Docker/Dockerfile' -Content 'FROM alpine' -Message 'refactor(lint): wrap long dockerfile line'
             Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'BridgeWatcher/Private/Write-BridgeLog.ps1' -Content '2' -Message 'fix(logging): resolve literal log paths (#142)'
             Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'BridgeWatcher/Private/Δοκιμή.ps1' -Content '5' -Message 'Διόρθωση απόκρισης OCR'
+            $null = git -C $repo tag 'v1.0.103-rc.1'
+            $null = git -C $repo config i18n.logOutputEncoding 'ISO-8859-7'
             Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'BridgeWatcher/Public/Send-BridgePushover.ps1' -Content '3' -Message 'feat(alerts): προσθήκη ελέγχου προτεραιότητας με αναλυτική περιγραφή που υπερβαίνει το όριο των εκατόν είκοσι χαρακτήρων για αυτόματη αναδίπλωση γραμμής (#150)'
             Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'Docker/Dockerfile' -Content 'FROM alpine:3.24' -Message 'fix(security): upgrade Alpine packages for CVE-2026-9999 (#151)'
             Add-ReleaseTestCommit -RepoPath $repo -RelativePath 'run.ps1' -Content '4' -Message 'refactor(monitor): simplify startup polling loop (#152)'
