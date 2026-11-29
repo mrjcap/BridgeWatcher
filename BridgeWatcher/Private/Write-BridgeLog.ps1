@@ -26,7 +26,7 @@ function Remove-BridgeExpiredLogFile {
     )
 
     $cutoff = (Get-Date).AddDays(-$RetentionDays)
-    Get-ChildItem -Path $LogDirectory -Filter 'BridgeWatcher-*.log' -File -ErrorAction SilentlyContinue |
+    Get-ChildItem -LiteralPath $LogDirectory -Filter 'BridgeWatcher-*.log' -File -ErrorAction SilentlyContinue |
         Where-Object -FilterScript { $_.LastWriteTime -lt $cutoff } |
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
@@ -80,8 +80,8 @@ function Write-BridgeLog {
         'Debug' { Write-Debug -Message $output }
         'Warning' { Write-Warning -Message $output }
     }
-    $logDir = $Configuration.Defaults.LogDirectory
-    if (-not (Test-Path -Path $logDir)) {
+    $logDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Configuration.Defaults.LogDirectory)
+    if (-not (Test-Path -LiteralPath $logDir)) {
         $newItemSplat = @{
             Path     = $logDir
             ItemType = 'Directory'
@@ -89,15 +89,16 @@ function Write-BridgeLog {
         }
         [void](New-Item @newItemSplat)
     }
-    $dateStr = (Get-Date).ToString('yyyy-MM-dd')
-    $timeStr = (Get-Date).ToString('HH:mm:ss')
+    $now = Get-Date
+    $dateStr = $now.ToString('yyyy-MM-dd')
+    $timeStr = $now.ToString('HH:mm:ss')
 
     $joinPathSplat = @{
         Path      = $logDir
         ChildPath = "BridgeWatcher-$dateStr.log"
     }
     $logPath = Join-Path @joinPathSplat
-    $isNewDailyLog = -not (Test-Path -Path $logPath)
+    $isNewDailyLog = -not (Test-Path -LiteralPath $logPath)
     $logLine = "[$timeStr] [$Stage] $Message"
 
     try {
@@ -105,7 +106,7 @@ function Write-BridgeLog {
         $isLegacyPowerShell = if ($isLegacy) { $env:IsLegacyPowerShell -eq 'true' } else { $PSVersionTable.PSVersion.Major -lt 6 }
         $encodingVal = if ($isLegacyPowerShell) { 'utf8' } else { 'utf8BOM' }
         $addContentSplat = @{
-            Path        = $logPath
+            LiteralPath = $logPath
             Value       = $logLine
             Encoding    = $encodingVal
             ErrorAction = 'Stop'
