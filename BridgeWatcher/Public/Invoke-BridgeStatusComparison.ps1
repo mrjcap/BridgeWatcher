@@ -1,5 +1,31 @@
 ﻿<#
     .SYNOPSIS
+    Checks whether a bridge record defines the specified property or key.
+
+    .DESCRIPTION
+    Inspects either an IDictionary or a PSObject to determine whether the named property exists on the bridge record.
+
+    .PARAMETER InputObject
+    The bridge record to inspect.
+
+    .PARAMETER PropertyName
+    The property or dictionary key name to look up.
+    #>
+function Test-BridgeRecordHasProperty {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][object]$InputObject,
+        [Parameter(Mandatory)][string]$PropertyName
+    )
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        return $InputObject.Contains($PropertyName)
+    }
+    return ($null -ne $InputObject.PSObject.Properties[$PropertyName])
+}
+
+<#
+    .SYNOPSIS
     Αντιγράφει ιδιότητες OCR από την προηγούμενη στην τρέχουσα εγγραφή γέφυρας.
 
     .DESCRIPTION
@@ -75,11 +101,7 @@ function Get-BridgeRawComparisonDiff {
 
     $scheduledStatus = $Configuration.Statuses.ClosedWithSchedule
     $imageProperty = {
-        $hasHashProperty = if ($_ -is [System.Collections.IDictionary]) {
-            $_.Contains('ImageHash')
-        } else {
-            $null -ne $_.PSObject.Properties['ImageHash']
-        }
+        $hasHashProperty = Test-BridgeRecordHasProperty -InputObject $_ -PropertyName 'ImageHash'
         if ($_.GefyraStatus -eq $scheduledStatus -and $hasHashProperty) {
             $hash = Get-BridgeOptionalProperty -InputObject $_ -PropertyName 'ImageHash'
             if (-not [string]::IsNullOrEmpty([string]$hash)) { $hash }
@@ -154,15 +176,13 @@ function Test-BridgeChangeIsActionable {
         return $false
     }
 
-    $currentHasHashProperty = $false
-    if ($currentBridge) {
-        $currentHasHashProperty = if ($currentBridge -is [System.Collections.IDictionary]) {
-            $currentBridge.Contains('ImageHash')
-        } else {
-            $null -ne $currentBridge.PSObject.Properties['ImageHash']
-        }
-    }
-    if ($currentHasHashProperty -and [string]::IsNullOrEmpty([string](Get-BridgeOptionalProperty -InputObject $currentBridge -PropertyName 'ImageHash'))) {
+    $currentHasHashProperty = ($null -ne $currentBridge) -and (Test-BridgeRecordHasProperty -InputObject $currentBridge -PropertyName 'ImageHash')
+    $currentHash = Get-BridgeOptionalProperty -InputObject $currentBridge -PropertyName 'ImageHash'
+    $missingCurrentHash = $currentHasHashProperty -and [string]::IsNullOrEmpty([string]$currentHash)
+    $prevUrl = Get-BridgeOptionalProperty -InputObject $prevBridge -PropertyName 'ImageUrl'
+    $currUrl = Get-BridgeOptionalProperty -InputObject $currentBridge -PropertyName 'ImageUrl'
+    $unchangedLegacyUrl = (-not $currentHasHashProperty) -and ($currUrl -eq $prevUrl)
+    if ($missingCurrentHash -or $unchangedLegacyUrl) {
         $logSplat.Message = "Αποτυχία λήψης νέου hash. Επαναχρησιμοποίηση προηγούμενου hash για την $($Change.GefyraName)."
         Write-BridgeLog @logSplat -Configuration $Configuration
         Copy-BridgePreviousOcrProperty -PreviousBridge $prevBridge -CurrentBridge $currentBridge -PropertyNames $ocrProps
