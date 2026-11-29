@@ -137,6 +137,55 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         $expiredLog | Should -Exist
         (Get-Content -Path $todayLog -Raw) | Should -Match -RegularExpression 'Second daily log entry'
     }
+
+    It -Name 'Writes and prunes logs literally when LogDirectory contains wildcard brackets' -Test {
+        $bracketRoot = Join-Path -Path $TestDrive -ChildPath 'bracket-isolation'
+        $bracketDir = Join-Path -Path $bracketRoot -ChildPath (Join-Path -Path 'monitor[1]' -ChildPath 'logs')
+        $siblingDir = Join-Path -Path $bracketRoot -ChildPath (Join-Path -Path 'monitor1' -ChildPath 'logs')
+        $null = New-Item -Path $bracketDir -ItemType Directory -Force
+        $null = New-Item -Path $siblingDir -ItemType Directory -Force
+
+        $todayStr = (Get-Date).ToString('yyyy-MM-dd')
+        $siblingToday = Join-Path -Path $siblingDir -ChildPath "BridgeWatcher-$todayStr.log"
+        $siblingExpired = Join-Path -Path $siblingDir -ChildPath 'BridgeWatcher-2020-01-01.log'
+        $bracketExpired = Join-Path -Path $bracketDir -ChildPath 'BridgeWatcher-2020-01-01.log'
+
+        Set-Content -LiteralPath $siblingToday -Value 'sibling-only' -Encoding utf8
+        Set-Content -LiteralPath $siblingExpired -Value 'sibling-expired' -Encoding utf8
+        (Get-Item -LiteralPath $siblingExpired).LastWriteTime = (Get-Date).AddDays(-30)
+        Set-Content -LiteralPath $bracketExpired -Value 'bracket-expired' -Encoding utf8
+        (Get-Item -LiteralPath $bracketExpired).LastWriteTime = (Get-Date).AddDays(-30)
+
+        $cfg = New-BridgeConfiguration -LogDirectory $bracketDir
+        Write-BridgeLog -Configuration $cfg -Stage 'Ανάλυση' -Message 'literal bracket entry'
+
+        $bracketToday = Join-Path -Path $bracketDir -ChildPath "BridgeWatcher-$todayStr.log"
+        Test-Path -LiteralPath $bracketToday | Should -BeTrue
+        (Get-Content -LiteralPath $bracketToday -Raw) | Should -Match -RegularExpression 'literal bracket entry'
+        (Get-Content -LiteralPath $siblingToday -Raw) | Should -Not -Match -RegularExpression 'literal bracket entry'
+        Test-Path -LiteralPath $bracketExpired | Should -BeFalse
+        Test-Path -LiteralPath $siblingExpired | Should -BeTrue
+    }
+
+    It -Name 'Uses a single clock read so date filename and line timestamp stay aligned across midnight' -Test {
+        $midnightDir = Join-Path -Path $TestDrive -ChildPath 'midnight-single-read'
+        $null = New-Item -Path $midnightDir -ItemType Directory -Force
+        $script:clockReads = 0
+        Mock -CommandName Get-Date -MockWith {
+            $script:clockReads++
+            if ($script:clockReads -eq 1) {
+                return [datetime]::new(2026, 11, 29, 23, 59, 59)
+            }
+            return [datetime]::new(2026, 11, 30, 0, 0, 0)
+        }
+
+        $cfg = New-BridgeConfiguration -LogDirectory $midnightDir
+        Write-BridgeLog -Configuration $cfg -Stage 'Ανάλυση' -Message 'midnight single read'
+
+        $day1File = Join-Path -Path $midnightDir -ChildPath 'BridgeWatcher-2026-11-29.log'
+        Test-Path -LiteralPath $day1File | Should -BeTrue
+        (Get-Content -LiteralPath $day1File -Raw) | Should -Match -RegularExpression '^\[23:59:59\] \[Ανάλυση\] midnight single read'
+    }
 }
 
 
