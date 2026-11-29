@@ -231,6 +231,50 @@ Describe -Name 'Get-BridgeStatusMonitor' -Fixture {
             $script:bindingAttemptCount | Should -Be -ExpectedValue 1
             Should -Invoke -CommandName Start-Sleep -Times 0 -Exactly
         }
+
+        It -Name 'Honors outage tolerance and recovers when error log write fails during a transient poll error' -Test {
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Write-Warning -MockWith {}
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            Mock -CommandName Write-BridgeLog -ParameterFilter { $Level -eq $script:Config.LoggingConfig.WarningLevel } -MockWith {
+                throw [System.IO.IOException]::new('Disk full during error log')
+            }
+
+            $cfg = New-BridgeConfiguration -MaxConsecutiveFailures 3 -DefaultIntervalSeconds 1
+            $script:attemptCounter = 0
+            $flakyAction = {
+                $script:attemptCounter++
+                if ($script:attemptCounter -eq 1) {
+                    throw 'Transient upstream outage'
+                }
+                return 'recovered'
+            }
+
+            { Get-BridgeStatusMonitor -Configuration $cfg -OutputFile 'test.json' -MaxIterations 2 -IntervalSeconds 1 -Action $flakyAction } | Should -Not -Throw
+            $script:attemptCounter | Should -Be -ExpectedValue 2
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Disk full during error log*' }
+        }
+
+        It -Name 'Preserves MONITOR_LOOP_FAILED with poll inner exception when outage tolerance is reached and error logging also fails' -Test {
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Write-Warning -MockWith {}
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            Mock -CommandName Write-BridgeLog -ParameterFilter { $Level -eq $script:Config.LoggingConfig.WarningLevel } -MockWith {
+                throw [System.IO.IOException]::new('Disk full during error log')
+            }
+
+            $cfg = New-BridgeConfiguration -MaxConsecutiveFailures 2 -DefaultIntervalSeconds 1
+            $err = $null
+            try {
+                Get-BridgeStatusMonitor -Configuration $cfg -OutputFile 'test.json' -MaxIterations 5 -IntervalSeconds 1 -Action { throw 'Upstream 503' }
+            } catch {
+                $err = $_
+            }
+
+            $err | Should -Not -BeNullOrEmpty
+            ($err.FullyQualifiedErrorId -split ',')[0] | Should -BeExactly -ExpectedValue 'MONITOR_LOOP_FAILED'
+            $err.Exception.InnerException.Message | Should -BeExactly -ExpectedValue 'Upstream 503'
+        }
     }
 }
 

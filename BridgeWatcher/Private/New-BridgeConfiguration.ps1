@@ -1,5 +1,84 @@
 ﻿<#
 .SYNOPSIS
+Validates numeric bounds on configuration defaults loaded from overrides.
+
+.DESCRIPTION
+Ensures IntervalSeconds, MaxIterations, and MaxConsecutiveFailures remain integers within supported ranges after merging external configuration overrides.
+
+.PARAMETER Defaults
+The Defaults sub-object from the BridgeWatcher configuration.
+#>
+function Assert-BridgeConfigurationDefault {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNull()]
+        [PSCustomObject]$Defaults
+    )
+
+    $defaultBounds = @{
+        IntervalSeconds        = @(1, 3600)
+        MaxIterations          = @(0, 1000)
+        MaxConsecutiveFailures = @(1, 1440)
+    }
+    foreach ($boundName in $defaultBounds.Keys) {
+        $bound = $defaultBounds[$boundName]
+        $val = $Defaults.$boundName
+        $isInteger = ($val -is [int]) -or ($val -is [long])
+        if (-not $isInteger -or $val -lt $bound[0] -or $val -gt $bound[1]) {
+            throw [System.ArgumentOutOfRangeException]::new(
+                $boundName,
+                $val,
+                "Configuration Defaults.$boundName must be an integer between $($bound[0]) and $($bound[1])."
+            )
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+Imports external JSON configuration overrides into a configuration object.
+
+.DESCRIPTION
+Reads a JSON configuration file, merges any Urls and Defaults properties onto the target configuration, and validates numeric default bounds.
+
+.PARAMETER Config
+The BridgeWatcher configuration object to update.
+
+.PARAMETER ConfigurationPath
+The path to the JSON override file.
+#>
+function Import-BridgeConfigurationOverride {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNull()]
+        [PSCustomObject]$Config,
+
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$ConfigurationPath
+    )
+
+    if (-not (Test-Path -LiteralPath $ConfigurationPath)) {
+        throw [System.IO.FileNotFoundException]::new("Configuration file not found: $ConfigurationPath", $ConfigurationPath)
+    }
+    $rawJson = Get-Content -LiteralPath $ConfigurationPath -Raw -Encoding utf8
+    $fileConfig = ConvertFrom-Json -InputObject $rawJson
+    foreach ($section in @('Urls', 'Defaults')) {
+        $sectionProp = $fileConfig.PSObject.Properties[$section]
+        if ($null -eq $sectionProp -or $null -eq $sectionProp.Value) {
+            continue
+        }
+        foreach ($prop in $sectionProp.Value.PSObject.Properties) {
+            $Config.$section | Add-Member -MemberType NoteProperty -Name $prop.Name -Value $prop.Value -Force
+        }
+    }
+    Assert-BridgeConfigurationDefault -Defaults $Config.Defaults
+}
+
+<#
+.SYNOPSIS
 Δημιουργεί ένα configuration object για το BridgeWatcher module.
 
 .DESCRIPTION
@@ -147,19 +226,7 @@ function New-BridgeConfiguration {
     }
 
     if (-not [string]::IsNullOrWhiteSpace($ConfigurationPath)) {
-        if (-not (Test-Path -LiteralPath $ConfigurationPath)) {
-            throw [System.IO.FileNotFoundException]::new("Configuration file not found: $ConfigurationPath", $ConfigurationPath)
-        }
-        $rawJson = Get-Content -LiteralPath $ConfigurationPath -Raw -Encoding utf8
-        $fileConfig = ConvertFrom-Json -InputObject $rawJson
-        foreach ($section in @('Urls', 'Defaults')) {
-            $sectionProp = $fileConfig.PSObject.Properties[$section]
-            if ($null -ne $sectionProp -and $null -ne $sectionProp.Value) {
-                foreach ($prop in $sectionProp.Value.PSObject.Properties) {
-                    $config.$section | Add-Member -MemberType NoteProperty -Name $prop.Name -Value $prop.Value -Force
-                }
-            }
-        }
+        Import-BridgeConfigurationOverride -Config $config -ConfigurationPath $ConfigurationPath
     }
 
     $config.psobject.TypeNames.Insert(0, 'BridgeWatcher.Configuration')
