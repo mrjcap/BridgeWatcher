@@ -138,6 +138,19 @@ Describe -Name 'New-BridgeConfiguration' -Fixture {
             $config.Urls.Source | Should -Be -ExpectedValue 'https://partial.example.com/'
             $config.Defaults.IntervalSeconds | Should -Be -ExpectedValue 300
         }
+
+        It -Name 'Rejects out-of-range Defaults overrides in ConfigurationPath JSON (<Case>)' -TestCases @(
+            @{ Case = 'negative IntervalSeconds'; Json = '{"Defaults":{"IntervalSeconds":-1}}'; Expected = '*IntervalSeconds*' }
+            @{ Case = 'negative MaxIterations'; Json = '{"Defaults":{"MaxIterations":-1}}'; Expected = '*MaxIterations*' }
+            @{ Case = 'zero MaxConsecutiveFailures'; Json = '{"Defaults":{"MaxConsecutiveFailures":0}}'; Expected = '*MaxConsecutiveFailures*' }
+            @{ Case = 'non-integer IntervalSeconds'; Json = '{"Defaults":{"IntervalSeconds":"fast"}}'; Expected = '*IntervalSeconds*' }
+        ) -Test {
+            param([string]$Case, [string]$Json, [string]$Expected)
+            $null = $Case
+            $badPath = Join-Path -Path $TestDrive -ChildPath 'invalid-defaults.json'
+            Set-Content -LiteralPath $badPath -Value $Json -Encoding utf8
+            { New-BridgeConfiguration -ConfigurationPath $badPath } | Should -Throw -ExpectedMessage $Expected
+        }
     }
 
     Context -Name 'Parameter overrides' -Fixture {

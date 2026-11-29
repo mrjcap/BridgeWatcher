@@ -160,6 +160,22 @@ function New-BridgeConfiguration {
                 }
             }
         }
+        $defaultBounds = @{
+            IntervalSeconds        = @(1, 3600)
+            MaxIterations          = @(0, 1000)
+            MaxConsecutiveFailures = @(1, 1440)
+        }
+        foreach ($boundName in $defaultBounds.Keys) {
+            $bound = $defaultBounds[$boundName]
+            $val = $config.Defaults.$boundName
+            if (($val -isnot [int] -and $val -isnot [long]) -or ($val -lt $bound[0]) -or ($val -gt $bound[1])) {
+                throw [System.ArgumentOutOfRangeException]::new(
+                    $boundName,
+                    $val,
+                    "Configuration Defaults.$boundName must be an integer between $($bound[0]) and $($bound[1])."
+                )
+            }
+        }
     }
 
     $config.psobject.TypeNames.Insert(0, 'BridgeWatcher.Configuration')

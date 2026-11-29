@@ -219,19 +219,28 @@ function Get-BridgeStatusMonitor {
                 if ($_.Exception -is [System.Management.Automation.ParameterBindingException]) {
                     $PSCmdlet.ThrowTerminatingError($_)
                 }
+                $pollError = $_
                 $consecutiveFailures++
                 $errorMessage = $Configuration.ErrorMessages.MonitoringError
 
                 $writeBridgeLogSplat = @{
                     Stage   = $Configuration.LoggingConfig.ErrorStage
-                    Message = "${errorMessage}: $($_) $iteration"
+                    Message = "${errorMessage}: $pollError $iteration"
                     Level   = $Configuration.LoggingConfig.WarningLevel
                 }
-                Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+                $appendFailure = $null
+                try {
+                    Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration -ErrorAction Stop
+                } catch {
+                    $appendFailure = $_
+                }
+                if ($null -ne $appendFailure) {
+                    Write-Warning -Message "Monitoring error could not be written to log file: $($appendFailure.Exception.Message)" -WarningAction Continue
+                }
 
                 if ($consecutiveFailures -ge $maxConsecutiveFailures) {
                     $PSCmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(
-                        [System.Exception]::new("Monitoring failed $consecutiveFailures consecutive times. Halting.", $_.Exception),
+                        [System.Exception]::new("Monitoring failed $consecutiveFailures consecutive times. Halting.", $pollError.Exception),
                         'MONITOR_LOOP_FAILED',
                         [System.Management.Automation.ErrorCategory]::OperationStopped,
                         $null
