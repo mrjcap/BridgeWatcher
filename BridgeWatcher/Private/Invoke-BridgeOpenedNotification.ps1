@@ -53,11 +53,13 @@ function Invoke-BridgeOpenedNotification {
     process {
         foreach ($entry in $CurrentState) {
             if ($null -ne $entry -and $Configuration.Statuses.Open -eq $entry.GefyraStatus) {
+                $entryTimestamp = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'Timestamp'
+                $entryImageUrl = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'ImageUrl'
                 $logDetails = @"
 Γέφυρα        : $($entry.GefyraName)
 Κατάσταση     : $($entry.GefyraStatus)
-Χρονική στιγμή: $($entry.Timestamp)
-Εικόνα        : $($entry.ImageUrl)
+Χρονική στιγμή: $entryTimestamp
+Εικόνα        : $entryImageUrl
 "@
                 $writeBridgeLogSplat = @{
                     Stage   = 'Ανάλυση'

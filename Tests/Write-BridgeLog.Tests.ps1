@@ -69,6 +69,30 @@ Describe -Name 'Write-BridgeLog' -Fixture {
                 $Message -like '*Failed to write to log file*Access denied*'
             }
         }
+
+        It -Name 'Stops cleanly inside try/catch with one warning when log directory creation fails' -Test {
+            Mock -CommandName New-Item -MockWith { Write-Error -Message 'Cannot create log directory' }
+            Mock -CommandName Add-Content -MockWith {}
+            Mock -CommandName Write-Warning -MockWith {}
+
+            { Write-BridgeLog -Configuration $script:Config -Stage 'Ανάλυση' -Message 'Test message' -ErrorAction Continue } | Should -Throw -ExpectedMessage '*Cannot create log directory*'
+
+            Should -Invoke -CommandName Add-Content -Times 0 -Exactly -Scope It
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter {
+                $Message -like '*Failed to write to log file*Cannot create log directory*'
+            }
+        }
+
+        It -Name 'Write-BridgeLogSafe warns instead of throwing when Write-BridgeLog fails' -Test {
+            Mock -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Log disk full') }
+            Mock -CommandName Write-Warning -MockWith {}
+
+            { Write-BridgeLogSafe -Configuration $script:Config -Stage 'Ανάλυση' -Message 'Safe test' -WarningPrefix 'Safe prefix' } | Should -Not -Throw
+
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter {
+                $Message -eq 'Safe prefix: Log disk full'
+            }
+        }
     }
 
     Context -Name 'Legacy Encoding' -Fixture {

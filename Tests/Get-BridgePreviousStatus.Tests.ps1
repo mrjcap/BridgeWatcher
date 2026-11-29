@@ -48,6 +48,16 @@ Describe -Name 'Get-BridgePreviousStatus' -Fixture {
         '💩 not valid json' | Set-Content -Path $badFile -Encoding UTF8
         { Get-BridgePreviousStatus -Configuration $script:Config -InputFile $badFile } | Should -Throw
     }
+    It -Name 'Throws BridgeJsonParseError when an existing snapshot file is empty or whitespace (<Case>)' -TestCases @(
+        @{ Case = 'zero bytes'; Content = '' }
+        @{ Case = 'whitespace only'; Content = "   `r`n  " }
+    ) -Test {
+        param([string]$Case, [string]$Content)
+        $null = $Case
+        $emptyFile = Join-Path -Path $TestDrive -ChildPath "empty-$([guid]::NewGuid().ToString('N')).json"
+        [System.IO.File]::WriteAllText($emptyFile, $Content)
+        { Get-BridgePreviousStatus -Configuration $script:Config -InputFile $emptyFile } | Should -Throw -ErrorId '*BridgeJsonParseError*'
+    }
     It -Name 'Backfills ImageHash as $null when property is missing from old state files' -Test {
         $legacyData = @(
             @{

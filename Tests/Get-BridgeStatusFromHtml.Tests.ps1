@@ -65,6 +65,28 @@ Describe -Name 'Get-BridgeStatusFromHtml' -Fixture {
 
     Context -Name 'Όταν υπάρχει Open image με ή χωρίς info εικόνα' -Fixture {
 
+        It -Name 'Recognizes open bridge images without a numeric cache-buster query string' -Test {
+            Mock -CommandName Write-BridgeLog -MockWith { }
+
+            $html = @'
+<div class="panel panel-primary">
+    <h4><b>ΠΟΣΕΙΔΩΝΊΑ</b></h4>
+    <img src="image-bridge-open-no-schedule.php">
+    <img src="info.php?12345">
+</div>
+<div class="panel panel-primary">
+    <h4><b>ΙΣΘΜΊΑ</b></h4>
+    <img src="image-bridge-open-no-schedule.php">
+    <img src="info.php?12345">
+</div>
+'@
+            $result = @(Get-BridgeStatusFromHtml -Html $html -Timestamp '2025-04-18T08:00:00' -Configuration $script:Config -ErrorAction Stop)
+
+            $result.Count | Should -Be -ExpectedValue 2
+            ($result | Where-Object -FilterScript { $_.GefyraName -eq $script:Config.BridgeNames.poseidonia }).GefyraStatus | Should -BeExactly -ExpectedValue $script:Config.Statuses.Open
+            ($result | Where-Object -FilterScript { $_.GefyraName -eq $script:Config.BridgeNames.isthmia }).GefyraStatus | Should -BeExactly -ExpectedValue $script:Config.Statuses.Open
+        }
+
         It -Name 'Δεν καταγράφει προειδοποίηση info.php όταν υπάρχει εικόνα info.php?12345 στο HTML' -Test {
             Mock -CommandName Write-BridgeLog -MockWith { }
 

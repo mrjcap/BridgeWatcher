@@ -110,13 +110,13 @@ function Get-BridgeStatusFromHtml {
             ($Configuration.Statuses.ClosedForMaintenance) = 'image-bridge-close-for-maintenance\.php(\?\d+)?'
             ($Configuration.Statuses.ClosedWithSchedule)   = 'image-bridge-open-with-schedule-posidonia\.php(\?\d+)?'
             ($Configuration.Statuses.PermanentlyClosed)    = 'image-bridge-always-close\.php(\?\d+)?'
-            ($Configuration.Statuses.Open)                 = 'image-bridge-open-no-schedule\.php\?\d+'
+            ($Configuration.Statuses.Open)                 = 'image-bridge-open-no-schedule\.php(\?\d+)?'
         }
         'isthmia'    = [ordered]@{
             ($Configuration.Statuses.ClosedForMaintenance) = 'image-bridge-close-for-maintenance\.php(\?\d+)?'
             ($Configuration.Statuses.ClosedWithSchedule)   = 'image-bridge-open-with-schedule-isthmia\.php(\?\d+)?'
             ($Configuration.Statuses.PermanentlyClosed)    = 'image-bridge-always-close\.php(\?\d+)?'
-            ($Configuration.Statuses.Open)                 = 'image-bridge-open-no-schedule\.php\?\d+'
+            ($Configuration.Statuses.Open)                 = 'image-bridge-open-no-schedule\.php(\?\d+)?'
         }
     }
     $result = [System.Collections.Generic.List[PSCustomObject]]::new()

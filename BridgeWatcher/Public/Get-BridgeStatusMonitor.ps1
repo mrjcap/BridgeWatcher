@@ -133,19 +133,12 @@ function Write-BridgeMonitorErrorLog {
 
     $errorMessage = $Configuration.ErrorMessages.MonitoringError
     $writeBridgeLogSplat = @{
-        Stage   = $Configuration.LoggingConfig.ErrorStage
-        Message = "${errorMessage}: $PollError $Iteration"
-        Level   = $Configuration.LoggingConfig.WarningLevel
+        Stage         = $Configuration.LoggingConfig.ErrorStage
+        Message       = "${errorMessage}: $PollError $Iteration"
+        Level         = $Configuration.LoggingConfig.WarningLevel
+        WarningPrefix = 'Monitoring error could not be written to log file'
     }
-    $appendFailure = $null
-    try {
-        Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration -ErrorAction Stop
-    } catch {
-        $appendFailure = $_
-    }
-    if ($null -ne $appendFailure) {
-        Write-Warning -Message "Monitoring error could not be written to log file: $($appendFailure.Exception.Message)" -WarningAction Continue
-    }
+    Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
 }
 
 <#
@@ -324,10 +317,11 @@ function Get-BridgeStatusMonitor {
         }
 
         $writeBridgeLogSplat = @{
-            Stage   = $Configuration.LoggingConfig.InfoStage
-            Message = "$($Configuration.StatusMessages.MonitoringComplete) μετά από $iteration επανάληψη(εις)."
-            Level   = $Configuration.LoggingConfig.VerboseLevel
+            Stage         = $Configuration.LoggingConfig.InfoStage
+            Message       = "$($Configuration.StatusMessages.MonitoringComplete) μετά από $iteration επανάληψη(εις)."
+            Level         = $Configuration.LoggingConfig.VerboseLevel
+            WarningPrefix = 'Monitoring completion log write failed'
         }
-        Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
     }
 }

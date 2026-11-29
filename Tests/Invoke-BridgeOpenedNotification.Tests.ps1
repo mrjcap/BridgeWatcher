@@ -8,6 +8,8 @@ Describe -Name 'Invoke-BridgeOpenedNotification' -Fixture {
 
         . "$PSScriptRoot/../BridgeWatcher/Private/New-BridgeConfiguration.ps1"
 
+        . "$PSScriptRoot/../BridgeWatcher/Private/Get-BridgeOptionalProperty.ps1"
+
         . "$PSScriptRoot/../BridgeWatcher/Private/Write-BridgeLog.ps1"
 
         . "$PSScriptRoot/../BridgeWatcher/Private/Send-BridgeNotification.ps1"
@@ -119,6 +121,34 @@ Describe -Name 'Invoke-BridgeOpenedNotification' -Fixture {
 
             } -Times 1 -Exactly -Scope It
 
+        }
+
+        It -Name 'Delivers opened alert cleanly when optional Timestamp and ImageUrl properties are omitted' -Test {
+            $script:minimalProviderCalled = $false
+            Mock -CommandName Write-BridgeLog -MockWith { }
+
+            $minimalEntry = [pscustomobject]@{
+                GefyraName   = 'Ισθμία'
+                GefyraStatus = $script:Config.Statuses.Open
+            }
+            $provider = {
+                param($Title, $Message, $Type)
+                $null = $Title, $Message, $Type
+                $script:minimalProviderCalled = $true
+            }
+
+            { Invoke-BridgeOpenedNotification -CurrentState @($minimalEntry) -NotificationProvider $provider -Configuration $script:Config } | Should -Not -Throw
+            $script:minimalProviderCalled | Should -BeTrue
+        }
+
+        It -Name 'Send-BridgeNotification omits empty Title when routing to Send-BridgePushover' -Test {
+            Mock -CommandName Send-BridgePushoverRequest -MockWith { return @{ status = 1 } }
+            Mock -CommandName Write-BridgeLog -MockWith { }
+
+            { Send-BridgeNotification -Configuration $script:Config -Message 'Bridge open' -Type 'Opened' -PoUser 'user123' -PoApi 'token123' } | Should -Not -Throw
+            Should -Invoke -CommandName Send-BridgePushoverRequest -Times 1 -Exactly -Scope It -ParameterFilter {
+                -not $Payload.ContainsKey('title') -and $Payload['message'] -eq 'Bridge open'
+            }
         }
 
     }

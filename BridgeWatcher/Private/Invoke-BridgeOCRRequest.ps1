@@ -23,7 +23,13 @@ function Invoke-BridgeOCRRequest {
     )
 
     try {
-        $null = ConvertFrom-Json -InputObject $RequestBody -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($RequestBody)) {
+            throw [System.FormatException]::new('Blank JSON body.')
+        }
+        $parsedBody = ConvertFrom-Json -InputObject $RequestBody -ErrorAction Stop
+        if ($null -eq $parsedBody) {
+            throw [System.FormatException]::new('Null JSON body.')
+        }
     } catch {
         throw [System.ArgumentException]::new("Το RequestBody δεν είναι έγκυρο JSON.", "RequestBody")
     }

@@ -136,6 +136,27 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
         }
 
+        It -Name 'Reports accurate RecordCount across array parameter, pipeline, dictionary, and string inputs (<Case>)' -TestCases @(
+            @{ Case = 'two-element array parameter'; UsePipeline = $false; Payload = @([pscustomobject]@{ GefyraName = 'A' }, [pscustomobject]@{ GefyraName = 'B' }); ExpectedCount = 2 }
+            @{ Case = 'two-element pipeline input'; UsePipeline = $true; Payload = @([pscustomobject]@{ GefyraName = 'A' }, [pscustomobject]@{ GefyraName = 'B' }); ExpectedCount = 2 }
+            @{ Case = 'single dictionary input'; UsePipeline = $false; Payload = @{ GefyraName = 'A'; GefyraStatus = 'Open' }; ExpectedCount = 1 }
+            @{ Case = 'single string input'; UsePipeline = $false; Payload = 'plain-record'; ExpectedCount = 1 }
+        ) -Test {
+            param([string]$Case, [bool]$UsePipeline, [object]$Payload, [int]$ExpectedCount)
+            $null = $Case
+            $targetPath = Join-Path -Path $TestDrive -ChildPath "record-count-$([guid]::NewGuid().ToString('N')).json"
+            Mock -CommandName Write-BridgeLog -MockWith {}
+
+            $result = if ($UsePipeline) {
+                $Payload | Export-BridgeStatusJson -Configuration $script:Config -Path $targetPath -Confirm:$false
+            } else {
+                Export-BridgeStatusJson -Configuration $script:Config -Data $Payload -Path $targetPath -Confirm:$false
+            }
+
+            $result.Success | Should -BeTrue
+            $result.Data.RecordCount | Should -Be -ExpectedValue $ExpectedCount
+        }
+
     }
 
     Context -Name 'Έλεγχος Validation παραμέτρων' -Fixture { It -Name 'Δέχεται κενό array όταν το Data είναι κενό' -Test {

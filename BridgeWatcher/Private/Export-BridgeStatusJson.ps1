@@ -54,10 +54,39 @@ function Write-BridgeAtomicJson {
 
 <#
 .SYNOPSIS
+Calculates the number of records exported in a JSON snapshot payload.
+
+.DESCRIPTION
+Returns 0 when no items were buffered, 1 for a single string or dictionary object, and the element count for arrays or other objects.
+
+.PARAMETER DataToExport
+The payload object passed to ConvertTo-Json.
+
+.PARAMETER BufferedCount
+The number of non-empty items collected during pipeline processing.
+#>
+function Get-BridgeExportRecordCount {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param (
+        [Parameter()][AllowNull()][object]$DataToExport,
+        [Parameter(Mandatory)][int]$BufferedCount
+    )
+    if ($BufferedCount -eq 0) {
+        return 0
+    }
+    if ($DataToExport -is [System.Collections.IDictionary] -or $DataToExport -is [string]) {
+        return 1
+    }
+    return @($DataToExport).Count
+}
+
+<#
+.SYNOPSIS
 Writes an export log message without aborting snapshot persistence or structured error returns.
 
 .DESCRIPTION
-Calls Write-BridgeLog and converts log-write exceptions into warnings so callers receive the export outcome.
+Calls Write-BridgeLogSafe so export callers receive the export outcome even if writing the log file fails.
 
 .PARAMETER Stage
 The logging stage name.
@@ -79,15 +108,7 @@ function Write-BridgeExportLogSafe {
         [Parameter()][ValidateSet('Verbose', 'Debug', 'Warning')][string]$Level = 'Verbose',
         [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration
     )
-    $appendFailure = $null
-    try {
-        Write-BridgeLog -Stage $Stage -Message $Message -Level $Level -Configuration $Configuration -ErrorAction Stop
-    } catch {
-        $appendFailure = $_
-    }
-    if ($null -ne $appendFailure) {
-        Write-Warning -Message "Export log write failed: $($appendFailure.Exception.Message)" -WarningAction Continue
-    }
+    Write-BridgeLogSafe -Stage $Stage -Message $Message -Level $Level -Configuration $Configuration -WarningPrefix 'Export log write failed'
 }
 
 <#
@@ -186,9 +207,10 @@ function Export-BridgeStatusJson {
                 Write-BridgeExportLogSafe @writeBridgeLogSplat -Configuration $Configuration
             }
 
+            $recordCount = Get-BridgeExportRecordCount -DataToExport $dataToExport -BufferedCount $items.Count
             return [PSCustomObject]@{
                 Success      = $true
-                Data         = @{ ExportedPath = $Path; RecordCount = $items.Count }
+                Data         = @{ ExportedPath = $Path; RecordCount = $recordCount }
                 ErrorMessage = ''
                 ErrorCode    = ''
                 Timestamp    = (Get-Date -Format o)

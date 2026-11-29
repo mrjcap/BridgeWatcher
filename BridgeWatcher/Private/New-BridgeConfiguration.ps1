@@ -1,9 +1,9 @@
 ﻿<#
 .SYNOPSIS
-Validates numeric bounds on configuration defaults loaded from overrides.
+Validates numeric bounds and required string settings on configuration defaults loaded from overrides.
 
 .DESCRIPTION
-Ensures IntervalSeconds, MaxIterations, and MaxConsecutiveFailures remain integers within supported ranges after merging external configuration overrides.
+Ensures IntervalSeconds, MaxIterations, MaxConsecutiveFailures, HttpRequestTimeout, MaxWaitTimeMinutes, JsonDepth, and LogDirectory remain valid after merging external configuration overrides.
 
 .PARAMETER Defaults
 The Defaults sub-object from the BridgeWatcher configuration.
@@ -20,6 +20,9 @@ function Assert-BridgeConfigurationDefault {
         IntervalSeconds        = @(1, 3600)
         MaxIterations          = @(0, 1000)
         MaxConsecutiveFailures = @(1, 1440)
+        HttpRequestTimeout     = @(1, 3600)
+        MaxWaitTimeMinutes     = @(1, 120)
+        JsonDepth              = @(1, 20)
     }
     foreach ($boundName in $defaultBounds.Keys) {
         $bound = $defaultBounds[$boundName]
@@ -33,6 +36,13 @@ function Assert-BridgeConfigurationDefault {
             )
         }
     }
+    $logDir = $Defaults.LogDirectory
+    if ($logDir -isnot [string] -or [string]::IsNullOrWhiteSpace($logDir)) {
+        throw [System.ArgumentException]::new(
+            'Configuration Defaults.LogDirectory must be a non-empty string.',
+            'LogDirectory'
+        )
+    }
 }
 
 <#
@@ -40,7 +50,7 @@ function Assert-BridgeConfigurationDefault {
 Imports external JSON configuration overrides into a configuration object.
 
 .DESCRIPTION
-Reads a JSON configuration file, merges any Urls and Defaults properties onto the target configuration, and validates numeric default bounds.
+Reads a JSON configuration file, validates that the root and any Urls or Defaults sections are JSON objects, merges overrides onto the target configuration, and validates default bounds.
 
 .PARAMETER Config
 The BridgeWatcher configuration object to update.
@@ -65,10 +75,16 @@ function Import-BridgeConfigurationOverride {
     }
     $rawJson = Get-Content -LiteralPath $ConfigurationPath -Raw -Encoding utf8
     $fileConfig = ConvertFrom-Json -InputObject $rawJson
+    if ($null -eq $fileConfig -or $fileConfig -isnot [PSCustomObject]) {
+        throw [System.ArgumentException]::new("Configuration file must contain a JSON object: $ConfigurationPath", 'ConfigurationPath')
+    }
     foreach ($section in @('Urls', 'Defaults')) {
         $sectionProp = $fileConfig.PSObject.Properties[$section]
         if ($null -eq $sectionProp -or $null -eq $sectionProp.Value) {
             continue
+        }
+        if ($sectionProp.Value -isnot [PSCustomObject]) {
+            throw [System.ArgumentException]::new("Configuration section '$section' must be a JSON object.", $section)
         }
         foreach ($prop in $sectionProp.Value.PSObject.Properties) {
             $Config.$section | Add-Member -MemberType NoteProperty -Name $prop.Name -Value $prop.Value -Force

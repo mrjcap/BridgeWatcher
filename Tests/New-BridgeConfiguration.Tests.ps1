@@ -139,15 +139,22 @@ Describe -Name 'New-BridgeConfiguration' -Fixture {
             $config.Defaults.IntervalSeconds | Should -Be -ExpectedValue 300
         }
 
-        It -Name 'Rejects out-of-range Defaults overrides in ConfigurationPath JSON (<Case>)' -TestCases @(
+        It -Name 'Rejects invalid ConfigurationPath JSON (<Case>)' -TestCases @(
             @{ Case = 'negative IntervalSeconds'; Json = '{"Defaults":{"IntervalSeconds":-1}}'; Expected = '*IntervalSeconds*' }
             @{ Case = 'negative MaxIterations'; Json = '{"Defaults":{"MaxIterations":-1}}'; Expected = '*MaxIterations*' }
             @{ Case = 'zero MaxConsecutiveFailures'; Json = '{"Defaults":{"MaxConsecutiveFailures":0}}'; Expected = '*MaxConsecutiveFailures*' }
             @{ Case = 'non-integer IntervalSeconds'; Json = '{"Defaults":{"IntervalSeconds":"fast"}}'; Expected = '*IntervalSeconds*' }
+            @{ Case = 'zero HttpRequestTimeout'; Json = '{"Defaults":{"HttpRequestTimeout":0}}'; Expected = '*HttpRequestTimeout*' }
+            @{ Case = 'negative MaxWaitTimeMinutes'; Json = '{"Defaults":{"MaxWaitTimeMinutes":-5}}'; Expected = '*MaxWaitTimeMinutes*' }
+            @{ Case = 'zero JsonDepth'; Json = '{"Defaults":{"JsonDepth":0}}'; Expected = '*JsonDepth*' }
+            @{ Case = 'blank LogDirectory'; Json = '{"Defaults":{"LogDirectory":"   "}}'; Expected = '*LogDirectory*' }
+            @{ Case = 'null JSON root'; Json = 'null'; Expected = '*JSON object*' }
+            @{ Case = 'non-object Defaults section'; Json = '{"Defaults":"oops"}'; Expected = '*Defaults*JSON object*' }
+            @{ Case = 'non-object Urls section'; Json = '{"Urls":123}'; Expected = '*Urls*JSON object*' }
         ) -Test {
             param([string]$Case, [string]$Json, [string]$Expected)
             $null = $Case
-            $badPath = Join-Path -Path $TestDrive -ChildPath 'invalid-defaults.json'
+            $badPath = Join-Path -Path $TestDrive -ChildPath "invalid-defaults-$([guid]::NewGuid().ToString('N')).json"
             Set-Content -LiteralPath $badPath -Value $Json -Encoding utf8
             { New-BridgeConfiguration -ConfigurationPath $badPath } | Should -Throw -ExpectedMessage $Expected
         }
