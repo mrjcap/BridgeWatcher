@@ -29,9 +29,11 @@
 
 Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
     BeforeEach -Scriptblock {
-        $cfg = New-BridgeConfiguration -LogDirectory $TestDrive
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -Path $caseDir -ItemType Directory -Force
+        $cfg = New-BridgeConfiguration -LogDirectory $caseDir
         $cfg.Defaults.TimezoneIds = @('Europe/Athens')
-        $path = Join-Path -Path $TestDrive -ChildPath 'status.json'
+        $path = Join-Path -Path $caseDir -ChildPath 'status.json'
         $script:params = @{ OutputFile = $path; ApiKey = 'ocr'; PoUserKey = 'user'; PoApiKey = 'token'; Configuration = $cfg }
         $script:saved = [pscustomobject]@{
             GefyraName = $cfg.BridgeNames.poseidonia; GefyraStatus = $cfg.Statuses.ClosedWithSchedule
@@ -93,7 +95,7 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
 
     It -Name 'Writes and reuses the snapshot at a path containing brackets' -Test {
         Mock -ModuleName BridgeWatcher -CommandName Invoke-BridgeClosedNotification -MockWith {}
-        $params.OutputFile = Join-Path -Path $TestDrive -ChildPath 'monitor[1]/bridge[1].json'
+        $params.OutputFile = Join-Path -Path $caseDir -ChildPath 'monitor[1]/bridge[1].json'
         $null = Update-BridgeStatus @params
         $null = Update-BridgeStatus @params
 
