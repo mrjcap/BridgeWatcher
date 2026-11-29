@@ -60,7 +60,7 @@ function Invoke-BridgeOCRRequest {
                 $result = Invoke-RestMethod @invokeRestMethodSplat
                 break
             } catch {
-                $errInfo = Get-BridgeHttpExceptionInfo -Exception $_.Exception -FatalStatusCodes @(400, 401, 413, 422)
+                $errInfo = Get-BridgeHttpExceptionInfo -Exception $_.Exception -FatalStatusCodes @(400, 401, 403, 413, 422)
                 $response = $errInfo.Response
                 try {
                     if ($errInfo.IsFatal -or $i -eq $maxRetries) { throw }

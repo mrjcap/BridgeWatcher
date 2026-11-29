@@ -117,6 +117,24 @@ Describe -Name 'Send-Pushover' -Fixture {
         Should -Not -Invoke -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -Scope It
     }
 
+    It -Name 'Classifies missing Priority 2 Retry/Expire parameters as InvalidArgument rather than ConnectionError' -Test {
+        Mock -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -MockWith { return @{ status = 'ok' } }
+        Mock -ModuleName BridgeWatcher -CommandName Write-BridgeLog -MockWith { }
+
+        $err = $null
+        try {
+            Send-BridgePushover -PoUserKey 'U' -PoApiKey 'T' -Message 'emergency' -Priority 2 -Configuration $script:Config
+        } catch {
+            $err = $_
+        }
+
+        $err | Should -Not -BeNullOrEmpty
+        $err.Exception | Should -BeOfType -ExpectedType ([System.ArgumentException])
+        $err.CategoryInfo.Category | Should -Be -ExpectedValue ([System.Management.Automation.ErrorCategory]::InvalidArgument)
+        ($err.FullyQualifiedErrorId -split ',')[0] | Should -BeExactly -ExpectedValue 'PushoverEmergencyParamsMissing'
+        Should -Not -Invoke -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -Scope It
+    }
+
     It -Name 'Περνάει τα retry και expire στο payload όταν Priority είναι 2' -Test {
         Mock -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -MockWith {
             return @{ status = 'ok' }
