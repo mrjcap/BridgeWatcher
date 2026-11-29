@@ -75,11 +75,11 @@ function Import-BridgeConfigurationOverride {
     }
     $rawJson = Get-Content -LiteralPath $ConfigurationPath -Raw -Encoding utf8
     $isLegacy = $null -ne $env:IsLegacyPowerShell
-    $isLegacyPowerShell = if ($isLegacy) { $env:IsLegacyPowerShell -eq 'true' } else { $PSVersionTable.PSVersion.Major -lt 6 }
+    $isLegacyPowerShell = if ($isLegacy) { $env:IsLegacyPowerShell -eq 'true' } else { $PSVersionTable.PSVersion.Major -lt 7 }
     $convertFromJsonSplat = @{
         InputObject = $rawJson
     }
-    if (-not $isLegacyPowerShell) {
+    if (-not $isLegacyPowerShell -and (Get-Command -Name ConvertFrom-Json).Parameters.ContainsKey('NoEnumerate')) {
         $convertFromJsonSplat['NoEnumerate'] = $true
     }
     $fileConfig = ConvertFrom-Json @convertFromJsonSplat
