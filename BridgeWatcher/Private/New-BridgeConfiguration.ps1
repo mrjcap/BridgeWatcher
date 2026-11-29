@@ -74,8 +74,16 @@ function Import-BridgeConfigurationOverride {
         throw [System.IO.FileNotFoundException]::new("Configuration file not found: $ConfigurationPath", $ConfigurationPath)
     }
     $rawJson = Get-Content -LiteralPath $ConfigurationPath -Raw -Encoding utf8
-    $fileConfig = ConvertFrom-Json -InputObject $rawJson
-    if ($null -eq $fileConfig -or $fileConfig -isnot [PSCustomObject]) {
+    $isLegacy = $null -ne $env:IsLegacyPowerShell
+    $isLegacyPowerShell = if ($isLegacy) { $env:IsLegacyPowerShell -eq 'true' } else { $PSVersionTable.PSVersion.Major -lt 6 }
+    $convertFromJsonSplat = @{
+        InputObject = $rawJson
+    }
+    if (-not $isLegacyPowerShell) {
+        $convertFromJsonSplat['NoEnumerate'] = $true
+    }
+    $fileConfig = ConvertFrom-Json @convertFromJsonSplat
+    if ($null -eq $fileConfig -or $fileConfig.PSObject.BaseObject -isnot [System.Management.Automation.PSCustomObject]) {
         throw [System.ArgumentException]::new("Configuration file must contain a JSON object: $ConfigurationPath", 'ConfigurationPath')
     }
     foreach ($section in @('Urls', 'Defaults')) {
@@ -83,7 +91,7 @@ function Import-BridgeConfigurationOverride {
         if ($null -eq $sectionProp -or $null -eq $sectionProp.Value) {
             continue
         }
-        if ($sectionProp.Value -isnot [PSCustomObject]) {
+        if ($sectionProp.Value.PSObject.BaseObject -isnot [System.Management.Automation.PSCustomObject]) {
             throw [System.ArgumentException]::new("Configuration section '$section' must be a JSON object.", $section)
         }
         foreach ($prop in $sectionProp.Value.PSObject.Properties) {
