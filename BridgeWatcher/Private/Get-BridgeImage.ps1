@@ -35,10 +35,10 @@ function Get-BridgeImage {
     $blocks = [regex]::Split($HtmlContent, '(?i)<div[^>]+class=["''][^"'']*panel-primary[^"'']*["''][^>]*>')
     $panelBlocks = @($blocks | Select-Object -Skip 1)
 
-    $headingPattern = "(?is)<h[1-6]\b[^>]*>.*?$bridgePattern.*?</h[1-6]>"
+    $headingPattern = "(?is)<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?$bridgePattern(?:(?!</?h[1-6]\b).)*?</h\1\s*>"
     $block = $panelBlocks | Where-Object -FilterScript { $_ -match $headingPattern } | Select-Object -First 1
     if (-not $block) {
-        $block = $panelBlocks | Where-Object -FilterScript { $_ -match "(?i)$bridgePattern" } | Select-Object -First 1
+        $block = $panelBlocks | Where-Object -FilterScript { $_ -notmatch '(?i)<h[1-6]\b' -and $_ -match "(?i)$bridgePattern" } | Select-Object -First 1
     }
     if (-not $block) {
         $writeBridgeLogSplat = @{
