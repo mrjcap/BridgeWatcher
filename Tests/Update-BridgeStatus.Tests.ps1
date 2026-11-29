@@ -130,7 +130,7 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
 
             Should -Not -Invoke -CommandName Invoke-BridgeStatusComparison -Scope It
             Should -Not -Invoke -CommandName Export-BridgeStatusJson -Scope It
-            Should -Invoke -CommandName Write-BridgeLog -ParameterFilter { $Message -eq 'Finished comparison and saved snapshot.' } -Times 1 -Scope It
+            Should -Not -Invoke -CommandName Write-BridgeLog -ParameterFilter { $Message -eq 'Finished comparison and saved snapshot.' } -Scope It
         }
 
         It -Name 'Ρίχνει terminating error όταν η Export-BridgeStatusJson επιστρέφει Success = $false' -Test {
