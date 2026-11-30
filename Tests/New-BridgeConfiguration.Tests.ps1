@@ -157,12 +157,39 @@ Describe -Name 'New-BridgeConfiguration' -Fixture {
             @{ Case = 'non-object Defaults section'; Json = '{"Defaults":"oops"}'; Expected = '*Defaults*JSON object*' }
             @{ Case = 'array Defaults section'; Json = '{"Defaults":[{"IntervalSeconds":60}]}'; Expected = '*Defaults*JSON object*' }
             @{ Case = 'non-object Urls section'; Json = '{"Urls":123}'; Expected = '*Urls*JSON object*' }
+            @{ Case = 'invalid Urls.Source'; Json = '{"Urls":{"Source":"not-a-uri"}}'; Expected = '*Urls.Source*' }
+            @{ Case = 'empty Urls.BaseImage'; Json = '{"Urls":{"BaseImage":""}}'; Expected = '*Urls.BaseImage*' }
+            @{ Case = 'embedded credentials in Urls.OCRApi'; Json = '{"Urls":{"OCRApi":"https://user:pass@vision.googleapis.com/v1"}}'; Expected = '*Urls.OCRApi*' }
+            @{ Case = 'non-http scheme in Urls.PushoverApi'; Json = '{"Urls":{"PushoverApi":"ftp://api.pushover.net/1/messages.json"}}'; Expected = '*Urls.PushoverApi*' }
+            @{ Case = 'empty TimezoneIds'; Json = '{"Defaults":{"TimezoneIds":[]}}'; Expected = '*TimezoneIds*' }
+            @{ Case = 'blank TimezoneIds entry'; Json = '{"Defaults":{"TimezoneIds":["UTC","   "]}}'; Expected = '*TimezoneIds*' }
+            @{ Case = 'unresolvable TimezoneIds'; Json = '{"Defaults":{"TimezoneIds":["Invalid/Zone"]}}'; Expected = '*TimezoneIds*' }
         ) -Test {
             param([string]$Case, [string]$Json, [string]$Expected)
             $null = $Case
             $badPath = Join-Path -Path $TestDrive -ChildPath "invalid-defaults-$([guid]::NewGuid().ToString('N')).json"
             Set-Content -LiteralPath $badPath -Value $Json -Encoding utf8
             { New-BridgeConfiguration -ConfigurationPath $badPath } | Should -Throw -ExpectedMessage $Expected
+        }
+
+        It -Name 'Throws FileNotFoundException when ConfigurationPath points to a directory' -Test {
+            $dirPath = Join-Path -Path $TestDrive -ChildPath "cfg-dir-$([guid]::NewGuid().ToString('N'))"
+            $null = New-Item -Path $dirPath -ItemType Directory -Force
+            $err = $null
+            try {
+                $null = New-BridgeConfiguration -ConfigurationPath $dirPath
+            } catch {
+                $err = $_
+            }
+            $err | Should -Not -BeNullOrEmpty
+            $err.Exception | Should -BeOfType -ExpectedType ([System.IO.FileNotFoundException])
+        }
+
+        It -Name 'Accepts TimezoneIds override when at least one fallback ID resolves' -Test {
+            $tzPath = Join-Path -Path $TestDrive -ChildPath "tz-fallback-$([guid]::NewGuid().ToString('N')).json"
+            Set-Content -LiteralPath $tzPath -Value '{"Defaults":{"TimezoneIds":["Invalid/PlatformOnly","UTC"]}}' -Encoding utf8
+            $config = New-BridgeConfiguration -ConfigurationPath $tzPath
+            @($config.Defaults.TimezoneIds) | Should -Be -ExpectedValue @('Invalid/PlatformOnly', 'UTC')
         }
 
         It -Name 'Loads valid JSON override when IsLegacyPowerShell is true' -Test {

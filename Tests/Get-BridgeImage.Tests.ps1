@@ -106,11 +106,39 @@ Describe -Name 'Get-BridgeImage' -Fixture {
                 Expected = 'image-bridge-open-no-schedule.php?51'
                 Html     = '<div class="panel panel-primary"><h4><b>ΠΟΣΕΙΔΩΝΊΑ</b></h4><p>Σημείωση για ΙΣΘΜΊΑ</p><img src="image-bridge-always-close.php?50"></div><div class="panel panel-primary"><div class="panel-heading"><b>ΙΣΘΜΊΑ</b></div><img src="image-bridge-open-no-schedule.php?51"></div>'
             }
+            @{
+                Case     = 'a trailing panel-default footer contains a bridge closure icon'
+                Expected = 'image-bridge-open-no-schedule.php?61'
+                Html     = '<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><div class="panel-body"><img src="image-bridge-open-no-schedule.php?61"></div></div><div class="panel panel-default"><footer><img src="image-bridge-always-close.php?99"></footer></div>'
+            }
+            @{
+                Case     = 'a trailing plain div after the panel close contains a bridge closure icon'
+                Expected = 'image-bridge-open-no-schedule.php?62'
+                Html     = '<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><div class="panel-body"><img src="image-bridge-open-no-schedule.php?62"></div></div><div><img src="image-bridge-always-close.php?98"></div>'
+            }
+            @{
+                Case     = 'an unclosed panel-primary is followed by a footer element'
+                Expected = 'image-bridge-open-no-schedule.php?63'
+                Html     = '<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?63"><footer><img src="image-bridge-always-close.php?97"></footer>'
+            }
+            @{
+                Case     = 'a malformed panel closes its heading early before panel-body and a footer follows'
+                Expected = 'image-bridge-open-no-schedule.php?64'
+                Html     = '<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4></div><div class="panel-body"><img src="image-bridge-open-no-schedule.php?64"></div></div><footer><img src="image-bridge-always-close.php?96"></footer>'
+            }
         ) -Test {
             param([string]$Html, [string]$Expected)
             $result = Get-BridgeImage -Configuration $script:Config -HtmlContent $Html -Location 'isthmia'
             $result.Count | Should -Be -ExpectedValue 1
             $result[0].src | Should -Be -ExpectedValue $Expected
+        }
+
+        It -Name 'Preserves BridgeImageBlockNotFound when error logging fails' -Test {
+            Mock -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Log disk full') }
+            Mock -CommandName Write-Warning -MockWith {}
+
+            { Get-BridgeImage -Configuration $script:Config -HtmlContent '<div>No panels</div>' -Location 'isthmia' } | Should -Throw -ErrorId '*BridgeImageBlockNotFound*'
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Log disk full*' }
         }
     }
 }

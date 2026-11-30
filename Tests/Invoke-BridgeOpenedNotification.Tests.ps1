@@ -151,6 +151,16 @@ Describe -Name 'Invoke-BridgeOpenedNotification' -Fixture {
             }
         }
 
+        It -Name 'Preserves NotificationFailed when error logging fails' -Test {
+            Mock -CommandName Send-BridgePushover -MockWith { throw [System.Net.WebException]::new('Pushover API failure') }
+            Mock -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Log disk full') }
+            Mock -CommandName Write-Warning -MockWith { }
+
+            $entry = [pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = $script:Config.Statuses.Open }
+            { Invoke-BridgeOpenedNotification -CurrentState @($entry) -PoUserKey 'u' -PoApiKey 'k' -Configuration $script:Config } | Should -Throw -ErrorId '*NotificationFailed*'
+            Should -Invoke -CommandName Write-Warning -Times 2 -Exactly -Scope It -ParameterFilter { $Message -like '*Log disk full*' }
+        }
+
     }
 
 }

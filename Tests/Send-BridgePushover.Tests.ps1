@@ -66,15 +66,30 @@ Describe -Name 'Send-Pushover' -Fixture {
         { Send-BridgePushover @sendPushoverSplat -Configuration $script:Config } | Should -Not -Throw
     }
 
-    It -Name 'Απορρίπτει άκυρο URL' -Test {
+    It -Name 'Απορρίπτει άκυρο URL (<BadUrl>)' -TestCases @(
+        @{ BadUrl = 'invalid-url' }
+        @{ BadUrl = 'https://bad url with spaces' }
+        @{ BadUrl = 'https://user:secret@example.com/status' }
+        @{ BadUrl = 'ftp://example.com/status' }
+    ) -Test {
+        param([string]$BadUrl)
         $sendPushoverSplat = @{
             PoUserKey = 'U'
             PoApiKey  = 'T'
             Message   = 'hello'
-            Url       = 'invalid-url'
+            Url       = $BadUrl
         }
 
         { Send-BridgePushover @sendPushoverSplat -Configuration $script:Config } | Should -Throw
+    }
+
+    It -Name 'Preserves PushoverSendError when catch-block error logging fails' -Test {
+        Mock -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -MockWith { throw [System.Exception]::new('Pushover 500') }
+        Mock -ModuleName BridgeWatcher -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Log disk full') }
+        Mock -ModuleName BridgeWatcher -CommandName Write-Warning -MockWith {}
+
+        { Send-BridgePushover -PoUserKey 'U' -PoApiKey 'T' -Message 'hello' -Configuration $script:Config } | Should -Throw -ErrorId '*PushoverSendError*'
+        Should -Invoke -ModuleName BridgeWatcher -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Log disk full*' }
     }
 
     It -Name 'Περνάει όλες τις προαιρετικές παραμέτρους στο payload' -Test {

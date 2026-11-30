@@ -158,6 +158,52 @@ function Get-BridgeCachedImageBytes {
 
 <#
 .SYNOPSIS
+Resolves a bridge image source against the trusted base URL and validates its origin.
+
+.DESCRIPTION
+Uses RFC-compliant URI resolution against BaseUrl, enforces HTTPS and matching host and port, and rejects embedded UserInfo credentials.
+
+.PARAMETER BaseUrl
+The trusted base URL used to resolve relative and root-relative image paths.
+
+.PARAMETER ImageSrc
+The raw image src attribute value from the bridge webpage.
+
+.PARAMETER Cmdlet
+The calling PSCmdlet used to emit INVALID_IMAGE_HOST terminating errors.
+#>
+function Resolve-BridgeTrustedImageUrl {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$BaseUrl,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ImageSrc,
+        [Parameter(Mandatory)][ValidateNotNull()][System.Management.Automation.PSCmdlet]$Cmdlet
+    )
+
+    $baseUri = [uri]("$($BaseUrl.TrimEnd('/'))/")
+    $baseHost = $baseUri.Host -replace '^www\.', ''
+    $imageUriObj = $null
+    $resolved = [uri]::TryCreate($baseUri, $ImageSrc, [ref]$imageUriObj)
+    $isTrusted = $resolved -and
+        $imageUriObj.Scheme -eq 'https' -and
+        $imageUriObj.Port -eq $baseUri.Port -and
+        [string]::IsNullOrEmpty($imageUriObj.UserInfo) -and
+        (($imageUriObj.Host -replace '^www\.', '') -eq $baseHost)
+    if (-not $isTrusted) {
+        $displayUrl = if ($resolved) { $imageUriObj.AbsoluteUri } else { $ImageSrc }
+        $Cmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(
+            [System.Exception]::new("Untrusted or invalid image URI origin: $displayUrl"),
+            'INVALID_IMAGE_HOST',
+            [System.Management.Automation.ErrorCategory]::SecurityError,
+            $displayUrl
+        ))
+    }
+    return $imageUriObj.AbsoluteUri
+}
+
+<#
+.SYNOPSIS
 Δημιουργεί αντικείμενο κατάστασης γέφυρας.
 
 .DESCRIPTION
@@ -212,20 +258,7 @@ function Get-BridgeStatusObject {
     if (-not $BaseUrl) {
         $BaseUrl = $Configuration.Urls.BaseImage
     }
-    $ImageUrl = if ($ImageSrc -match '^https?://') { $ImageSrc } else { "$($BaseUrl.TrimEnd('/'))/$ImageSrc" }
-    $baseUri = [uri]$BaseUrl
-    $baseHost = $baseUri.Host -replace '^www\.', ''
-    $imageUriObj = $null
-    if (-not [uri]::TryCreate($ImageUrl, [UriKind]::Absolute, [ref]$imageUriObj) -or
-        $imageUriObj.Scheme -ne 'https' -or $imageUriObj.Port -ne $baseUri.Port -or
-        ($imageUriObj.Host -replace '^www\.', '') -ne $baseHost) {
-        $PSCmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(
-            [System.Exception]::new("Untrusted or invalid image URI origin: $ImageUrl"),
-            'INVALID_IMAGE_HOST',
-            [System.Management.Automation.ErrorCategory]::SecurityError,
-            $ImageUrl
-        ))
-    }
+    $ImageUrl = Resolve-BridgeTrustedImageUrl -BaseUrl $BaseUrl -ImageSrc $ImageSrc -Cmdlet $PSCmdlet
 
     $ImageHash = $null
     if ($Status -eq $Configuration.Statuses.ClosedWithSchedule) {

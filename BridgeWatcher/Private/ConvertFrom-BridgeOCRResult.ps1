@@ -1,14 +1,14 @@
 ﻿<#
 .SYNOPSIS
-Returns the current time in the bridge's configured time zone.
+Resolves the first valid system time zone for the configured bridge timezone IDs.
 .DESCRIPTION
-Tries the configured zone IDs in order and falls back to local time with a warning.
+Tries the configured zone IDs in order and returns $null with a warning when none can be resolved on this platform.
 .PARAMETER TimezoneIds
 Platform-specific IDs for the bridge's time zone, in preference order.
 #>
-function Get-BridgeScheduleLocalTime {
+function Resolve-BridgeScheduleTimeZone {
     [CmdletBinding()]
-    [OutputType([datetime])]
+    [OutputType([System.TimeZoneInfo])]
     param([string[]]$TimezoneIds)
 
     if ($null -eq $TimezoneIds -or $TimezoneIds.Count -eq 0) {
@@ -16,15 +16,51 @@ function Get-BridgeScheduleLocalTime {
     }
     foreach ($tzId in $TimezoneIds) {
         try {
-            $zone = [System.TimeZoneInfo]::FindSystemTimeZoneById($tzId)
+            return [System.TimeZoneInfo]::FindSystemTimeZoneById($tzId)
         } catch {
             Write-Verbose -Message "Timezone ID $tzId not supported on this platform: $($_.Exception.Message)"
             continue
         }
-        return [System.TimeZoneInfo]::ConvertTimeFromUtc((Get-Date).ToUniversalTime(), $zone)
     }
     Write-Warning -Message "All $($TimezoneIds.Count) timezone IDs failed ($($TimezoneIds -join ', ')). Falling back to local time."
-    return Get-Date
+    return $null
+}
+
+<#
+.SYNOPSIS
+Converts a bridge schedule wall-clock timestamp to UTC using consistent DST rules.
+.DESCRIPTION
+Resolves ambiguous autumn fall-back wall times to the later UTC instant by default (matching Test-BridgeScheduledOpening) or the earlier instant when PreferEarlierOffset is set, and shifts invalid spring-forward wall times forward by one hour.
+.PARAMETER WallTime
+The local wall-clock timestamp parsed from the schedule notice.
+.PARAMETER TimeZone
+The resolved bridge TimeZoneInfo.
+.PARAMETER PreferEarlierOffset
+Selects the earlier UTC instant when WallTime falls in an ambiguous DST fall-back hour.
+#>
+function ConvertTo-BridgeScheduleInstantUtc {
+    [CmdletBinding()]
+    [OutputType([datetime])]
+    param(
+        [Parameter(Mandatory)][datetime]$WallTime,
+        [Parameter(Mandatory)][ValidateNotNull()][System.TimeZoneInfo]$TimeZone,
+        [Parameter()][switch]$PreferEarlierOffset
+    )
+
+    $candidate = [datetime]::SpecifyKind($WallTime, [System.DateTimeKind]::Unspecified)
+    if ($TimeZone.IsInvalidTime($candidate)) {
+        $candidate = $candidate.AddHours(1)
+    }
+    if ($TimeZone.IsAmbiguousTime($candidate)) {
+        $offsets = $TimeZone.GetAmbiguousTimeOffsets($candidate)
+        $offset = if ($PreferEarlierOffset) {
+            $offsets | Sort-Object -Descending | Select-Object -First 1
+        } else {
+            $offsets | Sort-Object | Select-Object -First 1
+        }
+        return [datetimeoffset]::new($candidate, $offset).UtcDateTime
+    }
+    return [System.TimeZoneInfo]::ConvertTimeToUtc($candidate, $TimeZone)
 }
 
 <#
@@ -71,7 +107,7 @@ function ConvertFrom-BridgeOCRResult {
         $warningMessage = 'Δεν βρέθηκαν αποτελέσματα (textAnnotations) στην απόκριση OCR.'
     } else {
         $ocrText = Get-BridgeOptionalProperty -InputObject $textAnnotations[0] -PropertyName 'description'
-        Write-BridgeLog -Stage 'Ανάλυση' -Message "Απόκριση OCR API: $ocrText" -Configuration $Configuration
+        Write-BridgeLogSafe -Stage 'Ανάλυση' -Message "Απόκριση OCR API: $ocrText" -Configuration $Configuration -WarningPrefix 'OCR response log write failed'
         if ([string]::IsNullOrWhiteSpace($ocrText)) {
             $warningMessage = 'Δεν κατέστη δυνατή η ανάλυση του κειμένου.'
         } else {
@@ -83,23 +119,33 @@ function ConvertFrom-BridgeOCRResult {
         if ($null -ne $imageError) {
             throw 'Google Vision reported an image error without a readable schedule.'
         }
-        Write-BridgeLog -Stage 'Σφάλμα' -Message $warningMessage -Level 'Warning' -Configuration $Configuration
+        Write-BridgeLogSafe -Stage 'Σφάλμα' -Message $warningMessage -Level 'Warning' -Configuration $Configuration -WarningPrefix 'Empty OCR warning log write failed'
         return $null
     }
 
     $writeBridgeLogSplat = @{
-        Stage   = 'Ανάλυση'
-        Message = "OCR ➤ Επιτυχής ανάλυση χρονικού εύρους: Από = $($timeRange.From), Έως = $($timeRange.To), ΚλειστήΓια = $($timeRange.ClosedFor)"
+        Stage         = 'Ανάλυση'
+        Message       = "OCR ➤ Επιτυχής ανάλυση χρονικού εύρους: Από = $($timeRange.From), Έως = $($timeRange.To), ΚλειστήΓια = $($timeRange.ClosedFor)"
+        WarningPrefix = 'OCR parse success log write failed'
     }
-    Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+    Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
 
     $from = $timeRange.From
     $to = $timeRange.To
     $duration = $timeRange.ClosedFor
 
-    $athensNow = Get-BridgeScheduleLocalTime -TimezoneIds $Configuration.Defaults.TimezoneIds
+    $zone = Resolve-BridgeScheduleTimeZone -TimezoneIds $Configuration.Defaults.TimezoneIds
+    if ($null -ne $zone) {
+        $nowComparable = (Get-Date).ToUniversalTime()
+        $fromComparable = ConvertTo-BridgeScheduleInstantUtc -WallTime $from -TimeZone $zone -PreferEarlierOffset
+        $toComparable = ConvertTo-BridgeScheduleInstantUtc -WallTime $to -TimeZone $zone
+    } else {
+        $nowComparable = Get-Date
+        $fromComparable = $from
+        $toComparable = $to
+    }
 
-    if ($to -le $athensNow) {
+    if ($toComparable -le $nowComparable) {
         return [PSCustomObject]@{
             'ScheduleState' = 'Expired'
             'From'          = $from.ToString('dd/MM/yyyy HH:mm')
@@ -116,7 +162,7 @@ function ConvertFrom-BridgeOCRResult {
     }
     $closedForText = ConvertTo-BridgeClosedDuration @formatBridgeClosedDurationSplat
 
-    if ($from -gt $athensNow) {
+    if ($fromComparable -gt $nowComparable) {
         return [PSCustomObject]@{
             'ScheduleState' = 'Future'
             'From'          = $from.ToString('dd/MM/yyyy HH:mm')
@@ -128,7 +174,7 @@ function ConvertFrom-BridgeOCRResult {
         }
     }
 
-    $minutesLeft = [Math]::Max(1, [int]($to - $athensNow).TotalMinutes)
+    $minutesLeft = [Math]::Max(1, [int]($toComparable - $nowComparable).TotalMinutes)
     $getBridgeStatusAdviceSplat = @{
         MinutesUntilOpen = $minutesLeft
     }

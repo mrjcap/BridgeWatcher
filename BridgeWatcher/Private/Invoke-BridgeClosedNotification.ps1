@@ -1,5 +1,32 @@
 ﻿<#
 .SYNOPSIS
+Sets a named property on either a dictionary or a PSObject bridge entry.
+.DESCRIPTION
+Assigns the key directly for IDictionary entries or attaches a NoteProperty via Add-Member -Force for PSObject entries.
+.PARAMETER Entry
+The bridge state entry to update in memory.
+.PARAMETER PropertyName
+The property or dictionary key name to set.
+.PARAMETER Value
+The value to assign.
+#>
+function Set-BridgeEntryProperty {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Updates an in-memory bridge status object without external side effects.')]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ValidateNotNull()][object]$Entry,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$PropertyName,
+        [Parameter()][AllowNull()][object]$Value
+    )
+    if ($Entry -is [System.Collections.IDictionary]) {
+        $Entry[$PropertyName] = $Value
+    } else {
+        $Entry | Add-Member -MemberType NoteProperty -Name $PropertyName -Value $Value -Force
+    }
+}
+
+<#
+.SYNOPSIS
 Copies schedule fields from the OCR result into the bridge state.
 .DESCRIPTION
 Updates either a dictionary or a status object in memory.
@@ -19,20 +46,12 @@ function Set-BridgeEntryOcrMetadata {
     $ocrProperties = @('ScheduleState', 'From', 'To', 'ClosedFor', 'OpensIn', 'Note1', 'Note2')
     foreach ($prop in $ocrProperties) {
         $val = Get-BridgeOptionalProperty -InputObject $OcrResult -PropertyName $prop
-        if ($Entry -is [System.Collections.IDictionary]) {
-            $Entry[$prop] = $val
-        } else {
-            $Entry | Add-Member -MemberType NoteProperty -Name $prop -Value $val -Force
-        }
+        Set-BridgeEntryProperty -Entry $Entry -PropertyName $prop -Value $val
     }
     $entryHash = Get-BridgeOptionalProperty -InputObject $Entry -PropertyName 'ImageHash'
     $ocrHash = Get-BridgeOptionalProperty -InputObject $OcrResult -PropertyName 'ImageHash'
     if ([string]::IsNullOrEmpty([string]$entryHash) -and -not [string]::IsNullOrEmpty([string]$ocrHash)) {
-        if ($Entry -is [System.Collections.IDictionary]) {
-            $Entry['ImageHash'] = $ocrHash
-        } else {
-            $Entry | Add-Member -MemberType NoteProperty -Name 'ImageHash' -Value $ocrHash -Force
-        }
+        Set-BridgeEntryProperty -Entry $Entry -PropertyName 'ImageHash' -Value $ocrHash
     }
 }
 
@@ -135,19 +154,20 @@ function Invoke-BridgeScheduledClosureNotification {
         }
         Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Notification.Configuration
         Write-Warning -Message "OCR failed for $($entryImageUrl): $($_.Exception.Message)"
-        if ($failedHash -and $failedHash -eq $notifiedHash) { return }
+        $fallbackMarker = if ($failedHash) { $failedHash } else { '*' }
+        $alreadyNotified = ($notifiedHash -eq '*') -or ($failedHash -and $failedHash -eq $notifiedHash)
+        if ($alreadyNotified) {
+            if ($failedHash -and $notifiedHash -eq '*') {
+                Set-BridgeEntryProperty -Entry $entry -PropertyName 'FallbackNotifiedImageHash' -Value $failedHash
+            }
+            return
+        }
         $fallback = @{
             Title   = "🚧 Η γέφυρα $($entry.GefyraName) έκλεισε με πρόγραμμα"
             Message = "Δεν κατέστη δυνατή η αυτόματη ανάγνωση του προγράμματος κλεισίματος. Δείτε την εικόνα εδώ: $entryImageUrl"
         }
         Send-BridgeNotification @Notification @fallback
-        if ($failedHash) {
-            if ($entry -is [System.Collections.IDictionary]) {
-                $entry['FallbackNotifiedImageHash'] = $failedHash
-            } else {
-                $entry | Add-Member -NotePropertyName FallbackNotifiedImageHash -NotePropertyValue $failedHash -Force
-            }
-        }
+        Set-BridgeEntryProperty -Entry $entry -PropertyName 'FallbackNotifiedImageHash' -Value $fallbackMarker
         return
     }
     Set-BridgeEntryOcrMetadata -Entry $entry -OcrResult $ocrResult

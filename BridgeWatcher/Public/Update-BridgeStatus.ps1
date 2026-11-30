@@ -222,6 +222,7 @@ function Update-BridgeStatus {
         }
         $currentState = Get-BridgeStatus -Configuration $Configuration
 
+        $snapshotCurrent = $currentState
         if ($PSCmdlet.ShouldProcess("BridgeWatcher", "Update status and send notifications")) {
             $deferredOpenings = @{}
             $invokeSplat = @{
@@ -231,7 +232,6 @@ function Update-BridgeStatus {
                 DeferredOpenings = $deferredOpenings
             }
             $diffEvents = Invoke-BridgeStatusComparison @invokeSplat
-            $snapshotCurrent = $currentState
             if ($deferredOpenings.Count -gt 0) {
                 $snapshotCurrent = @(Resolve-BridgeDeferredSnapshot -CurrentState $currentState -DeferredOpenings $deferredOpenings)
             }
@@ -278,6 +278,6 @@ function Update-BridgeStatus {
             $writeBridgeLogSplat.Message = 'Finished comparison and saved snapshot.'
             Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Update completion log write failed'
         }
-        return $currentState
+        return $snapshotCurrent
     }
 }

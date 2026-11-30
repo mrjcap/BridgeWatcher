@@ -6,6 +6,7 @@ Describe -Name 'Test Get-BridgeStatus function' -Fixture {
         . "$PSScriptRoot/TestHelper.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Private/New-BridgeConfiguration.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Private/Write-BridgeLog.ps1"
+        . "$PSScriptRoot/../BridgeWatcher/Private/Get-BridgeHttpExceptionInfo.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Private/Export-BridgeStatusJson.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Private/Get-BridgeStatusFromHtml.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Public/Get-BridgeStatus.ps1"
@@ -61,6 +62,51 @@ Describe -Name 'Test Get-BridgeStatus function' -Fixture {
             Mock -CommandName Invoke-WebRequest -MockWith { return [pscustomobject]@{ Content = $null } }
             { Get-BridgeStatus -Configuration $script:Config } | Should -Throw -ExpectedMessage "*The argument is null or empty*"
         }
+
+        It -Name 'Fails fast without retrying on fatal HTTP <StatusCode> and disposes the error response' -ForEach @(
+            @{ StatusCode = [System.Net.HttpStatusCode]::BadRequest; Message = '400 Bad Request' }
+            @{ StatusCode = [System.Net.HttpStatusCode]::Forbidden; Message = '403 Forbidden' }
+            @{ StatusCode = [System.Net.HttpStatusCode]::NotFound; Message = '404 Not Found' }
+        ) -Test {
+            $fatalResponse = [System.Net.Http.HttpResponseMessage]::new($StatusCode)
+            $fatalResponse.Content = [System.Net.Http.StringContent]::new('denied')
+            Mock -CommandName Invoke-WebRequest -MockWith {
+                $ex = [System.Net.Http.HttpRequestException]::new($Message)
+                $ex | Add-Member -MemberType NoteProperty -Name Response -Value $fatalResponse -Force
+                throw $ex
+            }.GetNewClosure()
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Write-BridgeLog -MockWith {}
+
+            { Get-BridgeStatus -Configuration $script:Config } | Should -Throw -ErrorId '*HTTP_ERROR*'
+            Should -Invoke -CommandName Invoke-WebRequest -Times 1 -Exactly -Scope It
+            Should -Invoke -CommandName Start-Sleep -Times 0 -Exactly -Scope It
+            $wasDisposed = $false
+            try { $null = $fatalResponse.Content.ReadAsStringAsync().GetAwaiter().GetResult() } catch [System.ObjectDisposedException] { $wasDisposed = $true }
+            $wasDisposed | Should -BeTrue
+        }
+
+        It -Name 'Preserves <ExpectedErrorId> when error logging fails' -TestCases @(
+            @{ ExpectedErrorId = 'HTTP_ERROR'; FailHttp = $true }
+            @{ ExpectedErrorId = 'PARSING_ERROR'; FailHttp = $false }
+        ) -Test {
+            param([string]$ExpectedErrorId, [bool]$FailHttp)
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Write-BridgeLog -MockWith {
+                param($Stage)
+                if ($Stage -eq 'Σφάλμα') { throw [System.IO.IOException]::new('Log disk full') }
+            }
+            Mock -CommandName Write-Warning -MockWith {}
+            if ($FailHttp) {
+                Mock -CommandName Invoke-WebRequest -MockWith { throw [System.Net.Http.HttpRequestException]::new('503 Unavailable') }
+            } else {
+                Mock -CommandName Invoke-WebRequest -MockWith { return [pscustomobject]@{ Content = '<html></html>' } }
+                Mock -CommandName Get-BridgeStatusFromHtml -MockWith { return @() }
+            }
+
+            { Get-BridgeStatus -Configuration $script:Config } | Should -Throw -ErrorId "*$ExpectedErrorId*"
+            Should -Invoke -CommandName Write-Warning -Times 1 -Scope It -ParameterFilter { $Message -like '*Log disk full*' }
+        }
     }
 
     Context -Name 'Get-BridgeStatusFromHtml επιστρέφει κενό' -Fixture {
@@ -92,6 +138,7 @@ Describe -Name 'Get-BridgeStatus Integration' -Fixture {
 
         . "$PSScriptRoot/../BridgeWatcher/Private/New-BridgeConfiguration.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Private/Write-BridgeLog.ps1"
+        . "$PSScriptRoot/../BridgeWatcher/Private/Get-BridgeHttpExceptionInfo.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Private/Export-BridgeStatusJson.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Private/Get-BridgeStatusFromHtml.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Private/Get-BridgeImage.ps1"
@@ -176,6 +223,7 @@ Describe -Name 'Get-BridgeStatus Configuration Fallbacks' -Fixture {
         . "$PSScriptRoot/TestHelper.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Private/New-BridgeConfiguration.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Private/Write-BridgeLog.ps1"
+        . "$PSScriptRoot/../BridgeWatcher/Private/Get-BridgeHttpExceptionInfo.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Private/Export-BridgeStatusJson.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Private/Get-BridgeStatusFromHtml.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Public/Get-BridgeStatus.ps1"

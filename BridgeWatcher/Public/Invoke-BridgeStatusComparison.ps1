@@ -190,7 +190,8 @@ function Test-BridgeChangeIsActionable {
     }
 
     $previousFallback = Get-BridgeOptionalProperty -InputObject $prevBridge -PropertyName 'FallbackNotifiedImageHash'
-    if ($previousFallback -and $previousFallback -eq (Get-BridgeOptionalProperty -InputObject $currentBridge -PropertyName 'ImageHash')) {
+    $currentImageHash = Get-BridgeOptionalProperty -InputObject $currentBridge -PropertyName 'ImageHash'
+    if ($previousFallback -and ($previousFallback -eq '*' -or $previousFallback -eq $currentImageHash)) {
         Copy-BridgePreviousOcrProperty -PreviousBridge $prevBridge -CurrentBridge $currentBridge -PropertyNames 'FallbackNotifiedImageHash'
     }
 
@@ -377,11 +378,12 @@ function Invoke-BridgeStatusComparison {
         return $diffEvents
     } catch {
         $writeBridgeLogSplat = @{
-            Level   = 'Warning'
-            Stage   = 'Σφάλμα'
-            Message = "❌ $($_.Exception.Message)"
+            Level         = 'Warning'
+            Stage         = 'Σφάλμα'
+            Message       = "❌ $($_.Exception.Message)"
+            WarningPrefix = 'Status comparison error log write failed'
         }
-        Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
         throw
     }
 }

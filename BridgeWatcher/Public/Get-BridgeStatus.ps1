@@ -1,5 +1,53 @@
 ﻿<#
     .SYNOPSIS
+    Fetches the bridge status webpage with retry and fatal HTTP status handling.
+    .DESCRIPTION
+    Calls Invoke-WebRequest with exponential backoff and jitter for transient failures, fails fast on fatal 4xx HTTP status codes, and disposes any attached HTTP error response.
+    .PARAMETER Uri
+    The source URL to fetch.
+    .PARAMETER Configuration
+    The BridgeWatcher configuration object.
+    .PARAMETER Cmdlet
+    The calling PSCmdlet used to emit terminating errors.
+    #>
+function Invoke-BridgeStatusWebRequest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Uri,
+        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration,
+        [Parameter(Mandatory)][ValidateNotNull()][System.Management.Automation.PSCmdlet]$Cmdlet
+    )
+
+    $maxRetries = 3
+    for ($i = 1; $i -le $maxRetries; $i++) {
+        try {
+            return Invoke-WebRequest -Uri $Uri -TimeoutSec $Configuration.Defaults.HttpRequestTimeout -UseBasicParsing -ErrorAction 'Stop'
+        } catch {
+            $httpError = $_
+            $errInfo = Get-BridgeHttpExceptionInfo -Exception $httpError.Exception -FatalStatusCodes @(400, 401, 403, 404)
+            $errorResponse = $errInfo.Response
+            try {
+                if ($errInfo.IsFatal -or $i -eq $maxRetries) {
+                    Write-BridgeLogSafe -Configuration $Configuration -Stage $Configuration.LoggingConfig.ErrorStage -Message "❌ Σφάλμα κατά την ανάκτηση: $($httpError.Exception.Message)" -Level $Configuration.LoggingConfig.WarningLevel -WarningPrefix 'HTTP error log write failed'
+                    $Cmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(
+                        [System.Exception]::new($httpError.Exception.Message, $httpError.Exception),
+                        'HTTP_ERROR',
+                        [System.Management.Automation.ErrorCategory]::ConnectionError,
+                        $null
+                    ))
+                }
+                $baseSleep = [Math]::Pow(2, $i)
+                $jitter = Get-Random -Minimum 0 -Maximum 3
+                Start-Sleep -Seconds ($baseSleep + $jitter)
+            } finally {
+                if ($errorResponse -is [System.IDisposable]) { $errorResponse.Dispose() }
+            }
+        }
+    }
+}
+
+<#
+    .SYNOPSIS
     Ανακτά την τρέχουσα κατάσταση γεφυρών από διαδικτυακή σελίδα.
     .DESCRIPTION
     Η Get-BridgeStatus ανακτά HTML, αναλύει την κατάσταση
@@ -35,39 +83,19 @@ function Get-BridgeStatus {
     )
     process {
         $Uri = $Configuration.Urls.Source
-        Write-BridgeLog -Configuration $Configuration -Stage $Configuration.LoggingConfig.InfoStage -Message "🌐 Λήψη περιεχομένου από: $Uri"
-        $maxRetries = 3
-        $response = $null
-        for ($i = 1; $i -le $maxRetries; $i++) {
-            try {
-                $response = Invoke-WebRequest -Uri $Uri -TimeoutSec $Configuration.Defaults.HttpRequestTimeout -UseBasicParsing -ErrorAction 'Stop'
-                break
-            } catch {
-                if ($i -eq $maxRetries) {
-                    Write-BridgeLog -Configuration $Configuration -Stage $Configuration.LoggingConfig.ErrorStage -Message "❌ Σφάλμα κατά την ανάκτηση: $($_.Exception.Message)" -Level $Configuration.LoggingConfig.WarningLevel
-                    $PSCmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(
-                        [System.Exception]::new($_.Exception.Message, $_.Exception),
-                        'HTTP_ERROR',
-                        [System.Management.Automation.ErrorCategory]::ConnectionError,
-                        $null
-                    ))
-                }
-                $baseSleep = [Math]::Pow(2, $i)
-                $jitter = Get-Random -Minimum 0 -Maximum 3
-                Start-Sleep -Seconds ($baseSleep + $jitter)
-            }
-        }
+        Write-BridgeLogSafe -Configuration $Configuration -Stage $Configuration.LoggingConfig.InfoStage -Message "🌐 Λήψη περιεχομένου από: $Uri" -WarningPrefix 'Status fetch start log write failed'
+        $response = Invoke-BridgeStatusWebRequest -Uri $Uri -Configuration $Configuration -Cmdlet $PSCmdlet
         $htmlData = $response.Content
-        Write-BridgeLog -Configuration $Configuration -Stage $Configuration.LoggingConfig.InfoStage -Message '🔍 Ανάλυση HTML για εύρεση καταστάσεων γέφυρας'
+        Write-BridgeLogSafe -Configuration $Configuration -Stage $Configuration.LoggingConfig.InfoStage -Message '🔍 Ανάλυση HTML για εύρεση καταστάσεων γέφυρας' -WarningPrefix 'HTML parsing start log write failed'
         try {
             $bridgeStatuses = Get-BridgeStatusFromHtml -Configuration $Configuration -Html $htmlData -Timestamp (Get-Date -Format o) -ErrorAction Stop
             if (-not $bridgeStatuses -or $bridgeStatuses.Count -eq 0) {
-                Write-BridgeLog -Configuration $Configuration -Stage $Configuration.LoggingConfig.ErrorStage -Message '⛔ Δεν βρέθηκαν γέφυρες στο HTML περιεχόμενο' -Level $Configuration.LoggingConfig.WarningLevel
+                Write-BridgeLogSafe -Configuration $Configuration -Stage $Configuration.LoggingConfig.ErrorStage -Message '⛔ Δεν βρέθηκαν γέφυρες στο HTML περιεχόμενο' -Level $Configuration.LoggingConfig.WarningLevel -WarningPrefix 'HTML parsing error log write failed'
                 throw [System.Exception]::new('Δεν βρέθηκαν γέφυρες στο HTML περιεχόμενο')
             }
-            Write-BridgeLog -Configuration $Configuration -Stage $Configuration.LoggingConfig.InfoStage -Message "✅ Βρέθηκαν $($bridgeStatuses.Count) γέφυρες"
+            Write-BridgeLogSafe -Configuration $Configuration -Stage $Configuration.LoggingConfig.InfoStage -Message "✅ Βρέθηκαν $($bridgeStatuses.Count) γέφυρες" -WarningPrefix 'HTML parsing completion log write failed'
         } catch {
-            Write-BridgeLog -Configuration $Configuration -Stage $Configuration.LoggingConfig.ErrorStage -Message "❌ Σφάλμα κατά την ανάλυση HTML: $($_.Exception.Message)" -Level $Configuration.LoggingConfig.WarningLevel
+            Write-BridgeLogSafe -Configuration $Configuration -Stage $Configuration.LoggingConfig.ErrorStage -Message "❌ Σφάλμα κατά την ανάλυση HTML: $($_.Exception.Message)" -Level $Configuration.LoggingConfig.WarningLevel -WarningPrefix 'HTML parsing error log write failed'
             $PSCmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(
                 [System.Exception]::new($_.Exception.Message, $_.Exception),
                 'PARSING_ERROR',

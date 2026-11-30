@@ -224,4 +224,54 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
         $null = Update-BridgeStatus @params
         Should -Invoke -CommandName Invoke-BridgeOpenedNotification -ModuleName BridgeWatcher -Times 0 -Exactly
     }
+
+    It -Name 'Returns the deferred closed state matching the persisted snapshot when a premature opening is held back' -Test {
+        Mock -ModuleName BridgeWatcher -CommandName Invoke-BridgeClosedNotification -MockWith {}
+        ConvertTo-Json -InputObject @($saved, @{ GefyraName = $cfg.BridgeNames.isthmia; GefyraStatus = $cfg.Statuses.Open }) |
+            Set-Content -LiteralPath $path -Encoding utf8BOM
+        $returned = @(Update-BridgeStatus @params)
+        $retPos = $returned | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName | Select-Object -First 1
+        $savedPos = @(Get-BridgePreviousStatus -InputFile $path -Configuration $cfg) | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName | Select-Object -First 1
+
+        $retPos.GefyraStatus | Should -BeExactly -ExpectedValue $savedPos.GefyraStatus
+        $retPos.GefyraStatus | Should -BeExactly -ExpectedValue $cfg.Statuses.ClosedWithSchedule
+        $retPos.Observation.ReopeningConfirmed | Should -BeFalse
+    }
+
+    It -Name 'Sends at most one fallback alert when Poll 1 fails both image download and OCR and Poll 2 hashes the image while OCR still fails' -Test {
+        $poll.Html = Get-OpeningReplayHtml -PoseidoniaImages '<img src="image-bridge-open-with-schedule-posidonia.php?1">' -IsthmiaOpen
+        $script:imgState = @{ Available = $false }
+        Mock -ModuleName BridgeWatcher -CommandName Get-BridgeImageBuffer -MockWith {
+            if (-not $script:imgState.Available) { throw [System.Net.Http.HttpRequestException]::new('Transient 503') }
+            return [byte[]]@(1, 2, 3, 4)
+        }
+        Mock -ModuleName BridgeWatcher -CommandName Invoke-BridgeOCRRequest -MockWith {
+            if ($poll.HasText) {
+                return [pscustomobject]@{ responses = @(@{ textAnnotations = @(@{ description = '15/01/2030 10:00 15/01/2030 12:00' }) }) }
+            }
+            return [pscustomobject]@{ responses = @([pscustomobject]@{}) }
+        }
+        ConvertTo-Json -InputObject @(
+            @{ GefyraName = $cfg.BridgeNames.poseidonia; GefyraStatus = $cfg.Statuses.Open; ImageUrl = "$($cfg.Urls.BaseImage.TrimEnd('/'))/image-bridge-open-no-schedule.php?1"; ImageHash = $null },
+            @{ GefyraName = $cfg.BridgeNames.isthmia; GefyraStatus = $cfg.Statuses.Open; ImageUrl = "$($cfg.Urls.BaseImage.TrimEnd('/'))/image-bridge-open-no-schedule.php?1"; ImageHash = $null }
+        ) | Set-Content -LiteralPath $path -Encoding utf8BOM
+
+        $null = Update-BridgeStatus @params -WarningAction SilentlyContinue
+        $afterPoll1 = @(Get-BridgePreviousStatus -InputFile $path -Configuration $cfg) | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
+        $afterPoll1.FallbackNotifiedImageHash | Should -BeExactly -ExpectedValue '*'
+
+        $script:imgState.Available = $true
+        $null = Update-BridgeStatus @params -WarningAction SilentlyContinue
+        $afterPoll2 = @(Get-BridgePreviousStatus -InputFile $path -Configuration $cfg) | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
+        $afterPoll2.FallbackNotifiedImageHash | Should -Not -BeNullOrEmpty
+        $afterPoll2.FallbackNotifiedImageHash | Should -Not -BeExactly -ExpectedValue '*'
+        Should -Invoke -CommandName Send-BridgeNotification -ModuleName BridgeWatcher -Times 1 -Exactly -Scope It
+
+        $poll.HasText = $true
+        $null = Update-BridgeStatus @params -WarningAction SilentlyContinue
+        Should -Invoke -CommandName Send-BridgeNotification -ModuleName BridgeWatcher -Times 2 -Exactly -Scope It
+        $afterPoll3 = @(Get-BridgePreviousStatus -InputFile $path -Configuration $cfg) | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
+        $afterPoll3.To | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
+        $afterPoll3.FallbackNotifiedImageHash | Should -BeNullOrEmpty
+    }
 }

@@ -290,6 +290,18 @@ Describe -Name 'Get-BridgeStatusMonitor' -Fixture {
             $script:completedPolls | Should -Be -ExpectedValue 2
             Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Disk full on completion log*' }
         }
+
+        It -Name 'Continues into polling and warns when startup log write fails' -Test {
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Write-Warning -MockWith {}
+            Mock -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Disk full on startup log') }
+
+            $script:startupPolls = 0
+            { Get-BridgeStatusMonitor -Configuration $script:Config -OutputFile 'test.json' -MaxIterations 1 -IntervalSeconds 1 -Action { $script:startupPolls++ } } | Should -Not -Throw
+
+            $script:startupPolls | Should -Be -ExpectedValue 1
+            Should -Invoke -CommandName Write-Warning -Times 2 -Exactly -Scope It -ParameterFilter { $Message -like '*Disk full on startup log*' }
+        }
     }
 }
 

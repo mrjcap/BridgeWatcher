@@ -36,20 +36,33 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
         Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Read-only file system*' }
     }
 
-    It -Name 'Ρίχνει απευθείας terminating error σε HTTP 400 (Bad Request)' -Test {
+    It -Name 'Ρίχνει απευθείας terminating error σε HTTP <StatusCode>' -ForEach @(
+        @{ StatusCode = 400; Message = 'Bad Request' }
+        @{ StatusCode = 404; Message = 'Not Found' }
+    ) -Test {
         Mock -CommandName Invoke-RestMethod -MockWith {
             $response = [System.Net.HttpWebResponse]::new()
-            $response.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new('StatusCode', 400))
-            $ex = [System.Net.WebException]::new('Bad Request', [System.Exception]::new('dummy'), [System.Net.WebExceptionStatus]::ProtocolError, $response)
+            $response.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new('StatusCode', $StatusCode))
+            $ex = [System.Net.WebException]::new($Message, [System.Exception]::new('dummy'), [System.Net.WebExceptionStatus]::ProtocolError, $response)
             throw $ex
-        }
+        }.GetNewClosure()
         Mock -CommandName Write-BridgeLog -MockWith { }
         Mock -CommandName Start-Sleep -MockWith { }
 
         $payload = @{ message = 'test' }
-        { Send-BridgePushoverRequest -Payload $payload -Configuration $script:Config } | Should -Throw -ExpectedMessage '*Bad Request*'
+        { Send-BridgePushoverRequest -Payload $payload -Configuration $script:Config } | Should -Throw -ExpectedMessage "*$Message*"
         Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly -Scope It
         Should -Not -Invoke -CommandName Start-Sleep -Scope It
+    }
+
+    It -Name 'Preserves PushoverSendFailure when error logging fails' -Test {
+        Mock -CommandName Invoke-RestMethod -MockWith { throw 'Pushover unavailable' }
+        Mock -CommandName Start-Sleep -MockWith { }
+        Mock -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Log disk full') }
+        Mock -CommandName Write-Warning -MockWith { }
+
+        { Send-BridgePushoverRequest -Payload @{ message = 'test' } -Configuration $script:Config } | Should -Throw -ErrorId '*PushoverSendFailure*'
+        Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Log disk full*' }
     }
 
     It -Name 'Επαναλαμβάνει σε HTTP 500 και ρίχνει terminating error όταν εξαντληθούν οι προσπάθειες' -Test {

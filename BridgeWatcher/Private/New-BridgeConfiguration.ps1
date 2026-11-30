@@ -43,6 +43,93 @@ function Assert-BridgeConfigurationDefault {
             'LogDirectory'
         )
     }
+    Assert-BridgeConfigurationTimezoneId -TimezoneIds $Defaults.TimezoneIds
+}
+
+<#
+.SYNOPSIS
+Validates that configured timezone IDs are non-empty strings and at least one resolves on this platform.
+
+.DESCRIPTION
+Ensures Defaults.TimezoneIds is a non-empty collection of non-empty strings containing at least one valid system timezone identifier.
+
+.PARAMETER TimezoneIds
+The timezone identifier list from configuration defaults.
+#>
+function Assert-BridgeConfigurationTimezoneId {
+    [CmdletBinding()]
+    param(
+        [Parameter()]
+        [AllowNull()]
+        [object]$TimezoneIds
+    )
+
+    $ids = @($TimezoneIds)
+    if ($ids.Count -eq 0) {
+        throw [System.ArgumentException]::new(
+            'Configuration Defaults.TimezoneIds must contain at least one timezone ID.',
+            'TimezoneIds'
+        )
+    }
+    $hasResolved = $false
+    foreach ($tzId in $ids) {
+        if ($tzId -isnot [string] -or [string]::IsNullOrWhiteSpace($tzId)) {
+            throw [System.ArgumentException]::new(
+                'Configuration Defaults.TimezoneIds entries must be non-empty strings.',
+                'TimezoneIds'
+            )
+        }
+        if (-not $hasResolved) {
+            try {
+                $null = [System.TimeZoneInfo]::FindSystemTimeZoneById($tzId)
+                $hasResolved = $true
+            } catch {
+                continue
+            }
+        }
+    }
+    if (-not $hasResolved) {
+        throw [System.ArgumentException]::new(
+            "Configuration Defaults.TimezoneIds does not contain any resolvable timezone ID: $($ids -join ', ').",
+            'TimezoneIds'
+        )
+    }
+}
+
+<#
+.SYNOPSIS
+Validates required endpoint URLs on a BridgeWatcher configuration object.
+
+.DESCRIPTION
+Ensures Source, BaseImage, OCRApi, and PushoverApi are well-formed absolute http or https URIs without embedded credentials.
+
+.PARAMETER Urls
+The Urls sub-object from the BridgeWatcher configuration.
+#>
+function Assert-BridgeConfigurationUrl {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNull()]
+        [PSCustomObject]$Urls
+    )
+
+    foreach ($urlName in @('Source', 'BaseImage', 'OCRApi', 'PushoverApi')) {
+        $urlValue = $Urls.$urlName
+        $parsedUri = $null
+        $isValid = ($urlValue -is [string]) -and
+            -not [string]::IsNullOrWhiteSpace($urlValue) -and
+            [uri]::IsWellFormedUriString($urlValue, [UriKind]::Absolute) -and
+            [uri]::TryCreate($urlValue, [UriKind]::Absolute, [ref]$parsedUri) -and
+            ($parsedUri.Scheme -in @('http', 'https')) -and
+            [string]::IsNullOrEmpty($parsedUri.UserInfo)
+        if (-not $isValid) {
+            throw [System.ArgumentException]::new(
+                "Configuration Urls.$urlName must be a well-formed absolute http or https URI without embedded credentials.",
+                $urlName
+            )
+        }
+    }
 }
 
 <#
@@ -70,7 +157,7 @@ function Import-BridgeConfigurationOverride {
         [string]$ConfigurationPath
     )
 
-    if (-not (Test-Path -LiteralPath $ConfigurationPath)) {
+    if (-not (Test-Path -LiteralPath $ConfigurationPath -PathType Leaf)) {
         throw [System.IO.FileNotFoundException]::new("Configuration file not found: $ConfigurationPath", $ConfigurationPath)
     }
     $rawJson = Get-Content -LiteralPath $ConfigurationPath -Raw -Encoding utf8
@@ -99,6 +186,7 @@ function Import-BridgeConfigurationOverride {
         }
     }
     Assert-BridgeConfigurationDefault -Defaults $Config.Defaults
+    Assert-BridgeConfigurationUrl -Urls $Config.Urls
 }
 
 <#
@@ -252,6 +340,7 @@ function New-BridgeConfiguration {
     if (-not [string]::IsNullOrWhiteSpace($ConfigurationPath)) {
         Import-BridgeConfigurationOverride -Config $config -ConfigurationPath $ConfigurationPath
     }
+    Assert-BridgeConfigurationUrl -Urls $config.Urls
 
     $config.psobject.TypeNames.Insert(0, 'BridgeWatcher.Configuration')
     return $config
