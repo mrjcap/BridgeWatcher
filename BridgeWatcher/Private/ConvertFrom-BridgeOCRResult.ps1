@@ -65,6 +65,48 @@ function ConvertTo-BridgeScheduleInstantUtc {
 
 <#
 .SYNOPSIS
+Converts parsed schedule bounds into comparable timestamps and validates positive duration.
+.DESCRIPTION
+Uses UTC timestamps with consistent DST handling when a configured timezone resolves, or local wall times as a fallback, and returns $null if DST normalization collapses or reverses the interval.
+.PARAMETER From
+The parsed local start timestamp.
+.PARAMETER To
+The parsed local end timestamp.
+.PARAMETER TimezoneIds
+Platform-specific IDs for the bridge's time zone, in preference order.
+#>
+function Resolve-BridgeScheduleComparableWindow {
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param(
+        [Parameter(Mandatory)][datetime]$From,
+        [Parameter(Mandatory)][datetime]$To,
+        [Parameter()][AllowNull()][string[]]$TimezoneIds
+    )
+
+    $zone = Resolve-BridgeScheduleTimeZone -TimezoneIds $TimezoneIds
+    if ($null -ne $zone) {
+        $nowComparable = (Get-Date).ToUniversalTime()
+        $fromComparable = ConvertTo-BridgeScheduleInstantUtc -WallTime $From -TimeZone $zone -PreferEarlierOffset
+        $toComparable = ConvertTo-BridgeScheduleInstantUtc -WallTime $To -TimeZone $zone
+    } else {
+        $nowComparable = Get-Date
+        $fromComparable = $From
+        $toComparable = $To
+    }
+    if ($toComparable -le $fromComparable) {
+        return $null
+    }
+    return [PSCustomObject]@{
+        Now      = $nowComparable
+        From     = $fromComparable
+        To       = $toComparable
+        Duration = $toComparable - $fromComparable
+    }
+}
+
+<#
+.SYNOPSIS
 Μετατρέπει το αποτέλεσμα OCR ανάλυσης σε αντικείμενα γέφυρας.
 
 .DESCRIPTION
@@ -132,18 +174,16 @@ function ConvertFrom-BridgeOCRResult {
 
     $from = $timeRange.From
     $to = $timeRange.To
-    $duration = $timeRange.ClosedFor
 
-    $zone = Resolve-BridgeScheduleTimeZone -TimezoneIds $Configuration.Defaults.TimezoneIds
-    if ($null -ne $zone) {
-        $nowComparable = (Get-Date).ToUniversalTime()
-        $fromComparable = ConvertTo-BridgeScheduleInstantUtc -WallTime $from -TimeZone $zone -PreferEarlierOffset
-        $toComparable = ConvertTo-BridgeScheduleInstantUtc -WallTime $to -TimeZone $zone
-    } else {
-        $nowComparable = Get-Date
-        $fromComparable = $from
-        $toComparable = $to
+    $window = Resolve-BridgeScheduleComparableWindow -From $from -To $to -TimezoneIds $Configuration.Defaults.TimezoneIds
+    if ($null -eq $window) {
+        Write-BridgeLogSafe -Stage 'Σφάλμα' -Message 'Δεν κατέστη δυνατή η ανάλυση χρονικού διαστήματος.' -Level 'Warning' -Configuration $Configuration -WarningPrefix 'Invalid DST schedule warning log write failed'
+        return $null
     }
+    $nowComparable = $window.Now
+    $fromComparable = $window.From
+    $toComparable = $window.To
+    $duration = $window.Duration
 
     if ($toComparable -le $nowComparable) {
         return [PSCustomObject]@{

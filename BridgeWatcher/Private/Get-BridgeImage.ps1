@@ -15,26 +15,33 @@ function Select-BridgePanelScopeHtml {
         [Parameter(Mandatory)][AllowEmptyString()][string]$BlockHtml
     )
 
-    $boundaryPattern = '(?i)<(?:footer|nav|aside|section)\b|<div[^>]+class=["''][^"'']*(?:\bpanel-(?!heading\b|body\b|title\b)[a-z0-9_-]+|\bfooter\b)[^"'']*["'']'
-    $scoped = ([regex]::Split($BlockHtml, $boundaryPattern))[0]
-    $divMatches = [regex]::Matches($scoped, '(?i)<(/?)div\b[^>]*>')
+    $trailingDivPattern = '(?i)class=["''][^"'']*(?:\bpanel-(?!heading\b|body\b|title\b)[a-z0-9_-]+|\bfooter\b)[^"'']*["'']'
+    $panelBodyPattern = '(?i)class=["''][^"'']*panel-body[^"'']*["'']'
+    $nextPanelBodyPattern = '(?is)^\s*<div[^>]+class=["''][^"'']*panel-body[^"'']*["'']'
+    $divMatches = [regex]::Matches($BlockHtml, '(?i)<(/?)div\b[^>]*>')
     $depth = 1
+    $seenPanelBody = $false
     foreach ($tag in $divMatches) {
-        if ($tag.Groups[1].Value -eq '/') {
-            $depth--
-            if ($depth -eq 0) {
-                $remainder = $scoped.Substring($tag.Index + $tag.Length)
-                if ($remainder -match '(?is)^\s*<div[^>]+class=["''][^"'']*panel-body[^"'']*["'']') {
-                    $depth = 1
-                    continue
-                }
-                return $scoped.Substring(0, $tag.Index)
-            }
-        } else {
-            $depth++
+        $isOpen = $tag.Groups[1].Value -ne '/'
+        if ($isOpen -and $tag.Value -match $trailingDivPattern) {
+            return $BlockHtml.Substring(0, $tag.Index)
         }
+        if ($isOpen) {
+            $seenPanelBody = $seenPanelBody -or ($tag.Value -match $panelBodyPattern)
+            $depth++
+            continue
+        }
+        $depth--
+        if ($depth -gt 0) {
+            continue
+        }
+        if (-not $seenPanelBody -and $BlockHtml.Substring($tag.Index + $tag.Length) -match $nextPanelBodyPattern) {
+            $depth = 1
+            continue
+        }
+        return $BlockHtml.Substring(0, $tag.Index)
     }
-    return $scoped
+    return ([regex]::Split($BlockHtml, '(?i)<(?:footer|nav|aside|section)\b'))[0]
 }
 
 <#

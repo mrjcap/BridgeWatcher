@@ -126,6 +126,21 @@ Describe -Name 'Get-BridgeImage' -Fixture {
                 Expected = 'image-bridge-open-no-schedule.php?64'
                 Html     = '<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4></div><div class="panel-body"><img src="image-bridge-open-no-schedule.php?64"></div></div><footer><img src="image-bridge-always-close.php?96"></footer>'
             }
+            @{
+                Case     = 'a balanced bridge panel wraps its image inside a section element'
+                Expected = 'image-bridge-open-no-schedule.php?65'
+                Html     = '<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><section><img src="image-bridge-open-no-schedule.php?65"></section></div><footer><img src="image-bridge-always-close.php?95"></footer>'
+            }
+            @{
+                Case     = 'a complete bridge panel with panel-body is followed by an unrelated sibling panel-body'
+                Expected = 'image-bridge-open-no-schedule.php?66'
+                Html     = '<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><div class="panel-body"><img src="image-bridge-open-no-schedule.php?66"></div></div><div class="panel-body"><img src="image-bridge-always-close.php?94"></div>'
+            }
+            @{
+                Case     = 'an unclosed panel-primary is followed by a panel-default div inside a container'
+                Expected = 'image-bridge-open-no-schedule.php?67'
+                Html     = '<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?67"><div class="panel panel-default"><img src="image-bridge-always-close.php?93"></div></div>'
+            }
         ) -Test {
             param([string]$Html, [string]$Expected)
             $result = Get-BridgeImage -Configuration $script:Config -HtmlContent $Html -Location 'isthmia'
