@@ -154,41 +154,28 @@ Describe -Name 'Δοκιμές ConvertFrom-BridgeOCRResult' -Fixture {
         Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Log disk full*' }
     }
 
-    It -Name 'Classifies autumn DST fallback schedules consistently with Test-BridgeScheduledOpening (<Case>)' -ForEach @(
+    It -Name 'Applies DST schedule rules consistently (<Case>)' -ForEach @(
         @{ Case = 'ambiguous end time during first pass'; NowUtc = [datetime]::new(2026, 10, 25, 0, 45, 0, [DateTimeKind]::Utc); Description = '25/10/2026 01:00 25/10/2026 03:30'; ExpectedState = 'Active'; ExpectedOpensIn = '45 λεπτά'; ExpectedClosedFor = '3 ώρες, 30 λεπτά' }
         @{ Case = 'ambiguous start time during first pass'; NowUtc = [datetime]::new(2026, 10, 25, 0, 30, 0, [DateTimeKind]::Utc); Description = '25/10/2026 03:15 25/10/2026 04:30'; ExpectedState = 'Active'; ExpectedOpensIn = '120 λεπτά'; ExpectedClosedFor = '2 ώρες, 15 λεπτά' }
         @{ Case = 'spring-forward invalid wall time'; NowUtc = [datetime]::new(2030, 3, 31, 1, 15, 0, [DateTimeKind]::Utc); Description = '31/03/2030 02:30 31/03/2030 03:30'; ExpectedState = 'Active'; ExpectedOpensIn = '15 λεπτά'; ExpectedClosedFor = '1 ώρα' }
         @{ Case = 'spring-forward positive interval after normalization'; NowUtc = [datetime]::new(2030, 3, 31, 1, 30, 0, [DateTimeKind]::Utc); Description = '31/03/2030 03:15 31/03/2030 05:00'; ExpectedState = 'Active'; ExpectedOpensIn = '30 λεπτά'; ExpectedClosedFor = '45 λεπτά' }
+        @{ Case = 'spring-forward reversed UTC interval rejected'; NowUtc = [datetime]::new(2030, 3, 31, 1, 0, 0, [DateTimeKind]::Utc); Description = '31/03/2030 03:45 31/03/2030 04:15'; ExpectedState = $null; ExpectedOpensIn = $null; ExpectedClosedFor = $null }
+        @{ Case = 'spring-forward collapsed UTC interval rejected'; NowUtc = [datetime]::new(2030, 3, 31, 1, 0, 0, [DateTimeKind]::Utc); Description = '31/03/2030 03:59 31/03/2030 04:59'; ExpectedState = $null; ExpectedOpensIn = $null; ExpectedClosedFor = $null }
     ) -Test {
         $config = New-BridgeConfiguration
         $config.Defaults.TimezoneIds = @('GTB Standard Time', 'Europe/Athens')
         Mock -CommandName Get-Date -MockWith { return $NowUtc }.GetNewClosure()
         Mock -CommandName Write-BridgeLog -MockWith {}
-        $response = @{ responses = @(@{ textAnnotations = @(@{ description = $Description }) }) }
+        $result = ConvertFrom-BridgeOCRResult -Configuration $config -ApiResponse @{ responses = @(@{ textAnnotations = @(@{ description = $Description }) }) }
 
-        $result = ConvertFrom-BridgeOCRResult -Configuration $config -ApiResponse $response
-
+        if ($null -eq $ExpectedState) {
+            $result | Should -BeNullOrEmpty
+            Should -Invoke -CommandName Write-BridgeLog -Times 1 -Exactly -Scope It -ParameterFilter { $Stage -eq 'Σφάλμα' -and $Level -eq 'Warning' }
+            return
+        }
         $result.ScheduleState | Should -BeExactly -ExpectedValue $ExpectedState
         $result.OpensIn | Should -BeExactly -ExpectedValue $ExpectedOpensIn
         $result.ClosedFor | Should -BeExactly -ExpectedValue $ExpectedClosedFor
-    }
-
-    It -Name 'Returns $null when spring-forward DST normalization <Case>' -ForEach @(
-        @{ Case = 'reverses the UTC interval'; Description = '31/03/2030 03:45 31/03/2030 04:15' }
-        @{ Case = 'collapses the UTC interval to zero'; Description = '31/03/2030 03:59 31/03/2030 04:59' }
-    ) -Test {
-        $config = New-BridgeConfiguration
-        $config.Defaults.TimezoneIds = @('GTB Standard Time', 'Europe/Athens')
-        Mock -CommandName Get-Date -MockWith { [datetime]::new(2030, 3, 31, 1, 0, 0, [DateTimeKind]::Utc) }
-        Mock -CommandName Write-BridgeLog -MockWith {}
-        $response = @{ responses = @(@{ textAnnotations = @(@{ description = $Description }) }) }
-
-        $result = ConvertFrom-BridgeOCRResult -Configuration $config -ApiResponse $response
-
-        $result | Should -BeNullOrEmpty
-        Should -Invoke -CommandName Write-BridgeLog -Times 1 -Exactly -Scope It -ParameterFilter {
-            $Stage -eq 'Σφάλμα' -and $Level -eq 'Warning'
-        }
     }
 
     It -Name 'επιστρέφει προειδοποίηση με ώρα κλεισίματος' -Test {

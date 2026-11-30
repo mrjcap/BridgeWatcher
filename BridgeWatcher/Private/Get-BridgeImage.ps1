@@ -15,10 +15,12 @@ function Select-BridgePanelScopeHtml {
         [Parameter(Mandatory)][AllowEmptyString()][string]$BlockHtml
     )
 
+    $scanHtml = [regex]::Replace($BlockHtml, '(?s)<!--(?:.*?-->|.*$)', { param($m) ' ' * $m.Length })
     $trailingDivPattern = '(?i)class=["''][^"'']*(?:\bpanel-(?!heading\b|body\b|title\b)[a-z0-9_-]+|\bfooter\b)[^"'']*["'']'
     $panelBodyPattern = '(?i)class=["''][^"'']*panel-body[^"'']*["'']'
+    $headingOnlyPattern = '(?is)^\s*<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?</h\1\s*>\s*$'
     $nextPanelBodyPattern = '(?is)^\s*<div[^>]+class=["''][^"'']*panel-body[^"'']*["'']'
-    $divMatches = [regex]::Matches($BlockHtml, '(?i)<(/?)div\b[^>]*>')
+    $divMatches = [regex]::Matches($scanHtml, '(?i)<(/?)div\b[^>]*>')
     $depth = 1
     $seenPanelBody = $false
     foreach ($tag in $divMatches) {
@@ -35,13 +37,20 @@ function Select-BridgePanelScopeHtml {
         if ($depth -gt 0) {
             continue
         }
-        if (-not $seenPanelBody -and $BlockHtml.Substring($tag.Index + $tag.Length) -match $nextPanelBodyPattern) {
+        $isMalformedHeading = (-not $seenPanelBody) -and
+            ($scanHtml.Substring(0, $tag.Index) -match $headingOnlyPattern) -and
+            ($scanHtml.Substring($tag.Index + $tag.Length) -match $nextPanelBodyPattern)
+        if ($isMalformedHeading) {
             $depth = 1
             continue
         }
         return $BlockHtml.Substring(0, $tag.Index)
     }
-    return ([regex]::Split($BlockHtml, '(?i)<(?:footer|nav|aside|section)\b'))[0]
+    $fallbackMatch = [regex]::Match($scanHtml, '(?i)<(?:footer|nav|aside|section)\b')
+    if ($fallbackMatch.Success) {
+        return $BlockHtml.Substring(0, $fallbackMatch.Index)
+    }
+    return $BlockHtml
 }
 
 <#

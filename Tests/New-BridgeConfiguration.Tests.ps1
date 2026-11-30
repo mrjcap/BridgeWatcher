@@ -139,34 +139,37 @@ Describe -Name 'New-BridgeConfiguration' -Fixture {
             $config.Defaults.IntervalSeconds | Should -Be -ExpectedValue 300
         }
 
-        It -Name 'Rejects invalid ConfigurationPath JSON (<Case>)' -TestCases @(
-            @{ Case = 'negative IntervalSeconds'; Json = '{"Defaults":{"IntervalSeconds":-1}}'; Expected = '*IntervalSeconds*' }
-            @{ Case = 'negative MaxIterations'; Json = '{"Defaults":{"MaxIterations":-1}}'; Expected = '*MaxIterations*' }
-            @{ Case = 'zero MaxConsecutiveFailures'; Json = '{"Defaults":{"MaxConsecutiveFailures":0}}'; Expected = '*MaxConsecutiveFailures*' }
-            @{ Case = 'non-integer IntervalSeconds'; Json = '{"Defaults":{"IntervalSeconds":"fast"}}'; Expected = '*IntervalSeconds*' }
-            @{ Case = 'zero HttpRequestTimeout'; Json = '{"Defaults":{"HttpRequestTimeout":0}}'; Expected = '*HttpRequestTimeout*' }
-            @{ Case = 'negative MaxWaitTimeMinutes'; Json = '{"Defaults":{"MaxWaitTimeMinutes":-5}}'; Expected = '*MaxWaitTimeMinutes*' }
-            @{ Case = 'zero JsonDepth'; Json = '{"Defaults":{"JsonDepth":0}}'; Expected = '*JsonDepth*' }
-            @{ Case = 'blank LogDirectory'; Json = '{"Defaults":{"LogDirectory":"   "}}'; Expected = '*LogDirectory*' }
-            @{ Case = 'null JSON root'; Json = 'null'; Expected = '*JSON object*' }
-            @{ Case = 'singleton-array JSON root'; Json = '[{"Defaults":{"IntervalSeconds":60}}]'; Expected = '*JSON object*' }
-            @{ Case = 'empty-array JSON root'; Json = '[]'; Expected = '*JSON object*' }
-            @{ Case = 'string JSON root'; Json = '"hello"'; Expected = '*JSON object*' }
-            @{ Case = 'numeric JSON root'; Json = '123'; Expected = '*JSON object*' }
-            @{ Case = 'boolean JSON root'; Json = 'true'; Expected = '*JSON object*' }
-            @{ Case = 'non-object Defaults section'; Json = '{"Defaults":"oops"}'; Expected = '*Defaults*JSON object*' }
-            @{ Case = 'array Defaults section'; Json = '{"Defaults":[{"IntervalSeconds":60}]}'; Expected = '*Defaults*JSON object*' }
-            @{ Case = 'non-object Urls section'; Json = '{"Urls":123}'; Expected = '*Urls*JSON object*' }
-            @{ Case = 'invalid Urls.Source'; Json = '{"Urls":{"Source":"not-a-uri"}}'; Expected = '*Urls.Source*' }
-            @{ Case = 'empty Urls.BaseImage'; Json = '{"Urls":{"BaseImage":""}}'; Expected = '*Urls.BaseImage*' }
-            @{ Case = 'embedded credentials in Urls.OCRApi'; Json = '{"Urls":{"OCRApi":"https://user:pass@vision.googleapis.com/v1"}}'; Expected = '*Urls.OCRApi*' }
-            @{ Case = 'non-http scheme in Urls.PushoverApi'; Json = '{"Urls":{"PushoverApi":"ftp://api.pushover.net/1/messages.json"}}'; Expected = '*Urls.PushoverApi*' }
-            @{ Case = 'empty TimezoneIds'; Json = '{"Defaults":{"TimezoneIds":[]}}'; Expected = '*TimezoneIds*' }
-            @{ Case = 'blank TimezoneIds entry'; Json = '{"Defaults":{"TimezoneIds":["UTC","   "]}}'; Expected = '*TimezoneIds*' }
-            @{ Case = 'unresolvable TimezoneIds'; Json = '{"Defaults":{"TimezoneIds":["Invalid/Zone"]}}'; Expected = '*TimezoneIds*' }
+        It -Name 'Rejects invalid ConfigurationPath JSON (<Case>)' -ForEach @(
+            @'
+negative IntervalSeconds|{"Defaults":{"IntervalSeconds":-1}}|*IntervalSeconds*
+negative MaxIterations|{"Defaults":{"MaxIterations":-1}}|*MaxIterations*
+zero MaxConsecutiveFailures|{"Defaults":{"MaxConsecutiveFailures":0}}|*MaxConsecutiveFailures*
+non-integer IntervalSeconds|{"Defaults":{"IntervalSeconds":"fast"}}|*IntervalSeconds*
+zero HttpRequestTimeout|{"Defaults":{"HttpRequestTimeout":0}}|*HttpRequestTimeout*
+negative MaxWaitTimeMinutes|{"Defaults":{"MaxWaitTimeMinutes":-5}}|*MaxWaitTimeMinutes*
+zero JsonDepth|{"Defaults":{"JsonDepth":0}}|*JsonDepth*
+blank LogDirectory|{"Defaults":{"LogDirectory":"   "}}|*LogDirectory*
+null JSON root|null|*JSON object*
+singleton-array JSON root|[{"Defaults":{"IntervalSeconds":60}}]|*JSON object*
+empty-array JSON root|[]|*JSON object*
+string JSON root|"hello"|*JSON object*
+numeric JSON root|123|*JSON object*
+boolean JSON root|true|*JSON object*
+non-object Defaults section|{"Defaults":"oops"}|*Defaults*JSON object*
+array Defaults section|{"Defaults":[{"IntervalSeconds":60}]}|*Defaults*JSON object*
+non-object Urls section|{"Urls":123}|*Urls*JSON object*
+invalid Urls.Source|{"Urls":{"Source":"not-a-uri"}}|*Urls.Source*
+empty Urls.BaseImage|{"Urls":{"BaseImage":""}}|*Urls.BaseImage*
+embedded credentials in Urls.OCRApi|{"Urls":{"OCRApi":"https://user:pass@vision.googleapis.com/v1"}}|*Urls.OCRApi*
+non-http scheme in Urls.PushoverApi|{"Urls":{"PushoverApi":"ftp://api.pushover.net/1/messages.json"}}|*Urls.PushoverApi*
+empty TimezoneIds|{"Defaults":{"TimezoneIds":[]}}|*TimezoneIds*
+blank TimezoneIds entry|{"Defaults":{"TimezoneIds":["UTC","   "]}}|*TimezoneIds*
+unresolvable TimezoneIds|{"Defaults":{"TimezoneIds":["Invalid/Zone"]}}|*TimezoneIds*
+'@ -split '\r?\n' | Where-Object -FilterScript { $_ } | ForEach-Object -Process {
+                $parts = $_ -split '\|', 3
+                @{ Case = $parts[0]; Json = $parts[1]; Expected = $parts[2] }
+            }
         ) -Test {
-            param([string]$Case, [string]$Json, [string]$Expected)
-            $null = $Case
             $badPath = Join-Path -Path $TestDrive -ChildPath "invalid-defaults-$([guid]::NewGuid().ToString('N')).json"
             Set-Content -LiteralPath $badPath -Value $Json -Encoding utf8
             { New-BridgeConfiguration -ConfigurationPath $badPath } | Should -Throw -ExpectedMessage $Expected
