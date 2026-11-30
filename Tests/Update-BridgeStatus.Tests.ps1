@@ -293,6 +293,25 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
             $saved.To | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
         }
 
+        It -Name 'Returns current state and warns when only the post-save completion log fails' -Test {
+            $outFile = Join-Path -Path $TestDrive -ChildPath "post-save-completion-$([guid]::NewGuid().ToString('N')).json"
+            Mock -CommandName Get-BridgeStatus -MockWith {
+                @([pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = $script:Config.Statuses.Open; ImageUrl = 'https://example.com/open'; ImageHash = $null; Timestamp = '2030-01-15T11:30:00' })
+            }
+            Mock -CommandName Invoke-BridgeStatusComparison -MockWith { return @() }
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            Mock -CommandName Write-BridgeLog -ParameterFilter { $Message -eq 'Finished comparison and saved snapshot.' } -MockWith {
+                throw [System.IO.IOException]::new('Log disk full after snapshot save')
+            }
+            Mock -CommandName Write-Warning -MockWith {}
+
+            $result = @(Update-BridgeStatus -Configuration $script:Config -OutputFile $outFile -ApiKey 'a' -PoUserKey 'u' -PoApiKey 'k')
+
+            $result.Count | Should -Be -ExpectedValue 1
+            Test-Path -LiteralPath $outFile | Should -BeTrue
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Log disk full after snapshot save*' }
+        }
+
         Context -Name 'End-to-End Orchestration Pipeline (External HTTP Mocked Only)' -Fixture {
             It -Name 'Εκτελεί πλήρη ροή δύο διαδοχικών κύκλων χωρίς εσωτερικά mocks και αποφεύγει διπλές ειδοποιήσεις' -Test {
                 $e2eLogDir = Join-Path -Path $TestDrive -ChildPath 'e2e_logs'

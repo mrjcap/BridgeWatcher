@@ -503,6 +503,30 @@ Describe -Name 'Invoke-BridgeClosedNotification' -Fixture {
             $htEntry['ImageHash'] | Should -BeExactly -ExpectedValue 'BACKFILLEDHASH123'
         }
 
+        It -Name 'Still delivers the OCR fallback alert and records FallbackNotifiedImageHash when error logging fails' -Test {
+            Mock -CommandName Invoke-BridgeOCRGoogleCloud -MockWith { return $null }
+            Mock -CommandName Send-BridgePushover -MockWith {}
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            Mock -CommandName Write-BridgeLog -ParameterFilter { $Stage -eq 'Σφάλμα' } -MockWith {
+                throw [System.IO.IOException]::new('Disk full during OCR error log')
+            }
+            Mock -CommandName Write-Warning -MockWith {}
+
+            $entry = [pscustomobject]@{
+                GefyraName   = 'Ισθμία'
+                GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+                ImageUrl     = 'https://example.com/schedule.jpg'
+                ImageHash    = 'HASHLOGFAIL'
+            }
+
+            { Invoke-BridgeClosedNotification -Configuration $script:Config -CurrentState @($entry) -ApiKey 'x' -PoUserKey 'u' -PoApiKey 'p' } | Should -Not -Throw
+
+            $entry.ImageHash | Should -BeNullOrEmpty
+            $entry.FallbackNotifiedImageHash | Should -BeExactly -ExpectedValue 'HASHLOGFAIL'
+            Should -Invoke -CommandName Send-BridgePushover -Times 1 -Exactly -Scope It
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Disk full during OCR error log*' }
+        }
+
     }
 
 }

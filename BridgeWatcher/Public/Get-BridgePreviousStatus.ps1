@@ -53,7 +53,11 @@ function Get-BridgePreviousStatus {
             if (-not $isLegacyPowerShell) {
                 $convertFromJsonSplat['Depth'] = $JsonDepth
             }
-            $results = Get-Content @getContentSplat | ConvertFrom-Json @convertFromJsonSplat
+            $rawContent = Get-Content @getContentSplat
+            if ([string]::IsNullOrWhiteSpace($rawContent)) {
+                throw [System.IO.InvalidDataException]::new("Snapshot file '$InputFile' is empty.")
+            }
+            $results = $rawContent | ConvertFrom-Json @convertFromJsonSplat
 
             $validResults = @(@($results) | Where-Object -FilterScript {
                 $null -ne $_ -and $_.psobject.properties.match('GefyraName').Count -gt 0

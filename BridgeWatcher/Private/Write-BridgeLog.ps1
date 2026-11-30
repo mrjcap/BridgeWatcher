@@ -81,14 +81,6 @@ function Write-BridgeLog {
         'Warning' { Write-Warning -Message $output }
     }
     $logDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Configuration.Defaults.LogDirectory)
-    if (-not (Test-Path -LiteralPath $logDir)) {
-        $newItemSplat = @{
-            Path     = $logDir
-            ItemType = 'Directory'
-            Force    = $true
-        }
-        [void](New-Item @newItemSplat)
-    }
     $now = Get-Date
     $dateStr = $now.ToString('yyyy-MM-dd')
     $timeStr = $now.ToString('HH:mm:ss')
@@ -98,10 +90,19 @@ function Write-BridgeLog {
         ChildPath = "BridgeWatcher-$dateStr.log"
     }
     $logPath = Join-Path @joinPathSplat
-    $isNewDailyLog = -not (Test-Path -LiteralPath $logPath)
     $logLine = "[$timeStr] [$Stage] $Message"
 
     try {
+        if (-not (Test-Path -LiteralPath $logDir)) {
+            $newItemSplat = @{
+                Path        = $logDir
+                ItemType    = 'Directory'
+                Force       = $true
+                ErrorAction = 'Stop'
+            }
+            [void](New-Item @newItemSplat)
+        }
+        $isNewDailyLog = -not (Test-Path -LiteralPath $logPath)
         $isLegacy = $null -ne $env:IsLegacyPowerShell
         $isLegacyPowerShell = if ($isLegacy) { $env:IsLegacyPowerShell -eq 'true' } else { $PSVersionTable.PSVersion.Major -lt 6 }
         $encodingVal = if ($isLegacyPowerShell) { 'utf8' } else { 'utf8BOM' }
@@ -120,6 +121,52 @@ function Write-BridgeLog {
 
     if ($isNewDailyLog) {
         Remove-BridgeExpiredLogFile -LogDirectory $logDir
+    }
+}
+
+<#
+.SYNOPSIS
+Writes a bridge log entry and converts log file write failures into a warning.
+
+.DESCRIPTION
+Calls Write-BridgeLog with ErrorAction Stop and emits a warning instead of throwing when appending to the log file fails, preserving fallback and post-commit paths.
+
+.PARAMETER Stage
+The operation stage (Ανάλυση, Απόφαση, Ειδοποίηση, Σφάλμα).
+
+.PARAMETER Message
+The log message to write.
+
+.PARAMETER Level
+The log level (Verbose, Debug, Warning).
+
+.PARAMETER Configuration
+The BridgeWatcher configuration object.
+
+.PARAMETER WarningPrefix
+Prefix prepended to the warning message if writing the log file fails.
+#>
+function Write-BridgeLogSafe {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][ValidateSet('Ανάλυση', 'Απόφαση', 'Ειδοποίηση', 'Σφάλμα')]
+        [string]$Stage,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Message,
+        [Parameter()][ValidateSet('Verbose', 'Debug', 'Warning')]
+        [string]$Level = 'Verbose',
+        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration,
+        [Parameter()][ValidateNotNullOrEmpty()][string]$WarningPrefix = 'Log write failed'
+    )
+
+    $appendFailure = $null
+    try {
+        Write-BridgeLog -Stage $Stage -Message $Message -Level $Level -Configuration $Configuration -ErrorAction Stop
+    } catch {
+        $appendFailure = $_
+    }
+    if ($null -ne $appendFailure) {
+        Write-Warning -Message "${WarningPrefix}: $($appendFailure.Exception.Message)" -WarningAction Continue
     }
 }
 

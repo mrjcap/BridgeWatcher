@@ -139,17 +139,43 @@ Describe -Name 'New-BridgeConfiguration' -Fixture {
             $config.Defaults.IntervalSeconds | Should -Be -ExpectedValue 300
         }
 
-        It -Name 'Rejects out-of-range Defaults overrides in ConfigurationPath JSON (<Case>)' -TestCases @(
+        It -Name 'Rejects invalid ConfigurationPath JSON (<Case>)' -TestCases @(
             @{ Case = 'negative IntervalSeconds'; Json = '{"Defaults":{"IntervalSeconds":-1}}'; Expected = '*IntervalSeconds*' }
             @{ Case = 'negative MaxIterations'; Json = '{"Defaults":{"MaxIterations":-1}}'; Expected = '*MaxIterations*' }
             @{ Case = 'zero MaxConsecutiveFailures'; Json = '{"Defaults":{"MaxConsecutiveFailures":0}}'; Expected = '*MaxConsecutiveFailures*' }
             @{ Case = 'non-integer IntervalSeconds'; Json = '{"Defaults":{"IntervalSeconds":"fast"}}'; Expected = '*IntervalSeconds*' }
+            @{ Case = 'zero HttpRequestTimeout'; Json = '{"Defaults":{"HttpRequestTimeout":0}}'; Expected = '*HttpRequestTimeout*' }
+            @{ Case = 'negative MaxWaitTimeMinutes'; Json = '{"Defaults":{"MaxWaitTimeMinutes":-5}}'; Expected = '*MaxWaitTimeMinutes*' }
+            @{ Case = 'zero JsonDepth'; Json = '{"Defaults":{"JsonDepth":0}}'; Expected = '*JsonDepth*' }
+            @{ Case = 'blank LogDirectory'; Json = '{"Defaults":{"LogDirectory":"   "}}'; Expected = '*LogDirectory*' }
+            @{ Case = 'null JSON root'; Json = 'null'; Expected = '*JSON object*' }
+            @{ Case = 'singleton-array JSON root'; Json = '[{"Defaults":{"IntervalSeconds":60}}]'; Expected = '*JSON object*' }
+            @{ Case = 'empty-array JSON root'; Json = '[]'; Expected = '*JSON object*' }
+            @{ Case = 'string JSON root'; Json = '"hello"'; Expected = '*JSON object*' }
+            @{ Case = 'numeric JSON root'; Json = '123'; Expected = '*JSON object*' }
+            @{ Case = 'boolean JSON root'; Json = 'true'; Expected = '*JSON object*' }
+            @{ Case = 'non-object Defaults section'; Json = '{"Defaults":"oops"}'; Expected = '*Defaults*JSON object*' }
+            @{ Case = 'array Defaults section'; Json = '{"Defaults":[{"IntervalSeconds":60}]}'; Expected = '*Defaults*JSON object*' }
+            @{ Case = 'non-object Urls section'; Json = '{"Urls":123}'; Expected = '*Urls*JSON object*' }
         ) -Test {
             param([string]$Case, [string]$Json, [string]$Expected)
             $null = $Case
-            $badPath = Join-Path -Path $TestDrive -ChildPath 'invalid-defaults.json'
+            $badPath = Join-Path -Path $TestDrive -ChildPath "invalid-defaults-$([guid]::NewGuid().ToString('N')).json"
             Set-Content -LiteralPath $badPath -Value $Json -Encoding utf8
             { New-BridgeConfiguration -ConfigurationPath $badPath } | Should -Throw -ExpectedMessage $Expected
+        }
+
+        It -Name 'Loads valid JSON override when IsLegacyPowerShell is true' -Test {
+            $savedLegacyEnv = $env:IsLegacyPowerShell
+            try {
+                $env:IsLegacyPowerShell = 'true'
+                $legacyConfigPath = Join-Path -Path $TestDrive -ChildPath 'legacy-config.json'
+                Set-Content -LiteralPath $legacyConfigPath -Value '{"Defaults":{"IntervalSeconds":60}}' -Encoding utf8
+                $config = New-BridgeConfiguration -ConfigurationPath $legacyConfigPath
+                $config.Defaults.IntervalSeconds | Should -Be -ExpectedValue 60
+            } finally {
+                $env:IsLegacyPowerShell = $savedLegacyEnv
+            }
         }
     }
 

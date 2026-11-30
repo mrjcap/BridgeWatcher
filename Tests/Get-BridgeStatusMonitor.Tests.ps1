@@ -275,6 +275,21 @@ Describe -Name 'Get-BridgeStatusMonitor' -Fixture {
             ($err.FullyQualifiedErrorId -split ',')[0] | Should -BeExactly -ExpectedValue 'MONITOR_LOOP_FAILED'
             $err.Exception.InnerException.Message | Should -BeExactly -ExpectedValue 'Upstream 503'
         }
+
+        It -Name 'Completes cleanly with a warning when only the MonitoringComplete log write fails' -Test {
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Write-Warning -MockWith {}
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            Mock -CommandName Write-BridgeLog -ParameterFilter { $Message -like "$($script:Config.StatusMessages.MonitoringComplete)*" } -MockWith {
+                throw [System.IO.IOException]::new('Disk full on completion log')
+            }
+
+            $script:completedPolls = 0
+            { Get-BridgeStatusMonitor -Configuration $script:Config -OutputFile 'test.json' -MaxIterations 2 -IntervalSeconds 1 -Action { $script:completedPolls++ } } | Should -Not -Throw
+
+            $script:completedPolls | Should -Be -ExpectedValue 2
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Disk full on completion log*' }
+        }
     }
 }
 

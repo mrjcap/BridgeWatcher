@@ -57,10 +57,12 @@ function Send-BridgeNotification {
         $pushoverSplat = @{
             PoUserKey     = $PoUser
             PoApiKey      = $PoApi
-            Title         = $Title
             Message       = $Message
             ErrorAction   = 'Stop'
             Configuration = $Configuration
+        }
+        if (-not [string]::IsNullOrWhiteSpace($Title)) {
+            $pushoverSplat['Title'] = $Title
         }
         Send-BridgePushover @pushoverSplat
     }

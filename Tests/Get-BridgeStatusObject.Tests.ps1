@@ -116,6 +116,20 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             Should -Invoke -CommandName Write-BridgeLog -Times 1 -ParameterFilter { $Stage -eq 'Σφάλμα' -and $Level -eq 'Warning' }
         }
 
+        It -Name 'Preserves null ImageHash fallback and emits a warning when both image download and error logging fail' -Test {
+            $config = New-BridgeConfiguration
+            Mock -CommandName Get-BridgeImageBuffer -MockWith { throw 'Connection timeout' }
+            Mock -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Log disk full') }
+            Mock -CommandName Write-Warning -MockWith {}
+
+            $obj = Get-BridgeStatusObject -Location 'isthmia' -Status $config.Statuses.ClosedWithSchedule `
+                -Timestamp '2025-04-10T13:00:00Z' -ImageSrc 'schedule.php' -Configuration $config
+
+            $obj.GefyraStatus | Should -BeExactly -ExpectedValue $config.Statuses.ClosedWithSchedule
+            $obj.ImageHash | Should -BeNullOrEmpty
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Log disk full*' }
+        }
+
         It -Name 'Retains both current-poll schedule images when a warm cache exceeds 4 entries' -Test {
             $script:BridgeImageBytesByUrl.Clear()
             $script:BridgeImageCacheOrder.Clear()

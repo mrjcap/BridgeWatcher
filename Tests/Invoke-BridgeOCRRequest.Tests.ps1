@@ -118,8 +118,17 @@ Describe -Name 'Invoke-BridgeOCRRequest' -Fixture {
         Should -Invoke -CommandName Start-Sleep -Times 2 -Exactly
     }
 
-    It -Name 'Πρέπει να ρίχνει ArgumentException όταν το RequestBody δεν είναι έγκυρο JSON' -Test {
-        { Invoke-BridgeOCRRequest -ApiKey 'test_key' -RequestBody '{invalid_json}' -Configuration $script:Config } | Should -Throw -ExpectedMessage '*δεν είναι έγκυρο JSON*'
+    It -Name 'Πρέπει να ρίχνει ArgumentException όταν το RequestBody δεν είναι έγκυρο JSON (<Case>)' -TestCases @(
+        @{ Case = 'malformed JSON'; Body = '{invalid_json}' }
+        @{ Case = 'whitespace only'; Body = '   ' }
+        @{ Case = 'JSON null literal'; Body = 'null' }
+    ) -Test {
+        param([string]$Case, [string]$Body)
+        $null = $Case
+        $requestBody = $Body
+        Mock -CommandName Invoke-RestMethod -MockWith { throw 'Should not call API' }
+        { Invoke-BridgeOCRRequest -ApiKey 'test_key' -RequestBody $requestBody -Configuration $script:Config } | Should -Throw -ExpectedMessage '*δεν είναι έγκυρο JSON*'
+        Should -Invoke -CommandName Invoke-RestMethod -Times 0 -Exactly -Scope It
     }
 
     It -Name 'Disposes WebException Response if it is IDisposable' -Test {

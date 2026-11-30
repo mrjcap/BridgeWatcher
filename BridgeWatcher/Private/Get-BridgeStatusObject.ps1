@@ -238,11 +238,12 @@ function Get-BridgeStatusObject {
             $null = $script:BridgeImageCacheOrder.Remove($cacheKey)
             $null = $script:BridgeImageBytesByUrl.Remove($cacheKey)
             $writeBridgeLogSplat = @{
-                Stage   = 'Σφάλμα'
-                Message = "❌ Αποτυχία λήψης/hashing εικόνας για $ImageUrl`: $($_.Exception.Message)"
-                Level   = 'Warning'
+                Stage         = 'Σφάλμα'
+                Message       = "❌ Αποτυχία λήψης/hashing εικόνας για $ImageUrl`: $($_.Exception.Message)"
+                Level         = 'Warning'
+                WarningPrefix = 'Image hash error log write failed'
             }
-            Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+            Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
             $ImageHash = $null
         }
     }

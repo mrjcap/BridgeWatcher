@@ -128,11 +128,12 @@ function Invoke-BridgeScheduledClosureNotification {
             $entry.ImageHash = $null
         }
         $writeBridgeLogSplat = @{
-            Stage   = 'Σφάλμα'
-            Message = "❌ Απέτυχε η OCR για $($entryImageUrl): $($_.Exception.Message)"
-            Level   = 'Warning'
+            Stage         = 'Σφάλμα'
+            Message       = "❌ Απέτυχε η OCR για $($entryImageUrl): $($_.Exception.Message)"
+            Level         = 'Warning'
+            WarningPrefix = 'OCR failure log write failed'
         }
-        Write-BridgeLog @writeBridgeLogSplat -Configuration $Notification.Configuration
+        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Notification.Configuration
         Write-Warning -Message "OCR failed for $($entryImageUrl): $($_.Exception.Message)"
         if ($failedHash -and $failedHash -eq $notifiedHash) { return }
         $fallback = @{
