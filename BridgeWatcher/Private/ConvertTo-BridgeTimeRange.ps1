@@ -34,11 +34,30 @@ function ConvertTo-BridgeTimeRange {
 
         $culture = [System.Globalization.CultureInfo]::InvariantCulture
 
-        $dateStr1 = "$($bmatches[0].Groups['Date'].Value) $($bmatches[0].Groups['Time'].Value)"
-        $dateStr2 = "$($bmatches[1].Groups['Date'].Value) $($bmatches[1].Groups['Time'].Value)"
+        if ($bmatches.Count -gt 2) {
+            $rangePattern = '(?i)(?<From>\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2})\s*(?:[-–—]|έως|εως|μέχρι|μεχρι|to)\s*(?<To>\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2})'
+            $rangeMatch = [regex]::Match($text, $rangePattern)
+            if ($rangeMatch.Success) {
+                $dateStr1 = $rangeMatch.Groups['From'].Value -replace '\s+', ' '
+                $dateStr2 = $rangeMatch.Groups['To'].Value -replace '\s+', ' '
+            } else {
+                $firstMatch = $bmatches[$bmatches.Count - 2]
+                $secondMatch = $bmatches[$bmatches.Count - 1]
+                $dateStr1 = "$($firstMatch.Groups['Date'].Value) $($firstMatch.Groups['Time'].Value)"
+                $dateStr2 = "$($secondMatch.Groups['Date'].Value) $($secondMatch.Groups['Time'].Value)"
+            }
+        } else {
+            $dateStr1 = "$($bmatches[0].Groups['Date'].Value) $($bmatches[0].Groups['Time'].Value)"
+            $dateStr2 = "$($bmatches[1].Groups['Date'].Value) $($bmatches[1].Groups['Time'].Value)"
+        }
 
         $date1 = [datetime]::ParseExact($dateStr1, 'dd/MM/yyyy HH:mm', $culture)
         $date2 = [datetime]::ParseExact($dateStr2, 'dd/MM/yyyy HH:mm', $culture)
+
+        if ($date1 -eq $date2) {
+            Write-Verbose -Message 'Οι ημερομηνίες OCR είναι ταυτόσημες και δεν ορίζουν θετικό χρονικό διάστημα.'
+            return $null
+        }
 
         if ($date1 -gt $date2) {
             $from = $date2

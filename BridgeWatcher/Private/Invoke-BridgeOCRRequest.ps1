@@ -66,7 +66,7 @@ function Invoke-BridgeOCRRequest {
                 $result = Invoke-RestMethod @invokeRestMethodSplat
                 break
             } catch {
-                $errInfo = Get-BridgeHttpExceptionInfo -Exception $_.Exception -FatalStatusCodes @(400, 401, 403, 413, 422)
+                $errInfo = Get-BridgeHttpExceptionInfo -Exception $_.Exception -FatalStatusCodes @(400, 401, 403, 404, 413, 422)
                 $response = $errInfo.Response
                 try {
                     if ($errInfo.IsFatal -or $i -eq $maxRetries) { throw }
@@ -80,11 +80,12 @@ function Invoke-BridgeOCRRequest {
         }
     } catch {
         $writeBridgeLogSplat = @{
-            Stage   = $errorStage
-            Message = "$failedMessagePrefix`: $($_.Exception.Message)"
-            Level   = 'Warning'
+            Stage         = $errorStage
+            Message       = "$failedMessagePrefix`: $($_.Exception.Message)"
+            Level         = 'Warning'
+            WarningPrefix = 'OCR request error log write failed'
         }
-        Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
 
         $errorRecord = [System.Management.Automation.ErrorRecord]::new(
             ([System.Exception]::new("$failedMessagePrefix`: $($_.Exception.Message)", $_.Exception)),

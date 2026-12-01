@@ -62,21 +62,23 @@ function Invoke-BridgeOpenedNotification {
 Εικόνα        : $entryImageUrl
 "@
                 $writeBridgeLogSplat = @{
-                    Stage   = 'Ανάλυση'
-                    Message = $logDetails
+                    Stage         = 'Ανάλυση'
+                    Message       = $logDetails
+                    WarningPrefix = 'Opened notification info log write failed'
                 }
-                Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+                Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
 
                 try {
                     Send-BridgeNotification -Configuration $Configuration -Title 'Γέφυρα Ανοιχτή!' -Message "Η γέφυρα $($entry.GefyraName) άνοιξε" -Type 'Opened' -PoUser $PoUserKey -PoApi $PoApiKey -Provider $NotificationProvider
                 } catch {
                     $err = $_
                     $writeBridgeLogSplat = @{
-                        Stage   = 'Σφάλμα'
-                        Message = "❌ Αποτυχία αποστολής ειδοποίησης ανοίγματος για $($entry.GefyraName): $($err.Exception.Message)"
-                        Level   = 'Warning'
+                        Stage         = 'Σφάλμα'
+                        Message       = "❌ Αποτυχία αποστολής ειδοποίησης ανοίγματος για $($entry.GefyraName): $($err.Exception.Message)"
+                        Level         = 'Warning'
+                        WarningPrefix = 'Opened notification error log write failed'
                     }
-                    Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+                    Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
                     $PSCmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(
                         [System.Exception]::new("Αποτυχία αποστολής ειδοποίησης ανοίγματος για $($entry.GefyraName)", $err.Exception),
                         'NotificationFailed',

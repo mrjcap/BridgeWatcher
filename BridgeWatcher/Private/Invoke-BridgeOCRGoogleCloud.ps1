@@ -84,11 +84,12 @@ function Invoke-BridgeOCRGoogleCloud {
         return $result
     } catch {
         $writeBridgeLogSplat = @{
-            Stage   = 'Σφάλμα'
-            Message = "❌ Η αίτηση OCR απέτυχε: $_"
-            Level   = 'Warning'
+            Stage         = 'Σφάλμα'
+            Message       = "❌ Η αίτηση OCR απέτυχε: $_"
+            Level         = 'Warning'
+            WarningPrefix = 'OCR orchestration error log write failed'
         }
-        Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
         throw
     }
 }

@@ -85,32 +85,38 @@ Describe -Name 'Get-BridgeImage' -Fixture {
             { Get-BridgeImage -Configuration $script:Config -HtmlContent $html -Location 'poseidonia' } | Should -Throw -ErrorId '*BridgeImageBlockNotFound*'
         }
 
-        It -Name 'Selects the isolated bridge panel when <Case>' -TestCases @(
-            @{
-                Case     = 'another panel mentions the bridge name in its body'
-                Expected = 'image-bridge-open-no-schedule.php?20'
-                Html     = '<div class="panel panel-primary"><h4><b>ΠΟΣΕΙΔΩΝΊΑ</b></h4><p>Εναλλακτική διαδρομή μέσω Ισθμίας</p><img src="image-bridge-always-close.php?10"></div><div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?20"></div>'
-            }
-            @{
-                Case     = 'the matching panel has no heading tag'
-                Expected = 'image-bridge-open-no-schedule.php?30'
-                Html     = '<div class="panel panel-primary"><div class="panel-heading"><b>ΙΣΘΜΊΑ</b></div><img src="image-bridge-open-no-schedule.php?30"></div>'
-            }
-            @{
-                Case     = 'another panel has a bridge mention between two headings'
-                Expected = 'image-bridge-open-no-schedule.php?41'
-                Html     = '<div class="panel panel-primary"><h4><b>ΠΟΣΕΙΔΩΝΊΑ</b></h4><p>Εναλλακτική διαδρομή μέσω ΙΣΘΜΊΑ</p><h5>Λεπτομέρειες</h5><img src="image-bridge-always-close.php?40"></div><div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?41"></div>'
-            }
-            @{
-                Case     = 'a panel with another bridge heading precedes a headingless matching panel'
-                Expected = 'image-bridge-open-no-schedule.php?51'
-                Html     = '<div class="panel panel-primary"><h4><b>ΠΟΣΕΙΔΩΝΊΑ</b></h4><p>Σημείωση για ΙΣΘΜΊΑ</p><img src="image-bridge-always-close.php?50"></div><div class="panel panel-primary"><div class="panel-heading"><b>ΙΣΘΜΊΑ</b></div><img src="image-bridge-open-no-schedule.php?51"></div>'
+        It -Name 'Selects the isolated bridge panel when <Case>' -ForEach @(
+            @'
+another panel mentions the bridge name in its body|image-bridge-open-no-schedule.php?20|<div class="panel panel-primary"><h4><b>ΠΟΣΕΙΔΩΝΊΑ</b></h4><p>Εναλλακτική διαδρομή μέσω Ισθμίας</p><img src="image-bridge-always-close.php?10"></div><div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?20"></div>
+the matching panel has no heading tag|image-bridge-open-no-schedule.php?30|<div class="panel panel-primary"><div class="panel-heading"><b>ΙΣΘΜΊΑ</b></div><img src="image-bridge-open-no-schedule.php?30"></div>
+another panel has a bridge mention between two headings|image-bridge-open-no-schedule.php?41|<div class="panel panel-primary"><h4><b>ΠΟΣΕΙΔΩΝΊΑ</b></h4><p>Εναλλακτική διαδρομή μέσω ΙΣΘΜΊΑ</p><h5>Λεπτομέρειες</h5><img src="image-bridge-always-close.php?40"></div><div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?41"></div>
+a panel with another bridge heading precedes a headingless matching panel|image-bridge-open-no-schedule.php?51|<div class="panel panel-primary"><h4><b>ΠΟΣΕΙΔΩΝΊΑ</b></h4><p>Σημείωση για ΙΣΘΜΊΑ</p><img src="image-bridge-always-close.php?50"></div><div class="panel panel-primary"><div class="panel-heading"><b>ΙΣΘΜΊΑ</b></div><img src="image-bridge-open-no-schedule.php?51"></div>
+a trailing panel-default footer contains a bridge closure icon|image-bridge-open-no-schedule.php?61|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><div class="panel-body"><img src="image-bridge-open-no-schedule.php?61"></div></div><div class="panel panel-default"><footer><img src="image-bridge-always-close.php?99"></footer></div>
+a trailing plain div after the panel close contains a bridge closure icon|image-bridge-open-no-schedule.php?62|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><div class="panel-body"><img src="image-bridge-open-no-schedule.php?62"></div></div><div><img src="image-bridge-always-close.php?98"></div>
+an unclosed panel-primary is followed by a footer element|image-bridge-open-no-schedule.php?63|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?63"><footer><img src="image-bridge-always-close.php?97"></footer>
+a malformed panel closes its heading early before panel-body and a footer follows|image-bridge-open-no-schedule.php?64|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4></div><div class="panel-body"><img src="image-bridge-open-no-schedule.php?64"></div></div><footer><img src="image-bridge-always-close.php?96"></footer>
+a balanced bridge panel wraps its image inside a section element|image-bridge-open-no-schedule.php?65|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><section><img src="image-bridge-open-no-schedule.php?65"></section></div><footer><img src="image-bridge-always-close.php?95"></footer>
+a complete bridge panel with panel-body is followed by an unrelated sibling panel-body|image-bridge-open-no-schedule.php?66|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><div class="panel-body"><img src="image-bridge-open-no-schedule.php?66"></div></div><div class="panel-body"><img src="image-bridge-always-close.php?94"></div>
+an unclosed panel-primary is followed by a panel-default div inside a container|image-bridge-open-no-schedule.php?67|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?67"><div class="panel panel-default"><img src="image-bridge-always-close.php?93"></div></div>
+a valid panel contains a commented closing div before the image|image-bridge-open-no-schedule.php?68|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><!-- </div> --><img src="image-bridge-open-no-schedule.php?68"></div><div class="panel panel-default"><img src="image-bridge-always-close.php?92"></div>
+a complete bodyless panel is followed by an unrelated sibling panel-body|image-bridge-open-no-schedule.php?69|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?69"></div><div class="panel-body"><img src="image-bridge-always-close.php?91"></div>
+an unclosed panel-primary ends at EOF with no trailing landmark|image-bridge-open-no-schedule.php?70|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?70">
+'@ -split '\r?\n' | Where-Object -FilterScript { $_ } | ForEach-Object -Process {
+                $parts = $_ -split '\|', 3
+                @{ Case = $parts[0]; Expected = $parts[1]; Html = $parts[2] }
             }
         ) -Test {
-            param([string]$Html, [string]$Expected)
             $result = Get-BridgeImage -Configuration $script:Config -HtmlContent $Html -Location 'isthmia'
             $result.Count | Should -Be -ExpectedValue 1
             $result[0].src | Should -Be -ExpectedValue $Expected
+        }
+
+        It -Name 'Preserves BridgeImageBlockNotFound when error logging fails' -Test {
+            Mock -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Log disk full') }
+            Mock -CommandName Write-Warning -MockWith {}
+
+            { Get-BridgeImage -Configuration $script:Config -HtmlContent '<div>No panels</div>' -Location 'isthmia' } | Should -Throw -ErrorId '*BridgeImageBlockNotFound*'
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Log disk full*' }
         }
     }
 }

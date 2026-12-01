@@ -55,7 +55,7 @@ function Send-BridgePushoverRequest {
                 $result = Invoke-RestMethod @invokeRestMethodSplat
                 break
             } catch {
-                $errInfo = Get-BridgeHttpExceptionInfo -Exception $_.Exception -FatalStatusCodes @(400, 401, 403)
+                $errInfo = Get-BridgeHttpExceptionInfo -Exception $_.Exception -FatalStatusCodes @(400, 401, 403, 404)
                 $response = $errInfo.Response
                 try {
                     if ($errInfo.IsFatal -or $i -eq $maxRetries) { throw }
@@ -69,11 +69,12 @@ function Send-BridgePushoverRequest {
         }
     } catch {
         $writeBridgeLogSplat = @{
-            Stage   = $errorStage
-            Message = "$errorMessagePrefix`: $($_.Exception.Message)"
-            Level   = $warningLevel
+            Stage         = $errorStage
+            Message       = "$errorMessagePrefix`: $($_.Exception.Message)"
+            Level         = $warningLevel
+            WarningPrefix = 'Pushover request error log write failed'
         }
-        Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
         $errorRecord = [System.Management.Automation.ErrorRecord]::new($_.Exception, 'PushoverSendFailure', [System.Management.Automation.ErrorCategory]::ConnectionError, $null)
         $PSCmdlet.ThrowTerminatingError($errorRecord)
     }

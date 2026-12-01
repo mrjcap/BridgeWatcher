@@ -60,6 +60,25 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             { Get-BridgeStatusObject @untrustedSplat } | Should -Throw -ErrorId '*INVALID_IMAGE_HOST*'
             Should -Invoke -CommandName Get-BridgeImageBuffer -Times 0 -Exactly
         }
+
+        It -Name 'Resolves root-relative ImageSrc against the trusted host without doubling the base path' -Test {
+            $obj = Get-BridgeStatusObject -Configuration $script:Config -Location 'poseidonia' -Status $script:Config.Statuses.Open `
+                -Timestamp '2025-04-10T13:00:00Z' -ImageSrc '/dioriga/image-bridge-open-no-schedule.php?1'
+            $obj.ImageUrl | Should -BeExactly -ExpectedValue 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?1'
+        }
+
+        It -Name 'Rejects ImageSrc with <Case> using INVALID_IMAGE_HOST' -ForEach @(
+            @{ Case = 'embedded credentials'; ImageSrc = 'https://user:secret@www.topvision.gr/dioriga/image-bridge-open-no-schedule.php' }
+            @{ Case = 'protocol-relative untrusted host'; ImageSrc = '//evil.example/image-bridge-open-no-schedule.php' }
+            @{ Case = 'malformed URI syntax'; ImageSrc = 'http://[::1' }
+        ) -Test {
+            Mock -CommandName Get-BridgeImageBuffer -MockWith { }
+            {
+                Get-BridgeStatusObject -Configuration $script:Config -Location 'isthmia' -Status $script:Config.Statuses.Open `
+                    -Timestamp '2025-04-10T13:00:00Z' -ImageSrc $ImageSrc
+            } | Should -Throw -ErrorId '*INVALID_IMAGE_HOST*'
+            Should -Invoke -CommandName Get-BridgeImageBuffer -Times 0 -Exactly -Scope It
+        }
     }
 
     Context -Name 'ClosedWithSchedule Hashing' -Fixture {

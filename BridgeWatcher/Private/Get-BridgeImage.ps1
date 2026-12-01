@@ -1,5 +1,60 @@
 ﻿<#
 .SYNOPSIS
+Trims a panel-primary HTML fragment at the end of the bridge panel.
+
+.DESCRIPTION
+Removes trailing non-bridge sections, landmarks, and markup following the balanced closing div of the bridge panel while tolerating malformed panel-heading closes that immediately precede a panel-body div.
+
+.PARAMETER BlockHtml
+The raw HTML substring following an opening panel-primary div tag.
+#>
+function Select-BridgePanelScopeHtml {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyString()][string]$BlockHtml
+    )
+
+    $scanHtml = [regex]::Replace($BlockHtml, '(?s)<!--(?:.*?-->|.*$)', { param($m) ' ' * $m.Length })
+    $trailingDivPattern = '(?i)class=["''][^"'']*(?:\bpanel-(?!heading\b|body\b|title\b)[a-z0-9_-]+|\bfooter\b)[^"'']*["'']'
+    $panelBodyPattern = '(?i)class=["''][^"'']*panel-body[^"'']*["'']'
+    $headingOnlyPattern = '(?is)^\s*<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?</h\1\s*>\s*$'
+    $nextPanelBodyPattern = '(?is)^\s*<div[^>]+class=["''][^"'']*panel-body[^"'']*["'']'
+    $divMatches = [regex]::Matches($scanHtml, '(?i)<(/?)div\b[^>]*>')
+    $depth = 1
+    $seenPanelBody = $false
+    foreach ($tag in $divMatches) {
+        $isOpen = $tag.Groups[1].Value -ne '/'
+        if ($isOpen -and $tag.Value -match $trailingDivPattern) {
+            return $BlockHtml.Substring(0, $tag.Index)
+        }
+        if ($isOpen) {
+            $seenPanelBody = $seenPanelBody -or ($tag.Value -match $panelBodyPattern)
+            $depth++
+            continue
+        }
+        $depth--
+        if ($depth -gt 0) {
+            continue
+        }
+        $isMalformedHeading = (-not $seenPanelBody) -and
+            ($scanHtml.Substring(0, $tag.Index) -match $headingOnlyPattern) -and
+            ($scanHtml.Substring($tag.Index + $tag.Length) -match $nextPanelBodyPattern)
+        if ($isMalformedHeading) {
+            $depth = 1
+            continue
+        }
+        return $BlockHtml.Substring(0, $tag.Index)
+    }
+    $fallbackMatch = [regex]::Match($scanHtml, '(?i)<(?:footer|nav|aside|section)\b')
+    if ($fallbackMatch.Success) {
+        return $BlockHtml.Substring(0, $fallbackMatch.Index)
+    }
+    return $BlockHtml
+}
+
+<#
+.SYNOPSIS
 Εξάγει όλους τους συνδέσμους εικόνων από HTML περιεχόμενο.
 
 .DESCRIPTION
@@ -33,7 +88,7 @@ function Get-BridgeImage {
     $bridgePattern = if ($Location -eq 'poseidonia') { 'Ποσειδων[ιίΙΊ]α' } else { 'Ισθμ[ιίΙΊ]α' }
 
     $blocks = [regex]::Split($HtmlContent, '(?i)<div[^>]+class=["''][^"'']*panel-primary[^"'']*["''][^>]*>')
-    $panelBlocks = @($blocks | Select-Object -Skip 1)
+    $panelBlocks = @($blocks | Select-Object -Skip 1 | ForEach-Object -Process { Select-BridgePanelScopeHtml -BlockHtml $_ })
 
     $headingPattern = "(?is)<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?$bridgePattern(?:(?!</?h[1-6]\b).)*?</h\1\s*>"
     $block = $panelBlocks | Where-Object -FilterScript { $_ -match $headingPattern } | Select-Object -First 1
@@ -42,10 +97,11 @@ function Get-BridgeImage {
     }
     if (-not $block) {
         $writeBridgeLogSplat = @{
-            Stage   = 'Ανάλυση'
-            Message = "❌ Δεν βρέθηκε block για $Location"
+            Stage         = 'Ανάλυση'
+            Message       = "❌ Δεν βρέθηκε block για $Location"
+            WarningPrefix = 'Bridge block error log write failed'
         }
-        Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
 
         $errorRecord = [System.Management.Automation.ErrorRecord]::new(
             ([System.Exception]::new("Δεν βρέθηκε block για τη θέση $Location.")),

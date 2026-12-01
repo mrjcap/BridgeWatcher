@@ -268,11 +268,12 @@ function Get-BridgeStatusMonitor {
         $infiniteLoop = $MaxIterations -eq 0
 
         $writeBridgeLogSplat = @{
-            Stage   = $Configuration.LoggingConfig.InfoStage
-            Message = "$($Configuration.StatusMessages.MonitoringStart): Διάστημα = $IntervalSeconds δευτ., Μέγιστες επαναλήψεις = $MaxIterations"
-            Level   = $Configuration.LoggingConfig.VerboseLevel
+            Stage         = $Configuration.LoggingConfig.InfoStage
+            Message       = "$($Configuration.StatusMessages.MonitoringStart): Διάστημα = $IntervalSeconds δευτ., Μέγιστες επαναλήψεις = $MaxIterations"
+            Level         = $Configuration.LoggingConfig.VerboseLevel
+            WarningPrefix = 'Monitoring startup log write failed'
         }
-        Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
     }
     process {
         $consecutiveFailures = 0

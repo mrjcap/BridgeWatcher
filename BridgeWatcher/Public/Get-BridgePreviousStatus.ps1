@@ -34,11 +34,12 @@ function Get-BridgePreviousStatus {
     process {
         if (-not (Test-Path -LiteralPath $InputFile)) {
             $writeBridgeLogSplat = @{
-                Stage   = $Configuration.LoggingConfig.ErrorStage
-                Message = "Το αρχείο $($InputFile) δεν βρέθηκε – επιστρέφεται κενό array."
-                Level   = $Configuration.LoggingConfig.WarningLevel
+                Stage         = $Configuration.LoggingConfig.ErrorStage
+                Message       = "Το αρχείο $($InputFile) δεν βρέθηκε – επιστρέφεται κενό array."
+                Level         = $Configuration.LoggingConfig.WarningLevel
+                WarningPrefix = 'Missing snapshot log write failed'
             }
-            Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+            Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
             return @()
         }
         try {
@@ -75,11 +76,12 @@ function Get-BridgePreviousStatus {
             return $validResults
         } catch {
             $writeBridgeLogSplat = @{
-                Stage   = $Configuration.LoggingConfig.ErrorStage
-                Message = "Σφάλμα κατά την ανάλυση JSON: $($_.Exception.Message)"
-                Level   = $Configuration.LoggingConfig.WarningLevel
+                Stage         = $Configuration.LoggingConfig.ErrorStage
+                Message       = "Σφάλμα κατά την ανάλυση JSON: $($_.Exception.Message)"
+                Level         = $Configuration.LoggingConfig.WarningLevel
+                WarningPrefix = 'Snapshot parse error log write failed'
             }
-            Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+            Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
             $PSCmdlet.ThrowTerminatingError(
                 [System.Management.Automation.ErrorRecord]::new(
                     ([System.Exception]::new("Σφάλμα κατά την ανάλυση JSON: $($_.Exception.Message)", $_.Exception)),

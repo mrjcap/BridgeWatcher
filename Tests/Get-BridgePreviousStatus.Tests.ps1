@@ -58,6 +58,19 @@ Describe -Name 'Get-BridgePreviousStatus' -Fixture {
         [System.IO.File]::WriteAllText($emptyFile, $Content)
         { Get-BridgePreviousStatus -Configuration $script:Config -InputFile $emptyFile } | Should -Throw -ErrorId '*BridgeJsonParseError*'
     }
+    It -Name 'Survives log write failures on missing snapshots and preserves BridgeJsonParseError on corrupt JSON' -Test {
+        Mock -ModuleName BridgeWatcher -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Log disk full') }
+        Mock -ModuleName BridgeWatcher -CommandName Write-Warning -MockWith {}
+
+        $missingPath = Join-Path -Path $TestDrive -ChildPath "missing-$([guid]::NewGuid().ToString('N')).json"
+        $coldResult = @(Get-BridgePreviousStatus -Configuration $script:Config -InputFile $missingPath)
+        $coldResult.Count | Should -Be -ExpectedValue 0
+
+        $corruptPath = Join-Path -Path $TestDrive -ChildPath "corrupt-$([guid]::NewGuid().ToString('N')).json"
+        Set-Content -LiteralPath $corruptPath -Value '{invalid' -Encoding utf8
+        { Get-BridgePreviousStatus -Configuration $script:Config -InputFile $corruptPath } | Should -Throw -ErrorId '*BridgeJsonParseError*'
+        Should -Invoke -ModuleName BridgeWatcher -CommandName Write-Warning -Times 2 -Exactly -Scope It -ParameterFilter { $Message -like '*Log disk full*' }
+    }
     It -Name 'Backfills ImageHash as $null when property is missing from old state files' -Test {
         $legacyData = @(
             @{

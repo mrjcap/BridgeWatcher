@@ -80,19 +80,34 @@ Describe -Name 'Invoke-BridgeOCRRequest' -Fixture {
         Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly
     }
 
-    It -Name 'Aborts immediately without retries when the API returns 403 Forbidden' -Test {
+    It -Name 'Aborts immediately without retries when the API returns <StatusCode> <Message>' -ForEach @(
+        @{ StatusCode = 403; Message = 'Forbidden' }
+        @{ StatusCode = 404; Message = 'Not Found' }
+    ) -Test {
         Mock -CommandName Invoke-RestMethod -MockWith {
-            $response = [PSCustomObject]@{ StatusCode = 403 }
-            $ex = New-Object -TypeName System.Net.WebException -ArgumentList ('Forbidden')
+            $response = [PSCustomObject]@{ StatusCode = $StatusCode }
+            $ex = New-Object -TypeName System.Net.WebException -ArgumentList ($Message)
             $ex | Add-Member -MemberType NoteProperty -Name Response -Value $response -Force
             throw $ex
-        }
+        }.GetNewClosure()
         Mock -CommandName Start-Sleep -MockWith {}
         Mock -CommandName Write-BridgeLog -MockWith {}
 
-        { Invoke-BridgeOCRRequest -Configuration $script:Config -ApiKey 'abc' -RequestBody '{}' } | Should -Throw -ExpectedMessage '❌ Αποτυχία OCR: Forbidden'
+        { Invoke-BridgeOCRRequest -Configuration $script:Config -ApiKey 'abc' -RequestBody '{}' } | Should -Throw -ExpectedMessage "❌ Αποτυχία OCR: $Message"
         Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly -Scope It
         Should -Invoke -CommandName Start-Sleep -Times 0 -Exactly -Scope It
+    }
+
+    It -Name 'Preserves GoogleVisionRequestFailure when error logging fails' -Test {
+        Mock -CommandName Invoke-RestMethod -MockWith { throw 'Vision unavailable' }
+        Mock -CommandName Write-BridgeLog -MockWith {
+            param($Stage)
+            if ($Stage -eq 'Σφάλμα') { throw [System.IO.IOException]::new('Log disk full') }
+        }
+        Mock -CommandName Write-Warning -MockWith {}
+
+        { Invoke-BridgeOCRRequest -Configuration $script:Config -ApiKey 'abc' -RequestBody '{}' } | Should -Throw -ErrorId '*GoogleVisionRequestFailure*'
+        Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Log disk full*' }
     }
 
     It -Name 'Κάνει retries και πετάει το σφάλμα αν εξαντληθούν (π.χ. 500 Internal Server Error)' -Test {

@@ -65,7 +65,17 @@ function Send-BridgePushover {
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Message,
         [ValidateNotNullOrEmpty()][string]$Device,
         [ValidateNotNullOrEmpty()][string]$Title,
-        [ValidateScript({ $_ -match '^https?://' })]
+        [ValidateScript({
+            $parsedUri = $null
+            if ([uri]::IsWellFormedUriString($_, [UriKind]::Absolute) -and
+                [uri]::TryCreate($_, [UriKind]::Absolute, [ref]$parsedUri) -and
+                $parsedUri.Scheme -in @('http', 'https') -and
+                [string]::IsNullOrEmpty($parsedUri.UserInfo)) {
+                $true
+            } else {
+                throw "The parameter '$_' is not a valid absolute http or https URI without embedded credentials."
+            }
+        })]
         [string]$Url,
         [ValidateNotNullOrEmpty()][string]$UrlTitle,
         [ValidateRange(0, 2)][int]$Priority,
@@ -115,11 +125,12 @@ function Send-BridgePushover {
         [void](Send-BridgePushoverRequest @sendPushoverRequestSplat)
     } catch {
         $writeBridgeLogSplat = @{
-            Stage   = 'Σφάλμα'
-            Message = "❌ Αποτυχία αποστολής Pushover: $($_.Exception.Message)"
-            Level   = 'Warning'
+            Stage         = 'Σφάλμα'
+            Message       = "❌ Αποτυχία αποστολής Pushover: $($_.Exception.Message)"
+            Level         = 'Warning'
+            WarningPrefix = 'Pushover error log write failed'
         }
-        Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
 
         $PSCmdlet.ThrowTerminatingError(
              [System.Management.Automation.ErrorRecord]::new(

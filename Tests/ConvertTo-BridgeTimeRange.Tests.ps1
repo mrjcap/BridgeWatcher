@@ -65,6 +65,24 @@ Describe -Name 'ConvertTo-BridgeTimeRange' -Fixture {
             $res | Should -BeNullOrEmpty
         }
 
+        It -Name 'Returns $null when both parsed timestamps are identical' -Test {
+            $res = ConvertTo-BridgeTimeRange -Lines @('15/01/2030 12:00 - 15/01/2030 12:00')
+            $res | Should -BeNullOrEmpty
+        }
+
+        It -Name 'Selects the closure window rather than pairing a preceding header timestamp (<Case>)' -TestCases @(
+            @{ Case = 'with Greek range keyword'; Text = 'Ανακοίνωση 15/01/2030 08:00 Από 15/01/2030 10:00 έως 15/01/2030 12:00' }
+            @{ Case = 'without range separator'; Text = '15/01/2030 08:00 15/01/2030 10:00 15/01/2030 12:00' }
+        ) -Test {
+            param([string]$Case, [string]$Text)
+            $null = $Case
+            $result = ConvertTo-BridgeTimeRange -Lines @($Text)
+            $result | Should -Not -BeNullOrEmpty
+            $result.From | Should -Be -ExpectedValue ([datetime]::ParseExact('15/01/2030 10:00', 'dd/MM/yyyy HH:mm', $null))
+            $result.To | Should -Be -ExpectedValue ([datetime]::ParseExact('15/01/2030 12:00', 'dd/MM/yyyy HH:mm', $null))
+            $result.ClosedFor | Should -Be -ExpectedValue ([timespan]'02:00:00')
+        }
+
     }
 
     Context -Name 'Όταν η πρώτη ημερομηνία είναι μεγαλύτερη της δεύτερης' -Fixture {
