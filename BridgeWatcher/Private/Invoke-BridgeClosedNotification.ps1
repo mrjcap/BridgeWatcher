@@ -135,45 +135,49 @@ function Invoke-BridgeScheduledClosureNotification {
         Configuration = $Notification.Configuration
     }
     $notifiedHash = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'FallbackNotifiedImageHash'
+    $ocrResult = $null
+    $ocrError = $null
     try {
         $ocrResult = Invoke-BridgeOCRGoogleCloud @ocrSplat
         if ($null -eq $ocrResult) {
             throw 'OCR returned no usable closure schedule.'
         }
     } catch {
-        $OcrFailed.Value = $true
-        $failedHash = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'ImageHash'
-        if ($failedHash) {
-            $entry.ImageHash = $null
-        }
-        $writeBridgeLogSplat = @{
-            Stage         = 'Σφάλμα'
-            Message       = "❌ Απέτυχε η OCR για $($entryImageUrl): $($_.Exception.Message)"
-            Level         = 'Warning'
-            WarningPrefix = 'OCR failure log write failed'
-        }
-        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Notification.Configuration
-        Write-Warning -Message "OCR failed for $($entryImageUrl): $($_.Exception.Message)"
-        $fallbackMarker = if ($failedHash) { $failedHash } else { '*' }
-        $alreadyNotified = ($notifiedHash -eq '*') -or ($failedHash -and $failedHash -eq $notifiedHash)
-        if ($alreadyNotified) {
-            if ($failedHash -and $notifiedHash -eq '*') {
-                Set-BridgeEntryProperty -Entry $entry -PropertyName 'FallbackNotifiedImageHash' -Value $failedHash
-            }
-            return
-        }
-        $fallback = @{
-            Title   = "🚧 Η γέφυρα $($entry.GefyraName) έκλεισε με πρόγραμμα"
-            Message = "Δεν κατέστη δυνατή η αυτόματη ανάγνωση του προγράμματος κλεισίματος. Δείτε την εικόνα εδώ: $entryImageUrl"
-        }
-        Send-BridgeNotification @Notification @fallback
-        Set-BridgeEntryProperty -Entry $entry -PropertyName 'FallbackNotifiedImageHash' -Value $fallbackMarker
+        $ocrError = $_
+    }
+    if ($null -eq $ocrError) {
+        Set-BridgeEntryOcrMetadata -Entry $entry -OcrResult $ocrResult
+        $content = Get-BridgeScheduledNotificationContent -Entry $entry -OcrResult $ocrResult
+        Send-BridgeNotification @Notification @content
+        if ($notifiedHash) { $entry.FallbackNotifiedImageHash = $null }
         return
     }
-    Set-BridgeEntryOcrMetadata -Entry $entry -OcrResult $ocrResult
-    $content = Get-BridgeScheduledNotificationContent -Entry $entry -OcrResult $ocrResult
-    Send-BridgeNotification @Notification @content
-    if ($notifiedHash) { $entry.FallbackNotifiedImageHash = $null }
+    $OcrFailed.Value = $true
+    $failedHash = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'ImageHash'
+    if ($failedHash) {
+        $entry.ImageHash = $null
+    }
+    $writeBridgeLogSplat = @{
+        Stage         = 'Σφάλμα'
+        Message       = "❌ Απέτυχε η OCR για $($entryImageUrl): $($ocrError.Exception.Message)"
+        Level         = 'Warning'
+        WarningPrefix = 'OCR failure log write failed'
+    }
+    Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Notification.Configuration
+    Write-Warning -Message "OCR failed for $($entryImageUrl): $($ocrError.Exception.Message)"
+    $fallbackMarker = if ($failedHash) { $failedHash } else { '*' }
+    if ($notifiedHash -in @('*', $fallbackMarker)) {
+        if ($notifiedHash -ne $fallbackMarker) {
+            Set-BridgeEntryProperty -Entry $entry -PropertyName 'FallbackNotifiedImageHash' -Value $fallbackMarker
+        }
+        return
+    }
+    $fallback = @{
+        Title   = "🚧 Η γέφυρα $($entry.GefyraName) έκλεισε με πρόγραμμα"
+        Message = "Δεν κατέστη δυνατή η αυτόματη ανάγνωση του προγράμματος κλεισίματος. Δείτε την εικόνα εδώ: $entryImageUrl"
+    }
+    Send-BridgeNotification @Notification @fallback
+    Set-BridgeEntryProperty -Entry $entry -PropertyName 'FallbackNotifiedImageHash' -Value $fallbackMarker
 }
 
 <#
