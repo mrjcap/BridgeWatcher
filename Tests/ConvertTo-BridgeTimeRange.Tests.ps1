@@ -107,5 +107,12 @@ Describe -Name 'ConvertTo-BridgeTimeRange' -Fixture {
 
     }
 
+    Context -Name 'Όταν τα ψηφία ημερομηνίας ή ώρας έχουν επιπλέον γειτονικά ψηφία' -Fixture {
+        It -Name 'Απορρίπτει άκυρα tokens χωρίς όρια ψηφίων' -Test {
+            $result = ConvertTo-BridgeTimeRange -Lines @('115/01/2024 10:000 to 115/01/2024 12:000')
+            $result | Should -BeNullOrEmpty
+        }
+    }
+
 }
 

@@ -23,7 +23,7 @@ function ConvertTo-BridgeTimeRange {
     )
     try {
         $text = $Lines -join ' '
-        $pattern = '(?<Date>\d{2}/\d{2}/\d{4})\s+(?<Time>\d{2}:\d{2})'
+        $pattern = '(?<!\d)(?<Date>\d{2}/\d{2}/\d{4})\s+(?<Time>\d{2}:\d{2})(?!\d)'
 
         $bmatches = [regex]::Matches($text, $pattern)
 
@@ -35,7 +35,7 @@ function ConvertTo-BridgeTimeRange {
         $culture = [System.Globalization.CultureInfo]::InvariantCulture
 
         if ($bmatches.Count -gt 2) {
-            $rangePattern = '(?i)(?<From>\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2})\s*(?:[-–—]|έως|εως|μέχρι|μεχρι|to)\s*(?<To>\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2})'
+            $rangePattern = '(?i)(?<!\d)(?<From>\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2})(?!\d)\s*(?:[-–—]|έως|εως|μέχρι|μεχρι|to)\s*(?<!\d)(?<To>\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2})(?!\d)'
             $rangeMatch = [regex]::Match($text, $rangePattern)
             if ($rangeMatch.Success) {
                 $dateStr1 = $rangeMatch.Groups['From'].Value -replace '\s+', ' '

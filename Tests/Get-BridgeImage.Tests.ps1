@@ -101,6 +101,8 @@ an unclosed panel-primary is followed by a panel-default div inside a container|
 a valid panel contains a commented closing div before the image|image-bridge-open-no-schedule.php?68|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><!-- </div> --><img src="image-bridge-open-no-schedule.php?68"></div><div class="panel panel-default"><img src="image-bridge-always-close.php?92"></div>
 a complete bodyless panel is followed by an unrelated sibling panel-body|image-bridge-open-no-schedule.php?69|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?69"></div><div class="panel-body"><img src="image-bridge-always-close.php?91"></div>
 an unclosed panel-primary ends at EOF with no trailing landmark|image-bridge-open-no-schedule.php?70|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?70">
+a panel contains a commented-out closure icon alongside the active open icon|image-bridge-open-no-schedule.php?71|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><!-- <img src="image-bridge-always-close.php?90"> --><img src="image-bridge-open-no-schedule.php?71"></div>
+a panel image tag has a data-src closure icon before the real src attribute|image-bridge-open-no-schedule.php?72|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img data-src="image-bridge-always-close.php?89" src="image-bridge-open-no-schedule.php?72"></div>
 '@ -split '\r?\n' | Where-Object -FilterScript { $_ } | ForEach-Object -Process {
                 $parts = $_ -split '\|', 3
                 @{ Case = $parts[0]; Expected = $parts[1]; Html = $parts[2] }

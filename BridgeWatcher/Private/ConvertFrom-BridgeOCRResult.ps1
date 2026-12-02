@@ -89,19 +89,25 @@ function Resolve-BridgeScheduleComparableWindow {
         $nowComparable = (Get-Date).ToUniversalTime()
         $fromComparable = ConvertTo-BridgeScheduleInstantUtc -WallTime $From -TimeZone $zone -PreferEarlierOffset
         $toComparable = ConvertTo-BridgeScheduleInstantUtc -WallTime $To -TimeZone $zone
+        $displayFrom = if ($zone.IsInvalidTime([datetime]::SpecifyKind($From, [System.DateTimeKind]::Unspecified))) { $From.AddHours(1) } else { $From }
+        $displayTo = if ($zone.IsInvalidTime([datetime]::SpecifyKind($To, [System.DateTimeKind]::Unspecified))) { $To.AddHours(1) } else { $To }
     } else {
         $nowComparable = Get-Date
         $fromComparable = $From
         $toComparable = $To
+        $displayFrom = $From
+        $displayTo = $To
     }
     if ($toComparable -le $fromComparable) {
         return $null
     }
     return [PSCustomObject]@{
-        Now      = $nowComparable
-        From     = $fromComparable
-        To       = $toComparable
-        Duration = $toComparable - $fromComparable
+        Now         = $nowComparable
+        From        = $fromComparable
+        To          = $toComparable
+        DisplayFrom = $displayFrom
+        DisplayTo   = $displayTo
+        Duration    = $toComparable - $fromComparable
     }
 }
 
@@ -183,13 +189,16 @@ function ConvertFrom-BridgeOCRResult {
     $nowComparable = $window.Now
     $fromComparable = $window.From
     $toComparable = $window.To
+    $displayFrom = $window.DisplayFrom
+    $displayTo = $window.DisplayTo
     $duration = $window.Duration
+    $invariant = [System.Globalization.CultureInfo]::InvariantCulture
 
     if ($toComparable -le $nowComparable) {
         return [PSCustomObject]@{
             'ScheduleState' = 'Expired'
-            'From'          = $from.ToString('dd/MM/yyyy HH:mm')
-            'To'            = $to.ToString('dd/MM/yyyy HH:mm')
+            'From'          = $displayFrom.ToString('dd/MM/yyyy HH:mm', $invariant)
+            'To'            = $displayTo.ToString('dd/MM/yyyy HH:mm', $invariant)
             'ClosedFor'     = 'Ολοκληρώθηκε'
             'OpensIn'       = 'Τώρα'
             'Note1'         = 'Η γέφυρα έχει ανοίξει ή το χρονικό διάστημα έχει παρέλθει.'
@@ -205,12 +214,12 @@ function ConvertFrom-BridgeOCRResult {
     if ($fromComparable -gt $nowComparable) {
         return [PSCustomObject]@{
             'ScheduleState' = 'Future'
-            'From'          = $from.ToString('dd/MM/yyyy HH:mm')
-            'To'            = $to.ToString('dd/MM/yyyy HH:mm')
+            'From'          = $displayFrom.ToString('dd/MM/yyyy HH:mm', $invariant)
+            'To'            = $displayTo.ToString('dd/MM/yyyy HH:mm', $invariant)
             'ClosedFor'     = $closedForText
             'OpensIn'       = ''
             'Note1'         = ''
-            'Note2'         = "Η γέφυρα θα κλείσει στις $($from.ToString('HH:mm')) για $closedForText."
+            'Note2'         = "Η γέφυρα θα κλείσει στις $($displayFrom.ToString('HH:mm', $invariant)) για $closedForText."
         }
     }
 
@@ -221,12 +230,12 @@ function ConvertFrom-BridgeOCRResult {
     $advice = Get-BridgeStatusAdvice @getBridgeStatusAdviceSplat -Configuration $Configuration
     return [PSCustomObject]@{
         'ScheduleState' = 'Active'
-        'From'          = $from.ToString('dd/MM/yyyy HH:mm')
-        'To'            = $to.ToString('dd/MM/yyyy HH:mm')
+        'From'          = $displayFrom.ToString('dd/MM/yyyy HH:mm', $invariant)
+        'To'            = $displayTo.ToString('dd/MM/yyyy HH:mm', $invariant)
         'ClosedFor'     = $closedForText
         'OpensIn'       = "$minutesLeft λεπτά"
         'Note1'         = $advice
-        'Note2'         = "Η γέφυρα είναι ήδη κλειστή από τις $($from.ToString('HH:mm'))."
+        'Note2'         = "Η γέφυρα είναι ήδη κλειστή από τις $($displayFrom.ToString('HH:mm', $invariant))."
     }
 }
 

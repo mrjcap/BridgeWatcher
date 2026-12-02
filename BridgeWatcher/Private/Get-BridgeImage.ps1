@@ -15,7 +15,7 @@ function Select-BridgePanelScopeHtml {
         [Parameter(Mandatory)][AllowEmptyString()][string]$BlockHtml
     )
 
-    $scanHtml = [regex]::Replace($BlockHtml, '(?s)<!--(?:.*?-->|.*$)', { param($m) ' ' * $m.Length })
+    $scanHtml = [regex]::Replace($BlockHtml, '(?s)<!--(?:.*?-->|.*$)', ' ')
     $trailingDivPattern = '(?i)class=["''][^"'']*(?:\bpanel-(?!heading\b|body\b|title\b)[a-z0-9_-]+|\bfooter\b)[^"'']*["'']'
     $panelBodyPattern = '(?i)class=["''][^"'']*panel-body[^"'']*["'']'
     $headingOnlyPattern = '(?is)^\s*<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?</h\1\s*>\s*$'
@@ -26,7 +26,7 @@ function Select-BridgePanelScopeHtml {
     foreach ($tag in $divMatches) {
         $isOpen = $tag.Groups[1].Value -ne '/'
         if ($isOpen -and $tag.Value -match $trailingDivPattern) {
-            return $BlockHtml.Substring(0, $tag.Index)
+            return $scanHtml.Substring(0, $tag.Index)
         }
         if ($isOpen) {
             $seenPanelBody = $seenPanelBody -or ($tag.Value -match $panelBodyPattern)
@@ -44,13 +44,13 @@ function Select-BridgePanelScopeHtml {
             $depth = 1
             continue
         }
-        return $BlockHtml.Substring(0, $tag.Index)
+        return $scanHtml.Substring(0, $tag.Index)
     }
     $fallbackMatch = [regex]::Match($scanHtml, '(?i)<(?:footer|nav|aside|section)\b')
     if ($fallbackMatch.Success) {
-        return $BlockHtml.Substring(0, $fallbackMatch.Index)
+        return $scanHtml.Substring(0, $fallbackMatch.Index)
     }
-    return $BlockHtml
+    return $scanHtml
 }
 
 <#
@@ -87,7 +87,8 @@ function Get-BridgeImage {
 
     $bridgePattern = if ($Location -eq 'poseidonia') { 'Ποσειδων[ιίΙΊ]α' } else { 'Ισθμ[ιίΙΊ]α' }
 
-    $blocks = [regex]::Split($HtmlContent, '(?i)<div[^>]+class=["''][^"'']*panel-primary[^"'']*["''][^>]*>')
+    $commentFreeHtml = [regex]::Replace($HtmlContent, '(?s)<!--(?:.*?-->|.*$)', ' ')
+    $blocks = [regex]::Split($commentFreeHtml, '(?i)<div[^>]+class=["''][^"'']*panel-primary[^"'']*["''][^>]*>')
     $panelBlocks = @($blocks | Select-Object -Skip 1 | ForEach-Object -Process { Select-BridgePanelScopeHtml -BlockHtml $_ })
 
     $headingPattern = "(?is)<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?$bridgePattern(?:(?!</?h[1-6]\b).)*?</h\1\s*>"
@@ -112,7 +113,7 @@ function Get-BridgeImage {
         $PSCmdlet.ThrowTerminatingError($errorRecord)
     }
 
-    $bmatches = [regex]::Matches($block, '(?i)<img[^>]+src=["'']([^"'']+)["'']')
+    $bmatches = [regex]::Matches($block, '(?i)<img\b[^>]*?(?<=\s)src\s*=\s*["'']([^"'']+)["'']')
     $imageList = [System.Collections.ArrayList]::new()
     foreach ($m in $bmatches) {
         $src = $m.Groups[1].Value
