@@ -213,6 +213,17 @@ jobs:
             exit 1
           }
 
+      - name: Check committed module function names
+        id: module_function_names
+        if: always() && steps.setup_timing.outcome == 'success'
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          bash Tests/module-function-names.sh
+          bash scripts/check-module-function-history.sh "$BASE" "$GITHUB_SHA"
+
       - name: Report elapsed time
         if: always()
         env:
