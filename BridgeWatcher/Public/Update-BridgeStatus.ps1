@@ -207,17 +207,9 @@ function Update-BridgeStatus {
     }
     process {
         $resolvedSnapshot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputFile)
-        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        $lockStream = $null
         try {
-            $hashHex = ([System.BitConverter]::ToString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($resolvedSnapshot.ToLowerInvariant()))) -replace '-')
-        } finally {
-            $sha256.Dispose()
-        }
-        $snapshotMutex = [System.Threading.Mutex]::new($false, "BridgeWatcherSnapshot_$hashHex")
-        $lockAcquired = $false
-        try {
-            [ValidateSet($true)][bool]$waitSucceeded = $snapshotMutex.WaitOne([TimeSpan]::FromSeconds(60))
-            $lockAcquired = $waitSucceeded
+            $lockStream = Wait-BridgePathLock -Prefix 'BridgeWatcherSnapshot' -PathKey $resolvedSnapshot -TimeoutSeconds 60
             $writeBridgeLogSplat = @{
                 Stage   = $Configuration.LoggingConfig.InfoStage
                 Message = 'Starting comparison...'
@@ -292,10 +284,9 @@ function Update-BridgeStatus {
             }
             return $snapshotCurrent
         } finally {
-            if ($lockAcquired) {
-                $snapshotMutex.ReleaseMutex()
+            if ($null -ne $lockStream) {
+                $lockStream.Dispose()
             }
-            $snapshotMutex.Dispose()
         }
     }
 }

@@ -1,5 +1,62 @@
 ﻿<#
 .SYNOPSIS
+Acquires an exclusive cross-process file lock in the system temporary directory.
+
+.DESCRIPTION
+Derives a deterministic SHA-256 lock file path under the writable temporary directory and retries with jitter until an exclusive FileStream handle is obtained or the timeout elapses.
+
+.PARAMETER Prefix
+Short namespace prefix for the lock file name.
+
+.PARAMETER PathKey
+Logical target path used to derive the lock file hash.
+
+.PARAMETER TimeoutSeconds
+Maximum time in seconds to wait before throwing a TimeoutException.
+
+.OUTPUTS
+[System.IO.FileStream]
+#>
+function Wait-BridgePathLock {
+    [CmdletBinding()]
+    [OutputType([System.IO.FileStream])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Prefix,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$PathKey,
+        [Parameter()][ValidateRange(0.01, 3600)][double]$TimeoutSeconds = 30
+    )
+
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashHex = ([System.BitConverter]::ToString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($PathKey.ToLowerInvariant()))) -replace '-')
+    } finally {
+        $sha256.Dispose()
+    }
+
+    $lockPath = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath "${Prefix}_$hashHex.lock"
+    $lockStream = $null
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ($null -eq $lockStream) {
+        try {
+            $lockStream = [System.IO.File]::Open(
+                $lockPath,
+                [System.IO.FileMode]::OpenOrCreate,
+                [System.IO.FileAccess]::ReadWrite,
+                [System.IO.FileShare]::None
+            )
+        } catch [System.IO.IOException] {
+            $lastError = $_
+            if ([DateTime]::UtcNow -ge $deadline) {
+                throw [System.TimeoutException]::new("Timed out waiting for lock '$lockPath'.", $lastError.Exception)
+            }
+            $delayMs = Get-Random -Minimum 10 -Maximum 40
+            Start-Sleep -Milliseconds $delayMs
+        }
+    }
+    return $lockStream
+}
+<#
+.SYNOPSIS
 Διαγράφει ημερήσια αρχεία καταγραφής BridgeWatcher παλαιότερα από το όριο διατήρησης.
 
 .DESCRIPTION
@@ -92,17 +149,9 @@ function Write-BridgeLog {
     $logPath = Join-Path @joinPathSplat
     $logLine = "[$timeStr] [$Stage] $Message"
 
-    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    $lockStream = $null
     try {
-        $hashHex = ([System.BitConverter]::ToString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($logPath.ToLowerInvariant()))) -replace '-')
-    } finally {
-        $sha256.Dispose()
-    }
-    $mutex = [System.Threading.Mutex]::new($false, "BridgeWatcherLog_$hashHex")
-    $lockAcquired = $false
-    try {
-        [ValidateSet($true)][bool]$waitSucceeded = $mutex.WaitOne([TimeSpan]::FromSeconds(30))
-        $lockAcquired = $waitSucceeded
+        $lockStream = Wait-BridgePathLock -Prefix 'BridgeWatcherLog' -PathKey $logPath -TimeoutSeconds 30
         if (-not (Test-Path -LiteralPath $logDir)) {
             $newItemSplat = @{
                 Path        = $logDir
@@ -129,10 +178,9 @@ function Write-BridgeLog {
         $PSCmdlet.ThrowTerminatingError($_)
     }
     finally {
-        if ($lockAcquired) {
-            $mutex.ReleaseMutex()
+        if ($null -ne $lockStream) {
+            $lockStream.Dispose()
         }
-        $mutex.Dispose()
     }
 
     if ($isNewDailyLog) {

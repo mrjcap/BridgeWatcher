@@ -258,6 +258,46 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         $errors.Count | Should -Be -ExpectedValue 0 -Because "concurrent Write-BridgeLog failed: $($errors -join '; ')"
         $writtenMatches.Count | Should -Be -ExpectedValue 36
     }
+
+    It -Name 'Retries Wait-BridgePathLock on contention and throws TimeoutException when timeout expires' -Test {
+        $lockKey = Join-Path -Path $TestDrive -ChildPath ("lock-" + [guid]::NewGuid().ToString('N'))
+        $held = Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $lockKey -TimeoutSeconds 5
+        try {
+            { Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $lockKey -TimeoutSeconds 0.08 } | Should -Throw -ExceptionType ([System.TimeoutException])
+        } finally {
+            $held.Dispose()
+        }
+
+        $manifestPath = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../BridgeWatcher/BridgeWatcher.psd1')).ProviderPath
+        $acquiredEvent = [System.Threading.ManualResetEventSlim]::new($false)
+        $ps = [powershell]::Create()
+        try {
+            $null = $ps.AddScript({
+                param($Manifest, $Key, $ReadySignal)
+                Import-Module -Name $Manifest -Force
+                $mod = Get-Module -Name 'BridgeWatcher'
+                $stream = & $mod { param($K) Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $K -TimeoutSeconds 5 } $Key
+                try {
+                    $ReadySignal.Set()
+                    Start-Sleep -Milliseconds 120
+                } finally {
+                    $stream.Dispose()
+                }
+            }).AddArgument($manifestPath).AddArgument($lockKey).AddArgument($acquiredEvent)
+            $handle = $ps.BeginInvoke()
+            $acquiredEvent.Wait(5000) | Should -BeTrue
+            $reacquired = Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $lockKey -TimeoutSeconds 5
+            try {
+                $reacquired | Should -BeOfType -ExpectedType ([System.IO.FileStream])
+            } finally {
+                $reacquired.Dispose()
+            }
+            $null = $ps.EndInvoke($handle)
+        } finally {
+            $ps.Dispose()
+            $acquiredEvent.Dispose()
+        }
+    }
 }
 
 
