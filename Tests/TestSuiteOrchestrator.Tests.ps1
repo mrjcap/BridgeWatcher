@@ -61,6 +61,20 @@ Describe -Name 'Invoke-TestSuite Orchestrator' -Fixture {
             { Split-TestFilesIntoShard -Files @($f1, $f1) -Count 2 -Root $root -TimingsMap @{} } | Should -Throw -ExpectedMessage '*Shard inventory verification failed*'
         }
 
+        It -Name 'Preserves a fractional JSON duration under el-GR' -Test {
+            $path = Join-Path -Path $TestDrive -ChildPath 'fractional-timing.json'
+            Set-Content -LiteralPath $path -Value '{"Tests/A.Tests.ps1":4.25}' -Encoding utf8
+            $thread = [System.Threading.Thread]::CurrentThread
+            $previous = $thread.CurrentCulture
+            try {
+                $thread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('el-GR')
+                $timings = Get-HistoricalTestTiming -Path $path
+                $timings['Tests/A.Tests.ps1'] | Should -Be -ExpectedValue 4.25
+            } finally {
+                $thread.CurrentCulture = $previous
+            }
+        }
+
         It -Name 'Loads valid historical timings JSON and ignores missing files safely' -Test {
             $missing = Get-HistoricalTestTiming -Path (Join-Path -Path $TestDrive -ChildPath 'does-not-exist.json')
             $missing.Count | Should -Be -ExpectedValue 0
