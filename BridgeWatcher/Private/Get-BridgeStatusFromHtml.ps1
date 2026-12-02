@@ -155,7 +155,7 @@ function Get-BridgeStatusFromHtml {
             Level   = 'Debug'
         }
         Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Bridge image list header log write failed'
-        $imageList = ($bridgeImages | ForEach-Object -Process { "  • $(($_.src -replace '^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@', '$1') -replace '[?#].*$', '')" }) -join "`n"
+        $imageList = ($bridgeImages | ForEach-Object -Process { "  • $(($_.src -replace '^((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?//)[^/@\s]+@', '$1') -replace '[?#].*$', '')" }) -join "`n"
         $writeBridgeLogSplat = @{
             Stage   = 'Ανάλυση'
             Message = $imageList

@@ -198,8 +198,11 @@ function Resolve-BridgeTrustedImageUrl {
         [string]::IsNullOrEmpty($imageUriObj.UserInfo) -and
         (($imageUriObj.Host -replace '^www\.', '') -eq $baseHost)
     if (-not $isTrusted) {
-        $rawDisplayUrl = if ($resolved) { $imageUriObj.AbsoluteUri } else { $ImageSrc }
-        $displayUrl = ($rawDisplayUrl -replace '^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@', '$1') -replace '[?#].*$', ''
+        $displayUrl = if ($resolved) {
+            ($imageUriObj.AbsoluteUri -replace '^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@', '$1') -replace '[?#].*$', ''
+        } else {
+            '<unparseable-uri>'
+        }
         $Cmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(
             [System.Exception]::new("Untrusted or invalid image URI origin: $displayUrl"),
             'INVALID_IMAGE_HOST',

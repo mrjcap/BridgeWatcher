@@ -209,7 +209,9 @@ function Update-BridgeStatus {
         $resolvedSnapshot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputFile)
         $lockStream = $null
         try {
-            $lockStream = Wait-BridgePathLock -Prefix 'BridgeWatcherSnapshot' -PathKey $resolvedSnapshot -TimeoutSeconds 60
+            if (-not $WhatIfPreference) {
+                $lockStream = Wait-BridgePathLock -Prefix 'BridgeWatcherSnapshot' -PathKey $resolvedSnapshot -TimeoutSeconds 60
+            }
             $writeBridgeLogSplat = @{
                 Stage   = $Configuration.LoggingConfig.InfoStage
                 Message = 'Starting comparison...'

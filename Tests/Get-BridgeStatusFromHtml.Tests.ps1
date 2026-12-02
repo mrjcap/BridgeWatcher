@@ -159,6 +159,23 @@ Describe -Name 'Get-BridgeStatusFromHtml' -Fixture {
             $joined | Should -Not -Match -RegularExpression 'secret123|secret=456|secret=789|#frag|#top'
         }
 
+        It -Name 'Redacts credentials from scheme-relative image URLs in diagnostic logs' -Test {
+            $loggedMessages = [System.Collections.Generic.List[string]]::new()
+            Mock -CommandName Write-BridgeLog -MockWith {
+                param($Message)
+                $loggedMessages.Add([string]$Message)
+            }
+            $html = @'
+<div class="panel panel-primary"><h4>ΠΟΣΕΙΔΩΝΙΑ</h4><img src="//reader:secret@www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?token=q1#frag"><img src="info.php?1"></div>
+<div class="panel panel-primary"><h4>ΙΣΘΜΙΑ</h4><img src="image-bridge-open-no-schedule.php?2"><img src="info.php?2"></div>
+'@
+            { Get-BridgeStatusFromHtml -Html $html -Timestamp '2025-04-18T08:00:00' -Configuration $script:Config } | Should -Throw -ErrorId '*INVALID_IMAGE_HOST*'
+
+            $joined = $loggedMessages -join "`n"
+            $joined | Should -Match -RegularExpression '//www\.topvision\.gr/dioriga/image-bridge-open-no-schedule\.php'
+            $joined | Should -Not -Match -RegularExpression 'reader:secret|token=q1|#frag'
+        }
+
         It -Name 'Continues parsing and warns when diagnostic log writes fail' -Test {
             Mock -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Daily log locked') }
             Mock -CommandName Write-Warning -MockWith {}

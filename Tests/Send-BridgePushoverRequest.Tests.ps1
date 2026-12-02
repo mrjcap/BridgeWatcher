@@ -16,7 +16,7 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
         $result = Send-BridgePushoverRequest -Payload $payload -Configuration $script:Config
 
         $result.status | Should -Be -ExpectedValue 1
-        Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly -Scope It
+        Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly -Scope It -ParameterFilter { $MaximumRedirection -eq 0 }
     }
 
     It -Name 'Returns the accepted response and warns when logging fails' -Test {
@@ -32,7 +32,7 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
         $result = Send-BridgePushoverRequest -Payload $payload -Configuration $script:Config
 
         $result.status | Should -Be -ExpectedValue 1
-        Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly -Scope It
+        Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly -Scope It -ParameterFilter { $MaximumRedirection -eq 0 }
         Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Read-only file system*' }
     }
 

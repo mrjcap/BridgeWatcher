@@ -45,13 +45,14 @@ function Invoke-BridgeOCRRequest {
 
     try {
         $invokeRestMethodSplat = @{
-            Uri         = $url
-            Method      = 'Post'
-            Body        = $RequestBody
-            ContentType = 'application/json'
-            Headers     = @{ 'X-Goog-Api-Key' = $ApiKey }
-            TimeoutSec  = $timeout
-            ErrorAction = 'Stop'
+            Uri                = $url
+            Method             = 'Post'
+            Body               = $RequestBody
+            ContentType        = 'application/json'
+            Headers            = @{ 'X-Goog-Api-Key' = $ApiKey }
+            TimeoutSec         = $timeout
+            MaximumRedirection = 0
+            ErrorAction        = 'Stop'
         }
 
         $writeBridgeLogSplat = @{

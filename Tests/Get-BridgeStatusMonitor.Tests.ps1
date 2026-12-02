@@ -352,7 +352,7 @@ Describe -Name 'Get-BridgeStatusMonitor' -Fixture {
                         param($ActionParams)
                         $null = $ActionParams
                         $script:nonTermCount++
-                        Write-Error -Message "Simulated non-terminating failure $($script:nonTermCount)"
+                        Write-Error -Exception ([System.IO.IOException]::new("Simulated non-terminating failure $($script:nonTermCount)")) -ErrorId 'DISK_IO_FAIL'
                     }
                 } catch {
                     $err = $_
@@ -363,6 +363,8 @@ Describe -Name 'Get-BridgeStatusMonitor' -Fixture {
 
             $err | Should -Not -BeNullOrEmpty
             ($err.FullyQualifiedErrorId -split ',')[0] | Should -BeExactly -ExpectedValue 'MONITOR_LOOP_FAILED'
+            $err.Exception.InnerException | Should -BeOfType -ExpectedType ([System.IO.IOException])
+            $err.Exception.InnerException.Message | Should -Match -RegularExpression 'Simulated non-terminating failure 2'
             $script:nonTermCount | Should -Be -ExpectedValue 2
         }
     }

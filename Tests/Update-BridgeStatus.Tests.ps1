@@ -125,9 +125,11 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
             Mock -CommandName Invoke-BridgeStatusComparison -MockWith {}
             Mock -CommandName Export-BridgeStatusJson -MockWith {}
             Mock -CommandName Write-BridgeLog -MockWith {}
+            Mock -CommandName Wait-BridgePathLock -MockWith { throw 'Should not lock during WhatIf' }
 
             Update-BridgeStatus -Configuration $script:Config -OutputFile $jsonFile -ApiKey 'a' -PoUserKey 'u' -PoApiKey 'k' -WhatIf
 
+            Should -Not -Invoke -CommandName Wait-BridgePathLock -Scope It
             Should -Not -Invoke -CommandName Invoke-BridgeStatusComparison -Scope It
             Should -Not -Invoke -CommandName Export-BridgeStatusJson -Scope It
             Should -Not -Invoke -CommandName Write-BridgeLog -ParameterFilter { $Message -eq 'Finished comparison and saved snapshot.' } -Scope It
@@ -472,8 +474,8 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
                         }.GetNewClosure()
                         $restStub = {
                             [CmdletBinding()]
-                            param([string]$Uri, [string]$Method, [object]$Body, [int]$TimeoutSec)
-                            $null = $Uri, $Method, $Body, $TimeoutSec
+                            param([string]$Uri, [string]$Method, [object]$Body, [int]$TimeoutSec, [int]$MaximumRedirection)
+                            $null = $Uri, $Method, $Body, $TimeoutSec, $MaximumRedirection
                             $SentBag.Add('opened')
                             return [PSCustomObject]@{ status = 1 }
                         }.GetNewClosure()

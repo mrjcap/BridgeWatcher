@@ -1,15 +1,15 @@
 ﻿<#
 .SYNOPSIS
-Acquires an exclusive cross-process file lock in the system temporary directory.
+Acquires an exclusive cross-process file lock for a logical target file path.
 
 .DESCRIPTION
-Derives a deterministic SHA-256 lock file path under the writable temporary directory and retries with jitter until an exclusive FileStream handle is obtained or the timeout elapses.
+Places a deterministic SHA-256 lock file beside the target file when its parent directory exists so workers share the same underlying lock inode regardless of temporary-directory settings or directory symlinks, falling back to the system temporary directory only when the parent directory does not yet exist. Retries with jitter until an exclusive FileStream handle is obtained or the timeout elapses.
 
 .PARAMETER Prefix
 Short namespace prefix for the lock file name.
 
 .PARAMETER PathKey
-Logical target path used to derive the lock file hash.
+Logical target path used to derive the lock file location and hash.
 
 .PARAMETER TimeoutSeconds
 Maximum time in seconds to wait before throwing a TimeoutException.
@@ -26,14 +26,21 @@ function Wait-BridgePathLock {
         [Parameter()][ValidateRange(0.01, 3600)][double]$TimeoutSeconds = 30
     )
 
+    $fullKey = [System.IO.Path]::GetFullPath($PathKey)
+    $parentDir = [System.IO.Path]::GetDirectoryName($fullKey)
+    $leafName = [System.IO.Path]::GetFileName($fullKey)
+    $useParentDir = -not [string]::IsNullOrEmpty($parentDir) -and -not [string]::IsNullOrEmpty($leafName) -and [System.IO.Directory]::Exists($parentDir)
+    $lockDir = if ($useParentDir) { $parentDir } else { [System.IO.Path]::GetTempPath() }
+    $hashInput = if ($useParentDir) { $leafName } else { $fullKey }
+
     $sha256 = [System.Security.Cryptography.SHA256]::Create()
     try {
-        $hashHex = ([System.BitConverter]::ToString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($PathKey.ToLowerInvariant()))) -replace '-')
+        $hashHex = ([System.BitConverter]::ToString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($hashInput.ToLowerInvariant()))) -replace '-')
     } finally {
         $sha256.Dispose()
     }
 
-    $lockPath = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath "${Prefix}_$hashHex.lock"
+    $lockPath = Join-Path -Path $lockDir -ChildPath ".${Prefix}_$hashHex.lock"
     $lockStream = $null
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     while ($null -eq $lockStream) {

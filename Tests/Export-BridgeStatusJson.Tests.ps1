@@ -433,6 +433,44 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
             (Get-Content -LiteralPath $snapshotPath -Raw -Encoding utf8) | Should -Match -RegularExpression 'Ανοιχτή'
         }
 
+        It -Name 'Handles backup recovery when File.Replace fails after moving the destination (<Case>)' -ForEach @(
+            @{ Case = 'restores destination from backup'; RestoreFails = $false }
+            @{ Case = 'retains backup and warns when restore fails'; RestoreFails = $true }
+        ) -Test {
+            $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $caseDir -Force
+            $snapshotPath = Join-Path -Path $caseDir -ChildPath 'status.json'
+            Set-Content -LiteralPath $snapshotPath -Value '[{"GefyraName":"Ισθμία","GefyraStatus":"Ανοιχτή"}]' -Encoding utf8
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            Mock -CommandName Invoke-BridgeFileReplace -MockWith {
+                param($SourcePath, $DestinationPath, $BackupPath)
+                $null = $SourcePath
+                [System.IO.File]::Move($DestinationPath, $BackupPath)
+                throw [System.IO.IOException]::new('Simulated ReplaceFile error 1177')
+            }
+            if ($RestoreFails) {
+                Mock -CommandName Move-Item -MockWith { throw [System.IO.IOException]::new('Restore destination locked') }
+                Mock -CommandName Write-Warning -MockWith {}
+            }
+
+            $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Κλειστή' }) -Path $snapshotPath -Confirm:$false
+
+            $result.Success | Should -BeFalse
+            $result.ErrorCode | Should -BeExactly -ExpectedValue 'JSON_EXPORT_FAILURE'
+            $result.ErrorMessage | Should -Match -RegularExpression 'Simulated ReplaceFile error 1177'
+            @(Get-ChildItem -LiteralPath $caseDir -Filter 'status.json.*.tmp').Count | Should -Be -ExpectedValue 0
+            if ($RestoreFails) {
+                Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Restore destination locked*' }
+                $backups = @(Get-ChildItem -LiteralPath $caseDir -Filter 'status.json.*.bak')
+                $backups.Count | Should -Be -ExpectedValue 1
+                (Get-Content -LiteralPath $backups[0].FullName -Raw -Encoding utf8) | Should -Match -RegularExpression 'Ανοιχτή'
+            } else {
+                Test-Path -LiteralPath $snapshotPath | Should -BeTrue
+                (Get-Content -LiteralPath $snapshotPath -Raw -Encoding utf8) | Should -Match -RegularExpression 'Ανοιχτή'
+                @(Get-ChildItem -LiteralPath $caseDir -Filter 'status.json.*.bak').Count | Should -Be -ExpectedValue 0
+            }
+        }
+
         It -Name 'Rejects an existing directory path without dropping temporary files inside it' -Test {
             $dirTarget = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
             $null = New-Item -ItemType Directory -Path $dirTarget -Force

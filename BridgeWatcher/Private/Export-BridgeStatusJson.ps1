@@ -24,6 +24,33 @@ function Get-BridgeExportJsonDepth {
 
 <#
 .SYNOPSIS
+Replaces an existing snapshot file atomically with a staged temporary file and backup path.
+
+.DESCRIPTION
+Wraps System.IO.File.Replace so atomic file replacement can be exercised and fault-injected in unit tests.
+
+.PARAMETER SourcePath
+The staged temporary file containing the new JSON payload.
+
+.PARAMETER DestinationPath
+The existing snapshot file path to replace.
+
+.PARAMETER BackupPath
+The unique backup file path created beside the destination during replacement.
+#>
+function Invoke-BridgeFileReplace {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$SourcePath,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$DestinationPath,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$BackupPath
+    )
+    [System.IO.File]::Replace($SourcePath, $DestinationPath, $BackupPath)
+}
+
+<#
+.SYNOPSIS
 Εγγράφει περιεχόμενο JSON ατομικά μέσω προσωρινού αρχείου.
 
 .DESCRIPTION
@@ -46,10 +73,12 @@ function Write-BridgeAtomicJson {
     }
     $tmpPath = "$destination.$([guid]::NewGuid().ToString('N')).tmp"
     $backupPath = "$destination.$([guid]::NewGuid().ToString('N')).bak"
+    $replaced = $false
     try {
         Set-Content -LiteralPath $tmpPath -Value $JsonContent -Encoding UTF8 -Force -ErrorAction Stop
         if ([System.IO.File]::Exists($destination)) {
-            [System.IO.File]::Replace($tmpPath, $destination, $backupPath)
+            Invoke-BridgeFileReplace -SourcePath $tmpPath -DestinationPath $destination -BackupPath $backupPath
+            $replaced = $true
         } else {
             Move-Item -LiteralPath $tmpPath -Destination $destination -Force -ErrorAction Stop
         }
@@ -58,8 +87,18 @@ function Write-BridgeAtomicJson {
         if (Test-Path -LiteralPath $tmpPath) {
             Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
         }
-        if ([System.IO.File]::Exists($backupPath)) {
+        if ($replaced -and [System.IO.File]::Exists($backupPath)) {
             Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+        } elseif (-not $replaced -and [System.IO.File]::Exists($backupPath) -and -not [System.IO.File]::Exists($destination)) {
+            $restoreFailure = $null
+            try {
+                Move-Item -LiteralPath $backupPath -Destination $destination -ErrorAction Stop
+            } catch {
+                $restoreFailure = $_
+            }
+            if ($null -ne $restoreFailure) {
+                Write-Warning -Message "Failed to restore snapshot backup '$backupPath' to '$destination': $($restoreFailure.Exception.Message)"
+            }
         }
     }
 }

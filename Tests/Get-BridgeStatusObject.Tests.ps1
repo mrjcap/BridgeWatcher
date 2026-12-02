@@ -43,11 +43,13 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             $listener = [System.Net.HttpListener]::new()
             $listener.Prefixes.Add("http://127.0.0.1:$port/")
             $listener.Start()
+            $requests = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
             $ps = [powershell]::Create()
             $null = $ps.AddScript({
-                param($ListenerObj, $Code, $Bytes, $Type, $Location)
+                param($ListenerObj, $Code, $Bytes, $Type, $Location, $RequestQueue)
                 try {
                     $ctx = $ListenerObj.GetContext()
+                    $RequestQueue.Enqueue([string]$ctx.Request.RawUrl)
                     $resp = $ctx.Response
                     $resp.StatusCode = $Code
                     if (-not [string]::IsNullOrEmpty($Location)) { $resp.Headers.Add('Location', $Location) }
@@ -60,13 +62,14 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
                 } catch {
                     $null = $_
                 }
-            }).AddArgument($listener).AddArgument($StatusCode).AddArgument($BodyBytes).AddArgument($ContentType).AddArgument($RedirectLocation)
+            }).AddArgument($listener).AddArgument($StatusCode).AddArgument($BodyBytes).AddArgument($ContentType).AddArgument($RedirectLocation).AddArgument($requests)
 
             return [PSCustomObject]@{
                 Listener   = $listener
                 PowerShell = $ps
                 Handle     = $ps.BeginInvoke()
                 Url        = "http://127.0.0.1:$port/image.php"
+                Requests   = $requests
             }
         }
 
@@ -300,11 +303,15 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
         }
 
         It -Name 'Refuses HTTP redirects when downloading bridge images' -Test {
-            $server = Start-OneShotImageServer -StatusCode 302 -RedirectLocation 'https://127.0.0.1/redirected.png'
+            $targetServer = Start-OneShotImageServer -StatusCode 200 -BodyBytes ([byte[]]@(1, 2, 3, 4))
+            $redirectServer = Start-OneShotImageServer -StatusCode 302 -RedirectLocation $targetServer.Url
             try {
-                { Get-BridgeImageBuffer -Url $server.Url -TimeoutSec 5 } | Should -Throw
+                { Get-BridgeImageBuffer -Url $redirectServer.Url -TimeoutSec 5 } | Should -Throw
+                $redirectServer.Requests.Count | Should -Be -ExpectedValue 1
+                $targetServer.Requests.Count | Should -Be -ExpectedValue 0
             } finally {
-                Stop-OneShotImageServer -Server $server
+                Stop-OneShotImageServer -Server $redirectServer
+                Stop-OneShotImageServer -Server $targetServer
             }
         }
 
@@ -320,16 +327,20 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             }
         }
 
-        It -Name 'Strips userinfo, query strings, and fragments from rejected image URLs in exceptions' -Test {
+        It -Name 'Redacts rejected image URLs in exceptions (<Case>)' -ForEach @(
+            @{ Case = 'resolved untrusted URL'; ImageSrc = 'https://user:pass@evil.example/img.php?secret=hidden#frag'; ExpectedDisplay = 'https://evil.example/img.php' }
+            @{ Case = 'unparseable malformed URL'; ImageSrc = '//user:pass@[::1'; ExpectedDisplay = '<unparseable-uri>' }
+        ) -Test {
             $err = $null
             try {
-                Get-BridgeStatusObject -Configuration $script:Config -Location 'isthmia' -Status 'Ανοιχτή' -Timestamp '2025-04-10T13:00:00Z' -ImageSrc 'https://user:pass@evil.example/img.php?secret=hidden#frag'
+                Get-BridgeStatusObject -Configuration $script:Config -Location 'isthmia' -Status 'Ανοιχτή' -Timestamp '2025-04-10T13:00:00Z' -ImageSrc $ImageSrc
             } catch {
                 $err = $_
             }
 
             $err | Should -Not -BeNullOrEmpty
-            $err.Exception.Message | Should -Match -RegularExpression 'https://evil\.example/img\.php'
+            $err.Exception.Message | Should -Match -RegularExpression ([regex]::Escape($ExpectedDisplay))
+            $err.TargetObject | Should -BeExactly -ExpectedValue $ExpectedDisplay
             $err.Exception.Message | Should -Not -Match -RegularExpression 'user:pass|secret=hidden|#frag'
         }
     }

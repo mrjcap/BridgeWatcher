@@ -39,7 +39,7 @@ Describe -Name 'Invoke-BridgeOCRRequest' -Fixture {
 
         $response.responses[0].textAnnotations[0].description | Should -Be -ExpectedValue 'fake text'
 
-        Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly
+        Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly -Scope It -ParameterFilter { $MaximumRedirection -eq 0 }
 
     }
 

@@ -259,13 +259,24 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         $writtenMatches.Count | Should -Be -ExpectedValue 36
     }
 
-    It -Name 'Retries Wait-BridgePathLock on contention and throws TimeoutException when timeout expires' -Test {
-        $lockKey = Join-Path -Path $TestDrive -ChildPath ("lock-" + [guid]::NewGuid().ToString('N'))
+    It -Name 'Retries Wait-BridgePathLock on contention, places locks beside existing targets, and falls back when parent is absent' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+        $lockKey = Join-Path -Path $caseDir -ChildPath 'status.json'
         $held = Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $lockKey -TimeoutSeconds 5
         try {
+            [System.IO.Path]::GetDirectoryName($held.Name) | Should -Be -ExpectedValue ([System.IO.Path]::GetFullPath($caseDir))
             { Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $lockKey -TimeoutSeconds 0.08 } | Should -Throw -ExceptionType ([System.TimeoutException])
         } finally {
             $held.Dispose()
+        }
+
+        $missingParentKey = Join-Path -Path (Join-Path -Path $caseDir -ChildPath 'not-created-yet') -ChildPath 'future.log'
+        $fallbackLock = Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $missingParentKey -TimeoutSeconds 5
+        try {
+            [System.IO.Path]::GetDirectoryName($fallbackLock.Name).TrimEnd([System.IO.Path]::DirectorySeparatorChar) | Should -Be -ExpectedValue ([System.IO.Path]::GetTempPath().TrimEnd([System.IO.Path]::DirectorySeparatorChar))
+        } finally {
+            $fallbackLock.Dispose()
         }
 
         $manifestPath = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../BridgeWatcher/BridgeWatcher.psd1')).ProviderPath
