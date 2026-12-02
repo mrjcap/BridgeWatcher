@@ -1,7 +1,41 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+require_pwsh() {
+    if ! command -v pwsh >/dev/null 2>&1; then
+        echo "PRE-COMMIT FAILED: pwsh was not found on PATH." >&2
+        exit 1
+    fi
+}
+
 repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+parents=()
+if head_oid=$(git rev-parse --verify -q HEAD); then
+    parents+=("$head_oid")
+fi
+merge_head_file=$(git rev-parse --git-path MERGE_HEAD)
+if [[ -f "$merge_head_file" ]]; then
+    while IFS= read -r merge_oid || [[ -n "$merge_oid" ]]; do
+        merge_oid=${merge_oid%$'\r'}
+        [[ -n "$merge_oid" ]] && parents+=("$merge_oid")
+    done < "$merge_head_file"
+fi
+
+target=''
+if (( ${#parents[@]} > 0 )); then
+    for parent in "${parents[@]}"; do
+        if ! git diff --cached --quiet "$parent" -- BridgeWatcher; then
+            require_pwsh
+            if [[ -z "$target" ]]; then
+                target=$(git write-tree)
+            fi
+            pwsh -NoProfile -NonInteractive -File scripts/Test-ModuleFunctionName.ps1 -BaseTree "$parent" -TargetTree "$target"
+        fi
+    done
+fi
+
 snapshot=$(mktemp -d)
 trap 'rm -rf -- "$snapshot"' EXIT
 
@@ -9,10 +43,7 @@ git -C "$repo_root" diff --cached --name-only --diff-filter=ACMRT -z -- \
     ':(icase)*.ps1' ':(icase)*.psm1' ':(icase)*.psd1' > "$snapshot/paths"
 [[ -s "$snapshot/paths" ]] || exit 0
 
-if ! command -v pwsh >/dev/null 2>&1; then
-    echo "PRE-COMMIT FAILED: pwsh was not found on PATH." >&2
-    exit 1
-fi
+require_pwsh
 
 git -C "$repo_root" ls-files --cached -z -- \
     ':(icase)*.ps1' ':(icase)*.psm1' ':(icase)*.psd1' |
