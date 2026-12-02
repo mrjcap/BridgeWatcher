@@ -23,9 +23,9 @@ function ConvertTo-BridgeTimeRange {
     )
     try {
         $text = $Lines -join ' '
-        $pattern = '(?<!\d)(?<Date>\d{2}/\d{2}/\d{4})\s+(?<Time>\d{2}:\d{2})(?!\d)'
+        $tokenPattern = '\d+/\d+/\d+\s+\d+:\d+(?::\d+)*'
 
-        $bmatches = [regex]::Matches($text, $pattern)
+        $bmatches = [regex]::Matches($text, $tokenPattern)
 
         if ($bmatches.Count -lt 2) {
             Write-Verbose -Message "Δεν βρέθηκαν επαρκείς ημερομηνίες και ώρες για ανάλυση στο κείμενο OCR."
@@ -35,20 +35,18 @@ function ConvertTo-BridgeTimeRange {
         $culture = [System.Globalization.CultureInfo]::InvariantCulture
 
         if ($bmatches.Count -gt 2) {
-            $rangePattern = '(?i)(?<!\d)(?<From>\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2})(?!\d)\s*(?:[-–—]|έως|εως|μέχρι|μεχρι|to)\s*(?<!\d)(?<To>\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2})(?!\d)'
+            $rangePattern = "(?i)(?<From>$tokenPattern)\s*(?:[-–—]|έως|εως|μέχρι|μεχρι|to)\s*(?<To>$tokenPattern)"
             $rangeMatch = [regex]::Match($text, $rangePattern)
             if ($rangeMatch.Success) {
                 $dateStr1 = $rangeMatch.Groups['From'].Value -replace '\s+', ' '
                 $dateStr2 = $rangeMatch.Groups['To'].Value -replace '\s+', ' '
             } else {
-                $firstMatch = $bmatches[$bmatches.Count - 2]
-                $secondMatch = $bmatches[$bmatches.Count - 1]
-                $dateStr1 = "$($firstMatch.Groups['Date'].Value) $($firstMatch.Groups['Time'].Value)"
-                $dateStr2 = "$($secondMatch.Groups['Date'].Value) $($secondMatch.Groups['Time'].Value)"
+                $dateStr1 = $bmatches[$bmatches.Count - 2].Value -replace '\s+', ' '
+                $dateStr2 = $bmatches[$bmatches.Count - 1].Value -replace '\s+', ' '
             }
         } else {
-            $dateStr1 = "$($bmatches[0].Groups['Date'].Value) $($bmatches[0].Groups['Time'].Value)"
-            $dateStr2 = "$($bmatches[1].Groups['Date'].Value) $($bmatches[1].Groups['Time'].Value)"
+            $dateStr1 = $bmatches[0].Value -replace '\s+', ' '
+            $dateStr2 = $bmatches[1].Value -replace '\s+', ' '
         }
 
         $date1 = [datetime]::ParseExact($dateStr1, 'dd/MM/yyyy HH:mm', $culture)

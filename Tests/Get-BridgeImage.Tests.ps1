@@ -103,6 +103,9 @@ a complete bodyless panel is followed by an unrelated sibling panel-body|image-b
 an unclosed panel-primary ends at EOF with no trailing landmark|image-bridge-open-no-schedule.php?70|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?70">
 a panel contains a commented-out closure icon alongside the active open icon|image-bridge-open-no-schedule.php?71|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><!-- <img src="image-bridge-always-close.php?90"> --><img src="image-bridge-open-no-schedule.php?71"></div>
 a panel image tag has a data-src closure icon before the real src attribute|image-bridge-open-no-schedule.php?72|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img data-src="image-bridge-always-close.php?89" src="image-bridge-open-no-schedule.php?72"></div>
+a script before the panels contains an unclosed HTML comment marker|image-bridge-open-no-schedule.php?73|<script>const marker = "<!--";</script><div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?73"></div>
+an earlier attribute before the panels contains an unclosed HTML comment marker|image-bridge-open-no-schedule.php?74|<div data-marker="<!--">intro</div><div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?74"></div>
+an img tag has a decoy src inside an earlier quoted attribute value|image-bridge-open-no-schedule.php?75|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img alt="spacer"><img alt=" src='image-bridge-always-close.php?89'" src="image-bridge-open-no-schedule.php?75"></div>
 '@ -split '\r?\n' | Where-Object -FilterScript { $_ } | ForEach-Object -Process {
                 $parts = $_ -split '\|', 3
                 @{ Case = $parts[0]; Expected = $parts[1]; Html = $parts[2] }

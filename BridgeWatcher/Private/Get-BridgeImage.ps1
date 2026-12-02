@@ -1,5 +1,32 @@
 ﻿<#
 .SYNOPSIS
+Removes HTML comments and raw script or style blocks while preserving comment-like text inside quoted tag attributes.
+
+.DESCRIPTION
+Scans HTML left-to-right so script and style blocks and real HTML comments are replaced with spaces while quoted attribute values in HTML tags remain intact.
+
+.PARAMETER HtmlContent
+The raw HTML string to sanitize for panel and image extraction.
+#>
+function Get-BridgeHtmlWithoutComment {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyString()][string]$HtmlContent
+    )
+
+    $pattern = '(?is)(?<strip><(?<raw>script|style|textarea|title)(?=[\s/>])(?>"[^"]*"|''[^'']*''|[^''">])*>(?:(?!</\k<raw>\s*>).)*?(?:</\k<raw>\s*>|$)|<!--(?:.*?-->|.*$))|<(?:[a-z/]|!(?!--))(?>"[^"]*"|''[^'']*''|[^''">])*>'
+    return [regex]::Replace($HtmlContent, $pattern, {
+        param($match)
+        if ($match.Groups['strip'].Success) {
+            return ' '
+        }
+        return $match.Value
+    })
+}
+
+<#
+.SYNOPSIS
 Trims a panel-primary HTML fragment at the end of the bridge panel.
 
 .DESCRIPTION
@@ -15,7 +42,7 @@ function Select-BridgePanelScopeHtml {
         [Parameter(Mandatory)][AllowEmptyString()][string]$BlockHtml
     )
 
-    $scanHtml = [regex]::Replace($BlockHtml, '(?s)<!--(?:.*?-->|.*$)', ' ')
+    $scanHtml = Get-BridgeHtmlWithoutComment -HtmlContent $BlockHtml
     $trailingDivPattern = '(?i)class=["''][^"'']*(?:\bpanel-(?!heading\b|body\b|title\b)[a-z0-9_-]+|\bfooter\b)[^"'']*["'']'
     $panelBodyPattern = '(?i)class=["''][^"'']*panel-body[^"'']*["'']'
     $headingOnlyPattern = '(?is)^\s*<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?</h\1\s*>\s*$'
@@ -87,7 +114,7 @@ function Get-BridgeImage {
 
     $bridgePattern = if ($Location -eq 'poseidonia') { 'Ποσειδων[ιίΙΊ]α' } else { 'Ισθμ[ιίΙΊ]α' }
 
-    $commentFreeHtml = [regex]::Replace($HtmlContent, '(?s)<!--(?:.*?-->|.*$)', ' ')
+    $commentFreeHtml = Get-BridgeHtmlWithoutComment -HtmlContent $HtmlContent
     $blocks = [regex]::Split($commentFreeHtml, '(?i)<div[^>]+class=["''][^"'']*panel-primary[^"'']*["''][^>]*>')
     $panelBlocks = @($blocks | Select-Object -Skip 1 | ForEach-Object -Process { Select-BridgePanelScopeHtml -BlockHtml $_ })
 
@@ -113,10 +140,17 @@ function Get-BridgeImage {
         $PSCmdlet.ThrowTerminatingError($errorRecord)
     }
 
-    $bmatches = [regex]::Matches($block, '(?i)<img\b[^>]*?(?<=\s)src\s*=\s*["'']([^"'']+)["'']')
+    $imgTagPattern = '(?is)<img\b(?=\s)(?<attrs>(?>"[^"]*"|''[^'']*''|[^''">])*)>'
+    $attrPattern = '(?is)(?:(?<=\s)|(?<=["'']))(?<name>[^\s"''=<>`/]+)(?:\s*=\s*(?:"(?<val>[^"]*)"|''(?<val>[^'']*)''|(?<val>[^\s"''=<>`]+)))?'
+    $imgMatches = [regex]::Matches($block, $imgTagPattern)
     $imageList = [System.Collections.ArrayList]::new()
-    foreach ($m in $bmatches) {
-        $src = $m.Groups[1].Value
+    foreach ($imgMatch in $imgMatches) {
+        $src = [string](
+            [regex]::Matches($imgMatch.Groups['attrs'].Value, $attrPattern) |
+                Where-Object -FilterScript { $_.Groups['name'].Value -eq 'src' } |
+                Select-Object -First 1 |
+                ForEach-Object -Process { $_.Groups['val'].Value }
+        )
         if ($src -notmatch '\.png([?#].*)?$' -and $src -match 'image-bridge|info\.php') {
             $null = $imageList.Add([pscustomobject]@{ src = $src })
         }
