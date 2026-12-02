@@ -9,7 +9,7 @@ BeforeAll -ScriptBlock {
     } elseif ($IsWindows -and (Test-Path -LiteralPath 'C:\Program Files\Git\bin\bash.exe')) {
         'C:\Program Files\Git\bin\bash.exe'
     } else {
-        (Get-Command -Name bash -CommandType Application -ErrorAction Stop).Source
+        (Get-Command -Name bash -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     }
 
     <#
@@ -92,10 +92,19 @@ BeforeAll -ScriptBlock {
                 $bashDir = Split-Path -Path $script:BashExe -Parent
                 $env:PATH = "$bashDir$([IO.Path]::PathSeparator)$prevPath"
             }
-            $output = & $script:BashExe @Arguments 2>&1
+            $exitCode = 0
+            $joined = ''
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+                $output = & $script:BashExe @Arguments 2>&1
+                $exitCode = $LASTEXITCODE
+                $joined = ($output -join "`n")
+                if (-not ($IsWindows -and $exitCode -ne 0 -and $joined -match 'cygheap read copy failed')) {
+                    break
+                }
+            }
             return [PSCustomObject]@{
-                ExitCode = $LASTEXITCODE
-                Output   = ($output -join "`n")
+                ExitCode = $exitCode
+                Output   = $joined
             }
         } finally {
             Pop-Location
@@ -219,7 +228,7 @@ Describe -Name 'Module function name guardrails' -Fixture {
         Set-Content -LiteralPath $baseFile -Value "function Get-Base {}`nfunction Get-New {}"
         $null = Invoke-IsolatedGit -RepoDir $script:FixtureDir -Arguments @('add', 'BridgeWatcher')
 
-        $gitExe = (Get-Command -Name git -CommandType Application -ErrorAction Stop).Source
+        $gitExe = (Get-Command -Name git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         if ($IsWindows) {
             $gitDir = Split-Path -Path $gitExe -Parent
             $bashDir = Split-Path -Path $script:BashExe -Parent
