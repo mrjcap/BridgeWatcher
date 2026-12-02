@@ -165,6 +165,45 @@ function Get-BridgeCachedImageBytes {
 
 <#
 .SYNOPSIS
+Formats a raw or resolved URL for logs and error messages without credentials, query strings, or fragments.
+
+.DESCRIPTION
+Resolves Url against BaseUrl with System.Uri.TryCreate and returns only scheme, host, port, and path for host-bearing URIs, a scheme-only redacted token for opaque URIs without a host, or a fixed placeholder when parsing fails.
+
+.PARAMETER Url
+The raw or resolved URL string to sanitize for diagnostic output.
+
+.PARAMETER BaseUrl
+The trusted base URL used to resolve relative and scheme-relative image URLs.
+#>
+function Get-BridgeSanitizedDisplayUrl {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Url,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$BaseUrl
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Url)) {
+        return '<unparseable-uri>'
+    }
+    $baseUri = [uri]("$($BaseUrl.TrimEnd('/'))/")
+    $parsedUri = $null
+    $resolved = [uri]::TryCreate($baseUri, $Url, [ref]$parsedUri)
+    if (-not $resolved -or $null -eq $parsedUri -or -not $parsedUri.IsAbsoluteUri) {
+        return '<unparseable-uri>'
+    }
+    if ([string]::IsNullOrEmpty($parsedUri.Host)) {
+        return "$($parsedUri.Scheme):<redacted>"
+    }
+    return $parsedUri.GetComponents(
+        [System.UriComponents]::SchemeAndServer -bor [System.UriComponents]::Path,
+        [System.UriFormat]::UriEscaped
+    )
+}
+
+<#
+.SYNOPSIS
 Resolves a bridge image source against the trusted base URL and validates its origin.
 
 .DESCRIPTION
@@ -198,11 +237,7 @@ function Resolve-BridgeTrustedImageUrl {
         [string]::IsNullOrEmpty($imageUriObj.UserInfo) -and
         (($imageUriObj.Host -replace '^www\.', '') -eq $baseHost)
     if (-not $isTrusted) {
-        $displayUrl = if ($resolved) {
-            ($imageUriObj.AbsoluteUri -replace '^([a-zA-Z][a-zA-Z0-9+.-]*:(?://)?)[^/@\s]+@', '$1') -replace '[?#].*$', ''
-        } else {
-            '<unparseable-uri>'
-        }
+        $displayUrl = Get-BridgeSanitizedDisplayUrl -Url $ImageSrc -BaseUrl $BaseUrl
         $Cmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(
             [System.Exception]::new("Untrusted or invalid image URI origin: $displayUrl"),
             'INVALID_IMAGE_HOST',
@@ -281,9 +316,15 @@ function Get-BridgeStatusObject {
             $cacheKey = Get-BridgeImageCacheKey -Url $ImageUrl
             $null = $script:BridgeImageCacheOrder.Remove($cacheKey)
             $null = $script:BridgeImageBytesByUrl.Remove($cacheKey)
+            $safeImageUrl = Get-BridgeSanitizedDisplayUrl -Url $ImageUrl -BaseUrl $BaseUrl
+            $safeErrorMessage = [regex]::Replace(
+                [string]$_.Exception.Message,
+                '(?i)(?:(?:[a-z][a-z0-9+.-]*:)?//|mailto:)[^\s''")<>]+',
+                { param($match) Get-BridgeSanitizedDisplayUrl -Url $match.Value -BaseUrl $BaseUrl }
+            )
             $writeBridgeLogSplat = @{
                 Stage         = 'Σφάλμα'
-                Message       = "❌ Αποτυχία λήψης/hashing εικόνας για $ImageUrl`: $($_.Exception.Message)"
+                Message       = "❌ Αποτυχία λήψης/hashing εικόνας για $safeImageUrl`: $safeErrorMessage"
                 Level         = 'Warning'
                 WarningPrefix = 'Image hash error log write failed'
             }

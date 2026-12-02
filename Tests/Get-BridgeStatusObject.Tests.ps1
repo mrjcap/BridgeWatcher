@@ -218,15 +218,23 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             $script:BridgeImageBytesByUrl[$otherUrl][0] | Should -Be -ExpectedValue 9
         }
 
-        It -Name 'Returns the known status without a hash and warns when the image download fails' -Test {
+        It -Name 'Returns the known status without a hash and redacts query secrets when the image download fails' -Test {
             $config = New-BridgeConfiguration
-            Mock -CommandName Get-BridgeImageBuffer -MockWith { throw "Connection timeout" }
-            Mock -CommandName Write-BridgeLog -MockWith { }
+            $loggedMessages = [System.Collections.Generic.List[string]]::new()
+            Mock -CommandName Get-BridgeImageBuffer -MockWith {
+                throw 'Redirect refused for https://www.topvision.gr/dioriga/schedule.php?token=secret999#frag'
+            }
+            Mock -CommandName Write-BridgeLog -MockWith {
+                param($Message)
+                $loggedMessages.Add([string]$Message)
+            }
             $obj = Get-BridgeStatusObject -Location 'isthmia' -Status $config.Statuses.ClosedWithSchedule `
-                -Timestamp '2025-04-10T13:00:00Z' -ImageSrc 'schedule.php' -Configuration $config
+                -Timestamp '2025-04-10T13:00:00Z' -ImageSrc 'schedule.php?token=secret999#frag' -Configuration $config
             $obj.GefyraStatus | Should -Be -ExpectedValue $config.Statuses.ClosedWithSchedule
             $obj.ImageHash | Should -BeNullOrEmpty
             Should -Invoke -CommandName Write-BridgeLog -Times 1 -ParameterFilter { $Stage -eq 'Σφάλμα' -and $Level -eq 'Warning' }
+            ($loggedMessages -join "`n") | Should -Match -RegularExpression 'https://www\.topvision\.gr/dioriga/schedule\.php'
+            ($loggedMessages -join "`n") | Should -Not -Match -RegularExpression 'token=secret999|#frag'
         }
 
         It -Name 'Preserves null ImageHash fallback and emits a warning when both image download and error logging fail' -Test {
@@ -330,6 +338,8 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
         It -Name 'Redacts rejected image URLs in exceptions (<Case>)' -ForEach @(
             @{ Case = 'resolved untrusted URL'; ImageSrc = 'https://user:pass@evil.example/img.php?secret=hidden#frag'; ExpectedDisplay = 'https://evil.example/img.php' }
             @{ Case = 'non-hierarchical URI scheme with credentials'; ImageSrc = 'mailto:user:pass@evil.example?secret=hidden#frag'; ExpectedDisplay = 'mailto:evil.example' }
+            @{ Case = 'non-hierarchical URI with at-sign in query'; ImageSrc = 'mailto:foo?token=a@SECRET#frag'; ExpectedDisplay = 'mailto:foo' }
+            @{ Case = 'opaque scheme without host'; ImageSrc = 'custom:user:pass@evil.example/img.php?secret=hidden'; ExpectedDisplay = 'custom:<redacted>' }
             @{ Case = 'unparseable malformed URL'; ImageSrc = '//user:pass@[::1'; ExpectedDisplay = '<unparseable-uri>' }
         ) -Test {
             $err = $null
@@ -342,7 +352,8 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             $err | Should -Not -BeNullOrEmpty
             $err.Exception.Message | Should -Match -RegularExpression ([regex]::Escape($ExpectedDisplay))
             $err.TargetObject | Should -BeExactly -ExpectedValue $ExpectedDisplay
-            $err.Exception.Message | Should -Not -Match -RegularExpression 'user:pass|secret=hidden|#frag'
+            $err.Exception.Message | Should -Not -Match -RegularExpression 'user:pass|secret=hidden|a@SECRET|#frag'
+            Get-BridgeSanitizedDisplayUrl -Url '   ' -BaseUrl $script:Config.Urls.BaseImage | Should -BeExactly -ExpectedValue '<unparseable-uri>'
         }
     }
 }

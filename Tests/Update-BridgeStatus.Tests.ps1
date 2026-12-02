@@ -463,13 +463,20 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
 <div class="panel panel-primary"><div class="panel-heading"><h3>Γέφυρα Ισθμίας</h3></div><div class="panel-body"><img src="image-bridge-open-no-schedule.php?1" /><img src="info.php?1" /></div></div>
 <div class="panel panel-primary"><div class="panel-heading"><h3>Γέφυρα Ποσειδωνίας</h3></div><div class="panel-body"><img src="image-bridge-open-no-schedule.php?2" /><img src="info.php?2" /></div></div>
 '@
-                $ready = [System.Threading.CountdownEvent]::new(2)
+                $firstInCritical = [System.Threading.ManualResetEventSlim]::new($false)
+                $secondCompeting = [System.Threading.ManualResetEventSlim]::new($false)
+                $sync = [hashtable]::Synchronized(@{
+                    Active        = 0
+                    MaxConcurrent = 0
+                    FirstWaitOk   = $false
+                    SecondWaitOk  = $false
+                })
                 $pushoverSent = [System.Collections.Concurrent.ConcurrentBag[string]]::new()
                 $errors = [System.Collections.Concurrent.ConcurrentBag[string]]::new()
 
                 $workerScript = {
-                    param($Manifest, $Snap, $WorkerLogDir, $HtmlPayload, $ReadyEvent, $SentBag, $ErrorBag)
-                    $null = $HtmlPayload, $ReadyEvent, $SentBag
+                    param($Manifest, $Snap, $WorkerLogDir, $HtmlPayload, $WorkerRole, $FirstEvent, $SecondEvent, $SyncState, $SentBag, $ErrorBag)
+                    $null = $HtmlPayload, $WorkerRole, $FirstEvent, $SecondEvent, $SyncState, $SentBag
                     try {
                         Import-Module -Name $Manifest -Force
                         $mod = Get-Module -Name 'BridgeWatcher'
@@ -477,9 +484,30 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
                             [CmdletBinding()]
                             param([string]$Uri, [int]$TimeoutSec, [switch]$UseBasicParsing, [string]$Method)
                             $null = $Uri, $TimeoutSec, $UseBasicParsing, $Method
-                            $ReadyEvent.Signal() | Out-Null
-                            $null = $ReadyEvent.Wait(500)
-                            return [PSCustomObject]@{ Content = $HtmlPayload }
+                            [System.Threading.Monitor]::Enter($SyncState.SyncRoot)
+                            try {
+                                $SyncState.Active++
+                                if ($SyncState.Active -gt $SyncState.MaxConcurrent) {
+                                    $SyncState.MaxConcurrent = $SyncState.Active
+                                }
+                            } finally {
+                                [System.Threading.Monitor]::Exit($SyncState.SyncRoot)
+                            }
+                            try {
+                                if ($WorkerRole -eq 1) {
+                                    $FirstEvent.Set()
+                                    $SyncState.FirstWaitOk = $SecondEvent.Wait(15000)
+                                    Start-Sleep -Milliseconds 150
+                                }
+                                return [PSCustomObject]@{ Content = $HtmlPayload }
+                            } finally {
+                                [System.Threading.Monitor]::Enter($SyncState.SyncRoot)
+                                try {
+                                    $SyncState.Active--
+                                } finally {
+                                    [System.Threading.Monitor]::Exit($SyncState.SyncRoot)
+                                }
+                            }
                         }.GetNewClosure()
                         $restStub = {
                             [CmdletBinding()]
@@ -495,17 +523,24 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
                         } $webStub $restStub
 
                         $cfg = New-BridgeConfiguration -LogDirectory $WorkerLogDir
+                        if ($WorkerRole -eq 2) {
+                            $SyncState.SecondWaitOk = $FirstEvent.Wait(15000)
+                            $SecondEvent.Set()
+                        }
                         $null = Update-BridgeStatus -OutputFile $Snap -ApiKey 'a' -PoUserKey 'u' -PoApiKey 'k' -Configuration $cfg -WarningAction SilentlyContinue
                     } catch {
                         $ErrorBag.Add($_.Exception.Message)
+                    } finally {
+                        if ($WorkerRole -eq 1) { $FirstEvent.Set() }
+                        if ($WorkerRole -eq 2) { $SecondEvent.Set() }
                     }
                 }
 
                 $ps1 = [powershell]::Create()
                 $ps2 = [powershell]::Create()
                 try {
-                    $null = $ps1.AddScript($workerScript).AddArgument($manifestPath).AddArgument($snapshotPath).AddArgument($logDir1).AddArgument($openHtml).AddArgument($ready).AddArgument($pushoverSent).AddArgument($errors)
-                    $null = $ps2.AddScript($workerScript).AddArgument($manifestPath).AddArgument($snapshotPath).AddArgument($logDir2).AddArgument($openHtml).AddArgument($ready).AddArgument($pushoverSent).AddArgument($errors)
+                    $null = $ps1.AddScript($workerScript).AddArgument($manifestPath).AddArgument($snapshotPath).AddArgument($logDir1).AddArgument($openHtml).AddArgument(1).AddArgument($firstInCritical).AddArgument($secondCompeting).AddArgument($sync).AddArgument($pushoverSent).AddArgument($errors)
+                    $null = $ps2.AddScript($workerScript).AddArgument($manifestPath).AddArgument($snapshotPath).AddArgument($logDir2).AddArgument($openHtml).AddArgument(2).AddArgument($firstInCritical).AddArgument($secondCompeting).AddArgument($sync).AddArgument($pushoverSent).AddArgument($errors)
                     $h1 = $ps1.BeginInvoke()
                     $h2 = $ps2.BeginInvoke()
                     $null = $ps1.EndInvoke($h1)
@@ -513,9 +548,13 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
                 } finally {
                     $ps1.Dispose()
                     $ps2.Dispose()
-                    $ready.Dispose()
+                    $firstInCritical.Dispose()
+                    $secondCompeting.Dispose()
                 }
 
+                $sync.FirstWaitOk | Should -BeTrue
+                $sync.SecondWaitOk | Should -BeTrue
+                $sync.MaxConcurrent | Should -Be -ExpectedValue 1
                 $pushoverSent.Count | Should -Be -ExpectedValue $ExpectedAlerts
                 $errors.Count | Should -Be -ExpectedValue 0 -Because "concurrent pollers threw: $($errors -join '; ')"
             }
