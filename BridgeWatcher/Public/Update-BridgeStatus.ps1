@@ -206,78 +206,96 @@ function Update-BridgeStatus {
     begin {
     }
     process {
-        $writeBridgeLogSplat = @{
-            Stage   = $Configuration.LoggingConfig.InfoStage
-            Message = 'Starting comparison...'
-            Level   = $Configuration.LoggingConfig.VerboseLevel
+        $resolvedSnapshot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputFile)
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $hashHex = ([System.BitConverter]::ToString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($resolvedSnapshot.ToLowerInvariant()))) -replace '-')
+        } finally {
+            $sha256.Dispose()
         }
-        Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
-        $previousState = @()
-        if (Test-Path -LiteralPath $OutputFile) {
-            $getDiorigaPreviousStatusSplat = @{
-                InputFile     = $OutputFile
-                Configuration = $Configuration
+        $snapshotMutex = [System.Threading.Mutex]::new($false, "BridgeWatcherSnapshot_$hashHex")
+        $lockAcquired = $false
+        try {
+            [ValidateSet($true)][bool]$waitSucceeded = $snapshotMutex.WaitOne([TimeSpan]::FromSeconds(60))
+            $lockAcquired = $waitSucceeded
+            $writeBridgeLogSplat = @{
+                Stage   = $Configuration.LoggingConfig.InfoStage
+                Message = 'Starting comparison...'
+                Level   = $Configuration.LoggingConfig.VerboseLevel
             }
-            $previousState = Get-BridgePreviousStatus @getDiorigaPreviousStatusSplat
-        }
-        $currentState = Get-BridgeStatus -Configuration $Configuration
-
-        $snapshotCurrent = $currentState
-        if ($PSCmdlet.ShouldProcess("BridgeWatcher", "Update status and send notifications")) {
-            $deferredOpenings = @{}
-            $invokeSplat = @{
-                PreviousState    = $previousState
-                CurrentState     = $currentState
-                Configuration    = $Configuration
-                DeferredOpenings = $deferredOpenings
-            }
-            $diffEvents = Invoke-BridgeStatusComparison @invokeSplat
-            if ($deferredOpenings.Count -gt 0) {
-                $snapshotCurrent = @(Resolve-BridgeDeferredSnapshot -CurrentState $currentState -DeferredOpenings $deferredOpenings)
-            }
-            $notifiedBridgeNames = [System.Collections.Generic.List[string]]::new()
-            $notificationFailures = @()
-            foreach ($diffEvent in $diffEvents) {
-                $deliverySplat = @{
-                    DiffEvent     = $diffEvent
-                    ApiKey        = $ApiKey
-                    PoUserKey     = $PoUserKey
-                    PoApiKey      = $PoApiKey
+            Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Update start log write failed'
+            $previousState = @()
+            if (Test-Path -LiteralPath $OutputFile) {
+                $getDiorigaPreviousStatusSplat = @{
+                    InputFile     = $OutputFile
                     Configuration = $Configuration
                 }
-                try {
-                    Invoke-BridgeDiffEventDelivery @deliverySplat
-                } catch {
-                    $notificationFailures += $_
-                    continue
+                $previousState = Get-BridgePreviousStatus @getDiorigaPreviousStatusSplat
+            }
+            $currentState = Get-BridgeStatus -Configuration $Configuration
+
+            $snapshotCurrent = $currentState
+            if ($PSCmdlet.ShouldProcess("BridgeWatcher", "Update status and send notifications")) {
+                $deferredOpenings = @{}
+                $invokeSplat = @{
+                    PreviousState    = $previousState
+                    CurrentState     = $currentState
+                    Configuration    = $Configuration
+                    DeferredOpenings = $deferredOpenings
+                }
+                $diffEvents = Invoke-BridgeStatusComparison @invokeSplat
+                if ($deferredOpenings.Count -gt 0) {
+                    $snapshotCurrent = @(Resolve-BridgeDeferredSnapshot -CurrentState $currentState -DeferredOpenings $deferredOpenings)
+                }
+                $notifiedBridgeNames = [System.Collections.Generic.List[string]]::new()
+                $notificationFailures = @()
+                foreach ($diffEvent in $diffEvents) {
+                    $deliverySplat = @{
+                        DiffEvent     = $diffEvent
+                        ApiKey        = $ApiKey
+                        PoUserKey     = $PoUserKey
+                        PoApiKey      = $PoApiKey
+                        Configuration = $Configuration
+                    }
+                    try {
+                        Invoke-BridgeDiffEventDelivery @deliverySplat
+                    } catch {
+                        $notificationFailures += $_
+                        continue
+                    }
+
+                    $eventBridgeNames = [string[]]@($diffEvent.StateInfo | ForEach-Object -Process { [string]$_.GefyraName })
+                    $notifiedBridgeNames.AddRange($eventBridgeNames)
+                    $snapshotSplat = @{
+                        PreviousState       = $previousState
+                        CurrentState        = $snapshotCurrent
+                        DiffEvents          = @($diffEvents)
+                        NotifiedBridgeNames = $notifiedBridgeNames.ToArray()
+                    }
+                    $checkpointState = @(Resolve-BridgeAlertSnapshot @snapshotSplat)
+                    $checkpointResult = Export-BridgeStatusJson -Data $checkpointState -Path $OutputFile -Configuration $Configuration
+                    Assert-BridgeSnapshotExport -ExportResult $checkpointResult -OutputFile $OutputFile -Cmdlet $PSCmdlet
+                }
+                if ($notificationFailures.Count -gt 0) {
+                    $PSCmdlet.ThrowTerminatingError($notificationFailures[0])
                 }
 
-                $eventBridgeNames = [string[]]@($diffEvent.StateInfo | ForEach-Object -Process { [string]$_.GefyraName })
-                $notifiedBridgeNames.AddRange($eventBridgeNames)
-                $snapshotSplat = @{
-                    PreviousState       = $previousState
-                    CurrentState        = $snapshotCurrent
-                    DiffEvents          = @($diffEvents)
-                    NotifiedBridgeNames = $notifiedBridgeNames.ToArray()
+                $exportBridgeStatusJsonSplat = @{
+                    Data          = $snapshotCurrent
+                    Path          = $OutputFile
+                    Configuration = $Configuration
                 }
-                $checkpointState = @(Resolve-BridgeAlertSnapshot @snapshotSplat)
-                $checkpointResult = Export-BridgeStatusJson -Data $checkpointState -Path $OutputFile -Configuration $Configuration
-                Assert-BridgeSnapshotExport -ExportResult $checkpointResult -OutputFile $OutputFile -Cmdlet $PSCmdlet
+                $exportResult = Export-BridgeStatusJson @exportBridgeStatusJsonSplat
+                Assert-BridgeSnapshotExport -ExportResult $exportResult -OutputFile $OutputFile -Cmdlet $PSCmdlet
+                $writeBridgeLogSplat.Message = 'Finished comparison and saved snapshot.'
+                Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Update completion log write failed'
             }
-            if ($notificationFailures.Count -gt 0) {
-                $PSCmdlet.ThrowTerminatingError($notificationFailures[0])
+            return $snapshotCurrent
+        } finally {
+            if ($lockAcquired) {
+                $snapshotMutex.ReleaseMutex()
             }
-
-            $exportBridgeStatusJsonSplat = @{
-                Data          = $snapshotCurrent
-                Path          = $OutputFile
-                Configuration = $Configuration
-            }
-            $exportResult = Export-BridgeStatusJson @exportBridgeStatusJsonSplat
-            Assert-BridgeSnapshotExport -ExportResult $exportResult -OutputFile $OutputFile -Cmdlet $PSCmdlet
-            $writeBridgeLogSplat.Message = 'Finished comparison and saved snapshot.'
-            Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Update completion log write failed'
+            $snapshotMutex.Dispose()
         }
-        return $snapshotCurrent
     }
 }

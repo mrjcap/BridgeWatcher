@@ -18,7 +18,8 @@ function Get-BridgeExportJsonDepth {
     )
     $configJsonDepthProp = $Configuration.Defaults.PSObject.Properties['JsonDepth']
     $configJsonDepth = if ($null -ne $configJsonDepthProp) { $configJsonDepthProp.Value } else { 0 }
-    return (@($JsonDepth, $configJsonDepth, 10) | Where-Object -FilterScript { $_ -gt 0 } | Select-Object -First 1)
+    $resolved = @($JsonDepth, $configJsonDepth, 10) | Where-Object -FilterScript { $_ -gt 0 } | Select-Object -First 1
+    return [Math]::Max(2, [int]$resolved)
 }
 
 <#
@@ -40,14 +41,25 @@ function Write-BridgeAtomicJson {
         [Parameter()][AllowNull()][object]$JsonContent
     )
     $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    if ([System.IO.Directory]::Exists($destination)) {
+        throw [System.IO.IOException]::new("Snapshot destination '$Path' is an existing directory.")
+    }
     $tmpPath = "$destination.$([guid]::NewGuid().ToString('N')).tmp"
+    $backupPath = "$destination.$([guid]::NewGuid().ToString('N')).bak"
     try {
         Set-Content -LiteralPath $tmpPath -Value $JsonContent -Encoding UTF8 -Force -ErrorAction Stop
-        Move-Item -LiteralPath $tmpPath -Destination $destination -Force -ErrorAction Stop
+        if ([System.IO.File]::Exists($destination)) {
+            [System.IO.File]::Replace($tmpPath, $destination, $backupPath)
+        } else {
+            Move-Item -LiteralPath $tmpPath -Destination $destination -Force -ErrorAction Stop
+        }
     }
     finally {
         if (Test-Path -LiteralPath $tmpPath) {
             Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+        if ([System.IO.File]::Exists($backupPath)) {
+            Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
         }
     }
 }

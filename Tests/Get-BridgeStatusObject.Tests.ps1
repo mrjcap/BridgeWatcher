@@ -7,6 +7,97 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
         . "$PSScriptRoot/../BridgeWatcher/Private/Write-BridgeLog.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Private/Get-BridgeStatusObject.ps1"
         $script:Config = New-BridgeConfiguration
+
+        <#
+        .SYNOPSIS
+        Starts a single-response loopback HTTP server on an ephemeral port.
+        .DESCRIPTION
+        Binds an HttpListener on 127.0.0.1 and serves one configured response in a background runspace.
+        .PARAMETER StatusCode
+        HTTP status code to return.
+        .PARAMETER BodyBytes
+        Raw body bytes to write to the response stream.
+        .PARAMETER ContentType
+        Optional HTTP Content-Type header.
+        .PARAMETER RedirectLocation
+        Optional HTTP Location header for 3xx responses.
+        #>
+        function script:Start-OneShotImageServer {
+            [CmdletBinding()]
+            [OutputType([PSCustomObject])]
+            param(
+                [Parameter(Mandatory)][int]$StatusCode,
+                [Parameter()][byte[]]$BodyBytes = [byte[]]@(),
+                [Parameter()][string]$ContentType = 'application/octet-stream',
+                [Parameter()][string]$RedirectLocation = ''
+            )
+
+            $tcp = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $tcp.Start()
+            try {
+                $port = ([System.Net.IPEndPoint]$tcp.LocalEndpoint).Port
+            } finally {
+                $tcp.Stop()
+            }
+
+            $listener = [System.Net.HttpListener]::new()
+            $listener.Prefixes.Add("http://127.0.0.1:$port/")
+            $listener.Start()
+            $ps = [powershell]::Create()
+            $null = $ps.AddScript({
+                param($ListenerObj, $Code, $Bytes, $Type, $Location)
+                try {
+                    $ctx = $ListenerObj.GetContext()
+                    $resp = $ctx.Response
+                    $resp.StatusCode = $Code
+                    if (-not [string]::IsNullOrEmpty($Location)) { $resp.Headers.Add('Location', $Location) }
+                    if (-not [string]::IsNullOrEmpty($Type)) { $resp.ContentType = $Type }
+                    if ($null -ne $Bytes -and $Bytes.Length -gt 0) {
+                        $resp.ContentLength64 = $Bytes.Length
+                        $resp.OutputStream.Write($Bytes, 0, $Bytes.Length)
+                    }
+                    $resp.OutputStream.Close()
+                } catch {
+                    $null = $_
+                }
+            }).AddArgument($listener).AddArgument($StatusCode).AddArgument($BodyBytes).AddArgument($ContentType).AddArgument($RedirectLocation)
+
+            return [PSCustomObject]@{
+                Listener   = $listener
+                PowerShell = $ps
+                Handle     = $ps.BeginInvoke()
+                Url        = "http://127.0.0.1:$port/image.php"
+            }
+        }
+
+        <#
+        .SYNOPSIS
+        Stops and disposes a single-response loopback HTTP server.
+        .DESCRIPTION
+        Closes the HttpListener, finishes the background runspace, and disposes resources.
+        .PARAMETER Server
+        Server object returned by Start-OneShotImageServer.
+        #>
+        function script:Stop-OneShotImageServer {
+            [CmdletBinding()]
+            [OutputType([void])]
+            param([Parameter(Mandatory)][PSCustomObject]$Server)
+
+            try {
+                if ($Server.Listener.IsListening) { $Server.Listener.Stop() }
+                $Server.Listener.Close()
+            } catch {
+                $null = $_
+            }
+            try {
+                if (-not $Server.Handle.IsCompleted) { $null = $Server.Handle.AsyncWaitHandle.WaitOne(2000) }
+                $Server.PowerShell.EndInvoke($Server.Handle) | Out-Null
+            } catch {
+                $null = $_
+            } finally {
+                $Server.PowerShell.Dispose()
+            }
+        }
     }
 
     It -Name 'Δημιουργεί valid object για Ποσειδωνία' -Test {
@@ -206,6 +297,40 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             (Get-BridgeCachedImageBytes -Url $upperHostUrl)[0] | Should -Be -ExpectedValue 5
             Get-BridgeImageCacheKey -Url 'relative/Schedule.php' | Should -Be -ExpectedValue 'relative/Schedule.php'
             Should -Invoke -CommandName Get-BridgeImageBuffer -Times 6 -Exactly -Scope It
+        }
+
+        It -Name 'Refuses HTTP redirects when downloading bridge images' -Test {
+            $server = Start-OneShotImageServer -StatusCode 302 -RedirectLocation 'https://127.0.0.1/redirected.png'
+            try {
+                { Get-BridgeImageBuffer -Url $server.Url -TimeoutSec 5 } | Should -Throw
+            } finally {
+                Stop-OneShotImageServer -Server $server
+            }
+        }
+
+        It -Name 'Preserves raw binary image bytes when server responds with text/plain; charset=iso-8859-1' -Test {
+            $pngHeader = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+            $server = Start-OneShotImageServer -StatusCode 200 -BodyBytes $pngHeader -ContentType 'text/plain; charset=iso-8859-1'
+            try {
+                $downloaded = Get-BridgeImageBuffer -Url $server.Url -TimeoutSec 5
+                $downloaded.Length | Should -Be -ExpectedValue 8
+                $downloaded[0] | Should -Be -ExpectedValue 0x89
+            } finally {
+                Stop-OneShotImageServer -Server $server
+            }
+        }
+
+        It -Name 'Strips userinfo, query strings, and fragments from rejected image URLs in exceptions' -Test {
+            $err = $null
+            try {
+                Get-BridgeStatusObject -Configuration $script:Config -Location 'isthmia' -Status 'Ανοιχτή' -Timestamp '2025-04-10T13:00:00Z' -ImageSrc 'https://user:pass@evil.example/img.php?secret=hidden#frag'
+            } catch {
+                $err = $_
+            }
+
+            $err | Should -Not -BeNullOrEmpty
+            $err.Exception.Message | Should -Match -RegularExpression 'https://evil\.example/img\.php'
+            $err.Exception.Message | Should -Not -Match -RegularExpression 'user:pass|secret=hidden|#frag'
         }
     }
 }

@@ -45,14 +45,14 @@ function Resolve-BridgeLocationStatus {
                     Message = "Λείπει η εικόνα info.php για $Location ($status). Η γέφυρα θα θεωρηθεί Ανοιχτή, αλλά ενδέχεται να υπάρχει σφάλμα."
                     Level   = 'Warning'
                 }
-                Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+                Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Missing info image log write failed'
             }
             $writeBridgeLogSplat = @{
                 Stage   = 'Ανάλυση'
                 Message = "✅ Εντοπίστηκε: Γέφυρα: $Location Κατάσταση: $status"
                 Level   = 'Debug'
             }
-            Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+            Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Bridge detection log write failed'
             $newBridgeStatusObjectSplat = @{
                 Location      = $Location
                 Status        = $status
@@ -126,7 +126,7 @@ function Get-BridgeStatusFromHtml {
             Message = "➤ Επεξεργασία: $location"
             Level   = 'Debug'
         }
-        Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Location processing log write failed'
         $getBridgeImagesSplat = @{
             HtmlContent   = $Html
             Location      = $location
@@ -139,7 +139,7 @@ function Get-BridgeStatusFromHtml {
                 Message = "❌ Δεν εντοπίστηκαν εικόνες για $location"
                 Level   = 'Warning'
             }
-            Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+            Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Missing bridge images log write failed'
             $errorRecord = [System.Management.Automation.ErrorRecord]::new(
                 ([System.Exception]::new("Δεν βρέθηκαν εικόνες για το $location.")),
                 'BridgeImagesNotFound',
@@ -154,14 +154,14 @@ function Get-BridgeStatusFromHtml {
             Message = '✔ Εικόνες:'
             Level   = 'Debug'
         }
-        Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
-        $imageList = ($bridgeImages | ForEach-Object -Process { "  • $($_.src)" }) -join "`n"
+        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Bridge image list header log write failed'
+        $imageList = ($bridgeImages | ForEach-Object -Process { "  • $(($_.src -replace '^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@', '$1') -replace '[?#].*$', '')" }) -join "`n"
         $writeBridgeLogSplat = @{
             Stage   = 'Ανάλυση'
             Message = $imageList
             Level   = 'Debug'
         }
-        Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Bridge image list log write failed'
         $resolveLocationSplat = @{
             Location       = $location
             BridgeImages   = @($bridgeImages)
@@ -179,7 +179,7 @@ function Get-BridgeStatusFromHtml {
                 Message = "❌ Δεν βρέθηκε έγκυρη εικόνα κατάστασης για $location"
                 Level   = 'Warning'
             }
-            Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+            Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Invalid bridge status pattern log write failed'
             $errorRecord = [System.Management.Automation.ErrorRecord]::new(
                 ([System.Exception]::new("Δεν βρέθηκε έγκυρη εικόνα κατάστασης για το $location.")),
                 'BridgeStatusPatternNotFound',

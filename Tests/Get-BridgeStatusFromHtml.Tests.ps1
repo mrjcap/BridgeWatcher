@@ -142,6 +142,36 @@ Describe -Name 'Get-BridgeStatusFromHtml' -Fixture {
             } -Times 2 -Scope It
         }
 
+        It -Name 'Strips userinfo, query strings, and fragments from logged image URLs' -Test {
+            $loggedMessages = [System.Collections.Generic.List[string]]::new()
+            Mock -CommandName Write-BridgeLog -MockWith {
+                param($Message)
+                $loggedMessages.Add([string]$Message)
+            }
+            $html = @'
+<div class="panel panel-primary"><h4>ΠΟΣΕΙΔΩΝΙΑ</h4><img src="https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?token=secret123#frag"><img src="info.php?secret=456"></div>
+<div class="panel panel-primary"><h4>ΙΣΘΜΙΑ</h4><img src="image-bridge-open-no-schedule.php?secret=789#top"><img src="info.php?secret=000"></div>
+'@
+            $result = Get-BridgeStatusFromHtml -Html $html -Timestamp '2025-04-18T08:00:00' -Configuration $script:Config
+
+            $result.Count | Should -Be -ExpectedValue 2
+            $joined = $loggedMessages -join "`n"
+            $joined | Should -Not -Match -RegularExpression 'secret123|secret=456|secret=789|#frag|#top'
+        }
+
+        It -Name 'Continues parsing and warns when diagnostic log writes fail' -Test {
+            Mock -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Daily log locked') }
+            Mock -CommandName Write-Warning -MockWith {}
+            $html = @'
+<div class="panel panel-primary"><h4>ΠΟΣΕΙΔΩΝΙΑ</h4><img src="image-bridge-open-no-schedule.php?1"><img src="info.php?1"></div>
+<div class="panel panel-primary"><h4>ΙΣΘΜΙΑ</h4><img src="image-bridge-open-no-schedule.php?2"><img src="info.php?2"></div>
+'@
+            $result = Get-BridgeStatusFromHtml -Html $html -Timestamp '2025-04-18T08:00:00' -Configuration $script:Config
+
+            $result.Count | Should -Be -ExpectedValue 2
+            Should -Invoke -CommandName Write-Warning -Scope It -ParameterFilter { $Message -like '*Daily log locked*' }
+        }
+
     }
 
 }

@@ -422,6 +422,92 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
                 $pushoverCalls.Count | Should -Be -ExpectedValue 2
                 Should -Invoke -CommandName Invoke-RestMethod -Times 3 -Exactly -Scope It
             }
+
+            It -Name 'Serializes concurrent Update-BridgeStatus pollers sharing one snapshot so opening alerts send once' -Test {
+                $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+                $logDir1 = Join-Path -Path $caseDir -ChildPath 'logs-w1'
+                $logDir2 = Join-Path -Path $caseDir -ChildPath 'logs-w2'
+                $null = New-Item -ItemType Directory -Path $logDir1 -Force
+                $null = New-Item -ItemType Directory -Path $logDir2 -Force
+                $snapshotPath = Join-Path -Path $caseDir -ChildPath 'shared-status.json'
+                $manifestPath = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../BridgeWatcher/BridgeWatcher.psd1')).ProviderPath
+
+                $previousJson = ConvertTo-Json -InputObject @(
+                    [PSCustomObject]@{
+                        GefyraName   = 'Ισθμία'
+                        GefyraStatus = $script:Config.Statuses.ClosedForMaintenance
+                        ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-close-for-maintenance.php?1'
+                        ImageHash    = $null
+                    }
+                    [PSCustomObject]@{
+                        GefyraName   = 'Ποσειδωνία'
+                        GefyraStatus = $script:Config.Statuses.Open
+                        ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?1'
+                        ImageHash    = $null
+                    }
+                ) -Depth 5 -Compress
+                Set-Content -LiteralPath $snapshotPath -Value $previousJson -Encoding utf8
+
+                $openHtml = @'
+<div class="panel panel-primary"><div class="panel-heading"><h3>Γέφυρα Ισθμίας</h3></div><div class="panel-body"><img src="image-bridge-open-no-schedule.php?1" /><img src="info.php?1" /></div></div>
+<div class="panel panel-primary"><div class="panel-heading"><h3>Γέφυρα Ποσειδωνίας</h3></div><div class="panel-body"><img src="image-bridge-open-no-schedule.php?2" /><img src="info.php?2" /></div></div>
+'@
+                $ready = [System.Threading.CountdownEvent]::new(2)
+                $pushoverSent = [System.Collections.Concurrent.ConcurrentBag[string]]::new()
+                $errors = [System.Collections.Concurrent.ConcurrentBag[string]]::new()
+
+                $workerScript = {
+                    param($Manifest, $Snap, $WorkerLogDir, $HtmlPayload, $ReadyEvent, $SentBag, $ErrorBag)
+                    $null = $HtmlPayload, $ReadyEvent, $SentBag
+                    try {
+                        Import-Module -Name $Manifest -Force
+                        $mod = Get-Module -Name 'BridgeWatcher'
+                        $webStub = {
+                            [CmdletBinding()]
+                            param([string]$Uri, [int]$TimeoutSec, [switch]$UseBasicParsing, [string]$Method)
+                            $null = $Uri, $TimeoutSec, $UseBasicParsing, $Method
+                            $ReadyEvent.Signal() | Out-Null
+                            $null = $ReadyEvent.Wait(500)
+                            return [PSCustomObject]@{ Content = $HtmlPayload }
+                        }.GetNewClosure()
+                        $restStub = {
+                            [CmdletBinding()]
+                            param([string]$Uri, [string]$Method, [object]$Body, [int]$TimeoutSec)
+                            $null = $Uri, $Method, $Body, $TimeoutSec
+                            $SentBag.Add('opened')
+                            return [PSCustomObject]@{ status = 1 }
+                        }.GetNewClosure()
+                        & $mod {
+                            param($WebBlock, $RestBlock)
+                            Set-Item -Path 'Function:script:Invoke-WebRequest' -Value $WebBlock
+                            Set-Item -Path 'Function:script:Invoke-RestMethod' -Value $RestBlock
+                        } $webStub $restStub
+
+                        $cfg = New-BridgeConfiguration -LogDirectory $WorkerLogDir
+                        $null = Update-BridgeStatus -OutputFile $Snap -ApiKey 'a' -PoUserKey 'u' -PoApiKey 'k' -Configuration $cfg -WarningAction SilentlyContinue
+                    } catch {
+                        $ErrorBag.Add($_.Exception.Message)
+                    }
+                }
+
+                $ps1 = [powershell]::Create()
+                $ps2 = [powershell]::Create()
+                try {
+                    $null = $ps1.AddScript($workerScript).AddArgument($manifestPath).AddArgument($snapshotPath).AddArgument($logDir1).AddArgument($openHtml).AddArgument($ready).AddArgument($pushoverSent).AddArgument($errors)
+                    $null = $ps2.AddScript($workerScript).AddArgument($manifestPath).AddArgument($snapshotPath).AddArgument($logDir2).AddArgument($openHtml).AddArgument($ready).AddArgument($pushoverSent).AddArgument($errors)
+                    $h1 = $ps1.BeginInvoke()
+                    $h2 = $ps2.BeginInvoke()
+                    $null = $ps1.EndInvoke($h1)
+                    $null = $ps2.EndInvoke($h2)
+                } finally {
+                    $ps1.Dispose()
+                    $ps2.Dispose()
+                    $ready.Dispose()
+                }
+
+                $pushoverSent.Count | Should -Be -ExpectedValue 1
+                $errors.Count | Should -Be -ExpectedValue 0 -Because "concurrent pollers threw: $($errors -join '; ')"
+            }
         }
     }
 }

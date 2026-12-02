@@ -92,7 +92,17 @@ function Write-BridgeLog {
     $logPath = Join-Path @joinPathSplat
     $logLine = "[$timeStr] [$Stage] $Message"
 
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
     try {
+        $hashHex = ([System.BitConverter]::ToString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($logPath.ToLowerInvariant()))) -replace '-')
+    } finally {
+        $sha256.Dispose()
+    }
+    $mutex = [System.Threading.Mutex]::new($false, "BridgeWatcherLog_$hashHex")
+    $lockAcquired = $false
+    try {
+        [ValidateSet($true)][bool]$waitSucceeded = $mutex.WaitOne([TimeSpan]::FromSeconds(30))
+        $lockAcquired = $waitSucceeded
         if (-not (Test-Path -LiteralPath $logDir)) {
             $newItemSplat = @{
                 Path        = $logDir
@@ -117,6 +127,12 @@ function Write-BridgeLog {
     catch {
         Write-Warning -Message "Failed to write to log file '$logPath': $($_.Exception.Message)"
         $PSCmdlet.ThrowTerminatingError($_)
+    }
+    finally {
+        if ($lockAcquired) {
+            $mutex.ReleaseMutex()
+        }
+        $mutex.Dispose()
     }
 
     if ($isNewDailyLog) {

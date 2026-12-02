@@ -416,6 +416,59 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
             $result.ErrorCode | Should -BeExactly -ExpectedValue 'JSON_EXPORT_FAILURE'
             Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Disk full for log*' }
         }
+
+        It -Name 'Preserves the existing snapshot file when atomic replacement fails' -Test {
+            $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $caseDir -Force
+            $snapshotPath = Join-Path -Path $caseDir -ChildPath 'status.json'
+            Set-Content -LiteralPath $snapshotPath -Value '[{"GefyraName":"Ισθμία","GefyraStatus":"Ανοιχτή"}]' -Encoding utf8
+            Mock -CommandName Set-Content -MockWith {}
+            Mock -CommandName Write-BridgeLog -MockWith {}
+
+            $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Κλειστή' }) -Path $snapshotPath -Confirm:$false
+
+            $result.Success | Should -BeFalse
+            $result.ErrorCode | Should -BeExactly -ExpectedValue 'JSON_EXPORT_FAILURE'
+            Test-Path -LiteralPath $snapshotPath | Should -BeTrue
+            (Get-Content -LiteralPath $snapshotPath -Raw -Encoding utf8) | Should -Match -RegularExpression 'Ανοιχτή'
+        }
+
+        It -Name 'Rejects an existing directory path without dropping temporary files inside it' -Test {
+            $dirTarget = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $dirTarget -Force
+            Mock -CommandName Write-BridgeLog -MockWith {}
+
+            $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή' }) -Path $dirTarget -Confirm:$false
+
+            $result.Success | Should -BeFalse
+            $result.ErrorCode | Should -BeExactly -ExpectedValue 'JSON_EXPORT_FAILURE'
+            $result.ErrorMessage | Should -Match -RegularExpression 'existing directory'
+            @(Get-ChildItem -LiteralPath $dirTarget -Force).Count | Should -Be -ExpectedValue 0
+        }
+
+        It -Name 'Clamps JsonDepth 1 to preserve nested deferred Observation properties' -Test {
+            $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $caseDir -Force
+            $snapshotPath = Join-Path -Path $caseDir -ChildPath 'deferred.json'
+            Mock -CommandName Write-BridgeLog -MockWith {}
+
+            $payload = @(
+                [pscustomobject]@{
+                    GefyraName   = 'Ισθμία'
+                    GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+                    Observation  = [pscustomobject]@{
+                        Status             = $script:Config.Statuses.Open
+                        ReopeningConfirmed = $false
+                    }
+                }
+            )
+            $result = Export-BridgeStatusJson -Configuration $script:Config -Data $payload -Path $snapshotPath -JsonDepth 1 -Confirm:$false
+
+            $result.Success | Should -BeTrue
+            $saved = @(Get-Content -LiteralPath $snapshotPath -Raw -Encoding utf8 | ConvertFrom-Json)
+            $saved[0].Observation.ReopeningConfirmed | Should -BeFalse
+            $saved[0].Observation.Status | Should -Be -ExpectedValue $script:Config.Statuses.Open
+        }
     }
 
 }

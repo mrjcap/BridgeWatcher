@@ -257,6 +257,15 @@ Describe -Name 'Invoke-BridgeOCRRequest' -Fixture {
         Should -Invoke -CommandName Start-Sleep -Times 2 -Exactly -Scope It
     }
 
+    It -Name 'Rejects mutated plaintext HTTP OCRApi endpoints before dispatching credentials' -Test {
+        Mock -CommandName Invoke-RestMethod -MockWith { @{ responses = @(@{}) } }
+        $cfg = New-BridgeConfiguration
+        $cfg.Urls.OCRApi = 'http://vision.googleapis.com/v1/images:annotate'
+
+        { Invoke-BridgeOCRRequest -Configuration $cfg -ApiKey 'a' -RequestBody '{}' } | Should -Throw
+        Should -Invoke -CommandName Invoke-RestMethod -Times 0 -Exactly -Scope It
+    }
+
 }
 }
 

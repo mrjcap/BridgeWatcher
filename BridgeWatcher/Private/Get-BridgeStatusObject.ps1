@@ -102,16 +102,23 @@ function Save-BridgeImageCacheEntry {
 #>
 function Get-BridgeImageBuffer {
     [CmdletBinding()]
+    [OutputType([byte[]])]
     param(
         [string]$Url,
         [int]$TimeoutSec = 60
     )
-    $response = Invoke-WebRequest -Uri $Url -TimeoutSec $TimeoutSec -UseBasicParsing -ErrorAction Stop -Method Get
+    $response = Invoke-WebRequest -Uri $Url -TimeoutSec $TimeoutSec -UseBasicParsing -MaximumRedirection 0 -ErrorAction Stop -Method Get
     try {
-        if ($response.Content -is [byte[]]) {
-            return $response.Content
+        $rawStream = ($response.PSObject.Properties.Match('RawContentStream') | Select-Object -ExpandProperty Value -First 1) -as [System.IO.MemoryStream]
+        $rawBytes = [byte[]]@($rawStream | Where-Object -Property Length -GT -Value 0 | ForEach-Object -MemberName ToArray)
+        $content = @{
+            $false = $response.Content
+            $true  = $rawBytes
+        }[$rawBytes.Length -gt 0]
+        if ($content -is [byte[]]) {
+            return $content
         } else {
-            return [System.Text.Encoding]::UTF8.GetBytes($response.Content)
+            return [System.Text.Encoding]::UTF8.GetBytes($content)
         }
     } finally {
         if ($response -is [System.IDisposable]) {
@@ -191,7 +198,8 @@ function Resolve-BridgeTrustedImageUrl {
         [string]::IsNullOrEmpty($imageUriObj.UserInfo) -and
         (($imageUriObj.Host -replace '^www\.', '') -eq $baseHost)
     if (-not $isTrusted) {
-        $displayUrl = if ($resolved) { $imageUriObj.AbsoluteUri } else { $ImageSrc }
+        $rawDisplayUrl = if ($resolved) { $imageUriObj.AbsoluteUri } else { $ImageSrc }
+        $displayUrl = ($rawDisplayUrl -replace '^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@', '$1') -replace '[?#].*$', ''
         $Cmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(
             [System.Exception]::new("Untrusted or invalid image URI origin: $displayUrl"),
             'INVALID_IMAGE_HOST',

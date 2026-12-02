@@ -120,5 +120,14 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
         Should -Invoke -CommandName Invoke-RestMethod -Times 3 -Exactly -Scope It
         Should -Invoke -CommandName Start-Sleep -Times 2 -Exactly -Scope It
     }
+
+    It -Name 'Rejects mutated plaintext HTTP PushoverApi endpoints before dispatching credentials' -Test {
+        Mock -CommandName Invoke-RestMethod -MockWith { @{ status = 1 } }
+        $cfg = New-BridgeConfiguration
+        $cfg.Urls.PushoverApi = 'http://api.pushover.net/1/messages.json'
+
+        { Send-BridgePushoverRequest -Payload @{ message = 'test' } -Configuration $cfg } | Should -Throw
+        Should -Invoke -CommandName Invoke-RestMethod -Times 0 -Exactly -Scope It
+    }
 }
 }

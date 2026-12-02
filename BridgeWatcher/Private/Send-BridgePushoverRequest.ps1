@@ -30,7 +30,7 @@ function Send-BridgePushoverRequest {
     )
 
 
-    $pushoverApiUrl = $Configuration.Urls.PushoverApi
+    [ValidateScript({ ([uri]$_).Scheme -eq 'https' -and [string]::IsNullOrEmpty(([uri]$_).UserInfo) })][string]$pushoverApiUrl = $Configuration.Urls.PushoverApi
 
     $errorMessagePrefix = $Configuration.PushoverMessages.SendFailed
 

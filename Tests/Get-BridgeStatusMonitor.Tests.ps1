@@ -302,6 +302,69 @@ Describe -Name 'Get-BridgeStatusMonitor' -Fixture {
             $script:startupPolls | Should -Be -ExpectedValue 1
             Should -Invoke -CommandName Write-Warning -Times 2 -Exactly -Scope It -ParameterFilter { $Message -like '*Disk full on startup log*' }
         }
+
+        It -Name 'Keeps polling and writes snapshot when the daily log file path is unwritable' -Test {
+            $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+            $logDir = Join-Path -Path $caseDir -ChildPath 'logs'
+            $todayLog = Join-Path -Path $logDir -ChildPath ("BridgeWatcher-{0}.log" -f (Get-Date -Format 'yyyy-MM-dd'))
+            $null = New-Item -ItemType Directory -Path $todayLog -Force
+            $snapshotPath = Join-Path -Path $caseDir -ChildPath 'status.json'
+            $cfg = New-BridgeConfiguration -LogDirectory $logDir -MaxConsecutiveFailures 2 -DefaultIntervalSeconds 1
+
+            $healthyHtml = @'
+<div class="panel panel-primary"><div class="panel-heading"><h3>Γέφυρα Ισθμίας</h3></div><div class="panel-body"><img src="image-bridge-open-no-schedule.php?1" /><img src="info.php?1" /></div></div>
+<div class="panel panel-primary"><div class="panel-heading"><h3>Γέφυρα Ποσειδωνίας</h3></div><div class="panel-body"><img src="image-bridge-open-no-schedule.php?2" /><img src="info.php?2" /></div></div>
+'@
+            Mock -CommandName Start-Sleep -ModuleName 'BridgeWatcher' -MockWith {}
+            Mock -CommandName Invoke-WebRequest -ModuleName 'BridgeWatcher' -MockWith { [PSCustomObject]@{ Content = $healthyHtml } }
+            Mock -CommandName Invoke-RestMethod -ModuleName 'BridgeWatcher' -MockWith { [PSCustomObject]@{ status = 1 } }
+
+            $monitorParams = @{
+                Configuration   = $cfg
+                MaxIterations   = 2
+                IntervalSeconds = 1
+                OutputFile      = $snapshotPath
+                ApiKey          = 'a'
+                PoUserKey       = 'u'
+                PoApiKey        = 'k'
+            }
+            { BridgeWatcher\Get-BridgeStatusMonitor @monitorParams -WarningAction SilentlyContinue } | Should -Not -Throw
+            Should -Invoke -CommandName Invoke-WebRequest -ModuleName 'BridgeWatcher' -Times 2 -Exactly -Scope It
+            Test-Path -LiteralPath $snapshotPath | Should -BeTrue
+            @(Get-Content -LiteralPath $snapshotPath -Raw -Encoding utf8 | ConvertFrom-Json).Count | Should -Be -ExpectedValue 2
+        }
+
+        It -Name 'Halts with MONITOR_LOOP_FAILED when a custom Action emits non-terminating Write-Error on every iteration' -Test {
+            $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $caseDir -Force
+            $snapshotPath = Join-Path -Path $caseDir -ChildPath 'status.json'
+            $cfg = New-BridgeConfiguration -MaxConsecutiveFailures 2 -DefaultIntervalSeconds 1
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Write-BridgeLog -MockWith {}
+
+            $script:nonTermCount = 0
+            $err = $null
+            $prevEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                try {
+                    Get-BridgeStatusMonitor -Configuration $cfg -OutputFile $snapshotPath -MaxIterations 5 -IntervalSeconds 1 -Action {
+                        param($ActionParams)
+                        $null = $ActionParams
+                        $script:nonTermCount++
+                        Write-Error -Message "Simulated non-terminating failure $($script:nonTermCount)"
+                    }
+                } catch {
+                    $err = $_
+                }
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+
+            $err | Should -Not -BeNullOrEmpty
+            ($err.FullyQualifiedErrorId -split ',')[0] | Should -BeExactly -ExpectedValue 'MONITOR_LOOP_FAILED'
+            $script:nonTermCount | Should -Be -ExpectedValue 2
+        }
     }
 }
 

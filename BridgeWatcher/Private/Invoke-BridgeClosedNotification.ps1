@@ -272,7 +272,7 @@ function Invoke-BridgeClosedNotification {
                         Message = $logDetails
                         Level   = 'Debug'
                     }
-                    Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+                    Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Immediate closure log write failed'
                     $title   = "🚧 Η γέφυρα $($entry.GefyraName) είναι $statusText"
                     $message = "Η γέφυρα $($entry.GefyraName) είναι $statusText. Επιλέξτε άλλη διαδρομή."
                     Send-BridgeNotification @notification -Title $title -Message $message
@@ -289,7 +289,7 @@ function Invoke-BridgeClosedNotification {
                         Message = $logDetails
                         Level   = 'Debug'
                     }
-                    Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+                    Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Scheduled closure log write failed'
                     Invoke-BridgeScheduledClosureNotification -Entry $entry -EntryImageUrl $entryImageUrl -ApiKey $ApiKey -Notification $notification -OcrFailed ([ref]$ocrFailed)
                 }
                 default {
@@ -298,7 +298,7 @@ function Invoke-BridgeClosedNotification {
                         Message = "ℹ️ Αγνοείται ειδοποίηση για $($entry.GefyraName) με κατάσταση: $($entry.GefyraStatus)"
                         Level   = 'Debug'
                     }
-                    Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+                    Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Ignored closure status log write failed'
                 }
             }
         }

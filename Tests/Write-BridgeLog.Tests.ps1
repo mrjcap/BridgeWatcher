@@ -210,6 +210,54 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         Test-Path -LiteralPath $day1File | Should -BeTrue
         (Get-Content -LiteralPath $day1File -Raw) | Should -Match -RegularExpression '^\[23:59:59\] \[Ανάλυση\] midnight single read'
     }
+
+    It -Name 'Serializes concurrent Write-BridgeLog writers without losing entries or throwing sharing errors' -Test {
+        $concurrentDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $concurrentDir -Force
+        $manifestPath = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../BridgeWatcher/BridgeWatcher.psd1')).ProviderPath
+        $ready = [System.Threading.CountdownEvent]::new(3)
+        $errors = [System.Collections.Concurrent.ConcurrentBag[string]]::new()
+        $workerScript = {
+            param($Manifest, $LogDirPath, $WorkerId, $ReadyEvent, $ErrorBag)
+            Import-Module -Name $Manifest -Force
+            $cfg = New-BridgeConfiguration -LogDirectory $LogDirPath
+            $mod = Get-Module -Name 'BridgeWatcher'
+            $ReadyEvent.Signal() | Out-Null
+            $null = $ReadyEvent.Wait(5000)
+            for ($m = 1; $m -le 12; $m++) {
+                try {
+                    & $mod {
+                        param($StageName, $Msg, $ConfigObj)
+                        Write-BridgeLog -Stage $StageName -Message $Msg -Level 'Verbose' -Configuration $ConfigObj
+                    } 'Ανάλυση' "CONCURRENT-W$WorkerId-M$m" $cfg
+                } catch {
+                    $ErrorBag.Add("W$WorkerId-M$m`: $($_.Exception.Message)")
+                }
+            }
+        }
+
+        $workers = @()
+        $handles = @()
+        try {
+            for ($w = 1; $w -le 3; $w++) {
+                $ps = [powershell]::Create()
+                $null = $ps.AddScript($workerScript).AddArgument($manifestPath).AddArgument($concurrentDir).AddArgument($w).AddArgument($ready).AddArgument($errors)
+                $workers += $ps
+                $handles += $ps.BeginInvoke()
+            }
+            for ($i = 0; $i -lt $workers.Count; $i++) {
+                $null = $workers[$i].EndInvoke($handles[$i])
+            }
+        } finally {
+            foreach ($ps in $workers) { $ps.Dispose() }
+            $ready.Dispose()
+        }
+
+        $todayLog = Join-Path -Path $concurrentDir -ChildPath ("BridgeWatcher-{0}.log" -f (Get-Date -Format 'yyyy-MM-dd'))
+        $writtenMatches = @(Get-Content -LiteralPath $todayLog -Encoding utf8 | Where-Object -FilterScript { $_ -match 'CONCURRENT-W\d+-M\d+' })
+        $errors.Count | Should -Be -ExpectedValue 0 -Because "concurrent Write-BridgeLog failed: $($errors -join '; ')"
+        $writtenMatches.Count | Should -Be -ExpectedValue 36
+    }
 }
 
 

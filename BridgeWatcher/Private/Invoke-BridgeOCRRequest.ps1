@@ -34,7 +34,7 @@ function Invoke-BridgeOCRRequest {
         throw [System.ArgumentException]::new("Το RequestBody δεν είναι έγκυρο JSON.", "RequestBody")
     }
 
-    $url = $Configuration.Urls.OCRApi
+    [ValidateScript({ ([uri]$_).Scheme -eq 'https' -and [string]::IsNullOrEmpty(([uri]$_).UserInfo) })][string]$url = $Configuration.Urls.OCRApi
     $startMessage = $Configuration.OCRMessages.StartOCR
     $failedMessagePrefix = $Configuration.OCRMessages.OCRFailed
     $successMessage = $Configuration.ExportMessages.Success
@@ -58,7 +58,7 @@ function Invoke-BridgeOCRRequest {
             Stage   = $analysisStage
             Message = $startMessage
         }
-        Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'OCR start log write failed'
 
         $maxRetries = 3
         for ($i = 1; $i -le $maxRetries; $i++) {
