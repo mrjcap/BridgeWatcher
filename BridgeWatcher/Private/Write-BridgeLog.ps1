@@ -158,7 +158,6 @@ function Write-BridgeLog {
 
     $lockStream = $null
     try {
-        $lockStream = Wait-BridgePathLock -Prefix 'BridgeWatcherLog' -PathKey $logPath -TimeoutSeconds 30
         if (-not (Test-Path -LiteralPath $logDir)) {
             $newItemSplat = @{
                 Path        = $logDir
@@ -168,6 +167,7 @@ function Write-BridgeLog {
             }
             [void](New-Item @newItemSplat)
         }
+        $lockStream = Wait-BridgePathLock -Prefix 'BridgeWatcherLog' -PathKey $logPath -TimeoutSeconds 30
         $isNewDailyLog = -not (Test-Path -LiteralPath $logPath)
         $isLegacy = $null -ne $env:IsLegacyPowerShell
         $isLegacyPowerShell = if ($isLegacy) { $env:IsLegacyPowerShell -eq 'true' } else { $PSVersionTable.PSVersion.Major -lt 6 }

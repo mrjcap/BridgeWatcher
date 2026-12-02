@@ -329,6 +329,7 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
 
         It -Name 'Redacts rejected image URLs in exceptions (<Case>)' -ForEach @(
             @{ Case = 'resolved untrusted URL'; ImageSrc = 'https://user:pass@evil.example/img.php?secret=hidden#frag'; ExpectedDisplay = 'https://evil.example/img.php' }
+            @{ Case = 'non-hierarchical URI scheme with credentials'; ImageSrc = 'mailto:user:pass@evil.example?secret=hidden#frag'; ExpectedDisplay = 'mailto:evil.example' }
             @{ Case = 'unparseable malformed URL'; ImageSrc = '//user:pass@[::1'; ExpectedDisplay = '<unparseable-uri>' }
         ) -Test {
             $err = $null

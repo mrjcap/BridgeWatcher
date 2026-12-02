@@ -425,30 +425,39 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
                 Should -Invoke -CommandName Invoke-RestMethod -Times 3 -Exactly -Scope It
             }
 
-            It -Name 'Serializes concurrent Update-BridgeStatus pollers sharing one snapshot so opening alerts send once' -Test {
+            It -Name 'Serializes concurrent Update-BridgeStatus pollers sharing one snapshot (<Case>)' -ForEach @(
+                @{ Case = 'existing parent directory'; MissingParent = $false; ExpectedAlerts = 1 }
+                @{ Case = 'missing parent directory on cold start'; MissingParent = $true; ExpectedAlerts = 2 }
+            ) -Test {
                 $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
                 $logDir1 = Join-Path -Path $caseDir -ChildPath 'logs-w1'
                 $logDir2 = Join-Path -Path $caseDir -ChildPath 'logs-w2'
                 $null = New-Item -ItemType Directory -Path $logDir1 -Force
                 $null = New-Item -ItemType Directory -Path $logDir2 -Force
-                $snapshotPath = Join-Path -Path $caseDir -ChildPath 'shared-status.json'
+                $snapshotPath = if ($MissingParent) {
+                    Join-Path -Path (Join-Path -Path $caseDir -ChildPath 'init-parent') -ChildPath 'shared-status.json'
+                } else {
+                    Join-Path -Path $caseDir -ChildPath 'shared-status.json'
+                }
                 $manifestPath = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../BridgeWatcher/BridgeWatcher.psd1')).ProviderPath
 
-                $previousJson = ConvertTo-Json -InputObject @(
-                    [PSCustomObject]@{
-                        GefyraName   = 'Ισθμία'
-                        GefyraStatus = $script:Config.Statuses.ClosedForMaintenance
-                        ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-close-for-maintenance.php?1'
-                        ImageHash    = $null
-                    }
-                    [PSCustomObject]@{
-                        GefyraName   = 'Ποσειδωνία'
-                        GefyraStatus = $script:Config.Statuses.Open
-                        ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?1'
-                        ImageHash    = $null
-                    }
-                ) -Depth 5 -Compress
-                Set-Content -LiteralPath $snapshotPath -Value $previousJson -Encoding utf8
+                if (-not $MissingParent) {
+                    $previousJson = ConvertTo-Json -InputObject @(
+                        [PSCustomObject]@{
+                            GefyraName   = 'Ισθμία'
+                            GefyraStatus = $script:Config.Statuses.ClosedForMaintenance
+                            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-close-for-maintenance.php?1'
+                            ImageHash    = $null
+                        }
+                        [PSCustomObject]@{
+                            GefyraName   = 'Ποσειδωνία'
+                            GefyraStatus = $script:Config.Statuses.Open
+                            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?1'
+                            ImageHash    = $null
+                        }
+                    ) -Depth 5 -Compress
+                    Set-Content -LiteralPath $snapshotPath -Value $previousJson -Encoding utf8
+                }
 
                 $openHtml = @'
 <div class="panel panel-primary"><div class="panel-heading"><h3>Γέφυρα Ισθμίας</h3></div><div class="panel-body"><img src="image-bridge-open-no-schedule.php?1" /><img src="info.php?1" /></div></div>
@@ -507,7 +516,7 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
                     $ready.Dispose()
                 }
 
-                $pushoverSent.Count | Should -Be -ExpectedValue 1
+                $pushoverSent.Count | Should -Be -ExpectedValue $ExpectedAlerts
                 $errors.Count | Should -Be -ExpectedValue 0 -Because "concurrent pollers threw: $($errors -join '; ')"
             }
         }

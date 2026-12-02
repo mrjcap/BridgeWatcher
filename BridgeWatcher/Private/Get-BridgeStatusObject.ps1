@@ -199,7 +199,7 @@ function Resolve-BridgeTrustedImageUrl {
         (($imageUriObj.Host -replace '^www\.', '') -eq $baseHost)
     if (-not $isTrusted) {
         $displayUrl = if ($resolved) {
-            ($imageUriObj.AbsoluteUri -replace '^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@', '$1') -replace '[?#].*$', ''
+            ($imageUriObj.AbsoluteUri -replace '^([a-zA-Z][a-zA-Z0-9+.-]*:(?://)?)[^/@\s]+@', '$1') -replace '[?#].*$', ''
         } else {
             '<unparseable-uri>'
         }

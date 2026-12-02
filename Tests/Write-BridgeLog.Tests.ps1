@@ -259,6 +259,23 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         $writtenMatches.Count | Should -Be -ExpectedValue 36
     }
 
+    It -Name 'Keeps the same log lock identity when creating a missing log directory before releasing' -Test {
+        $freshLogDir = Join-Path -Path (Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))) -ChildPath 'created-on-demand'
+        $script:observedLockContention = $false
+        Mock -CommandName Add-Content -MockWith {
+            param([string[]]$LiteralPath)
+            $targetPath = $LiteralPath[0]
+            [System.IO.Directory]::Exists([System.IO.Path]::GetDirectoryName($targetPath)) | Should -BeTrue
+            { Wait-BridgePathLock -Prefix 'BridgeWatcherLog' -PathKey $targetPath -TimeoutSeconds 0.08 } | Should -Throw -ExceptionType ([System.TimeoutException])
+            $script:observedLockContention = $true
+        }
+
+        $cfg = New-BridgeConfiguration -LogDirectory $freshLogDir
+        Write-BridgeLog -Configuration $cfg -Stage 'Ανάλυση' -Message 'init lock test'
+
+        $script:observedLockContention | Should -BeTrue
+    }
+
     It -Name 'Retries Wait-BridgePathLock on contention, places locks beside existing targets, and falls back when parent is absent' -Test {
         $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $caseDir -Force

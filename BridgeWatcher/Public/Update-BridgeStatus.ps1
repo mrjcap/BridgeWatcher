@@ -210,6 +210,10 @@ function Update-BridgeStatus {
         $lockStream = $null
         try {
             if (-not $WhatIfPreference) {
+                $snapshotDir = [System.IO.Path]::GetDirectoryName($resolvedSnapshot)
+                if (-not [string]::IsNullOrEmpty($snapshotDir) -and -not [System.IO.Directory]::Exists($snapshotDir)) {
+                    $null = [System.IO.Directory]::CreateDirectory($snapshotDir)
+                }
                 $lockStream = Wait-BridgePathLock -Prefix 'BridgeWatcherSnapshot' -PathKey $resolvedSnapshot -TimeoutSeconds 60
             }
             $writeBridgeLogSplat = @{
