@@ -356,12 +356,14 @@
             ($Text -cmatch $script:unreleasedHeading) | Should -Be -ExpectedValue $Expected
         }
 
-        It -Name 'Keeps an Unreleased section at the top of CHANGELOG.md' -Test {
-            ($script:repoChangelog -cmatch $script:unreleasedHeading) | Should -BeTrue
-            $unreleasedIdx = $script:repoChangelog.IndexOf('## [Unreleased]')
-            $firstReleaseIdx = $script:repoChangelog.IndexOf('## [1.0.102]')
-            $unreleasedIdx | Should -BeGreaterThan -ExpectedValue -1
-            $firstReleaseIdx | Should -BeGreaterThan -ExpectedValue $unreleasedIdx
+        It -Name 'Keeps an Unreleased section at the top of CHANGELOG.md (<Case>)' -ForEach @(
+            @{ Case = 'repository'; Fixture = $null; Expected = $true }
+            @{ Case = 'misplaced exact heading'; Fixture = "## [Unreleased] notes`r`n## [1.0.102]`r`n## [Unreleased]"; Expected = $false }
+        ) -Test {
+            $content = if ($null -eq $Fixture) { $script:repoChangelog } else { $Fixture }
+            $heading = [regex]::Match($content, $script:unreleasedHeading)
+            $releaseIdx = $content.IndexOf('## [1.0.102]')
+            ($heading.Success -and $heading.Index -lt $releaseIdx) | Should -Be -ExpectedValue $Expected
         }
 
         It -Name 'Configures prepare-release.yml to promote Unreleased, bump manifest, regenerate and lint docs, and open a PR with token fallback' -Test {
