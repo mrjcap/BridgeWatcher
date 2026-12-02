@@ -12,7 +12,7 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
         .SYNOPSIS
         Starts a single-response loopback HTTP server on an ephemeral port.
         .DESCRIPTION
-        Binds an HttpListener on 127.0.0.1 and serves one configured response in a background runspace.
+        Binds a TcpListener on 127.0.0.1 without requiring Windows URL ACL reservations and serves one configured HTTP/1.1 response in a background runspace.
         .PARAMETER StatusCode
         HTTP status code to return.
         .PARAMETER BodyBytes
@@ -32,33 +32,45 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
                 [Parameter()][string]$RedirectLocation = ''
             )
 
-            $tcp = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
-            $tcp.Start()
-            try {
-                $port = ([System.Net.IPEndPoint]$tcp.LocalEndpoint).Port
-            } finally {
-                $tcp.Stop()
-            }
-
-            $listener = [System.Net.HttpListener]::new()
-            $listener.Prefixes.Add("http://127.0.0.1:$port/")
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
             $listener.Start()
+            $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
             $requests = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
             $ps = [powershell]::Create()
             $null = $ps.AddScript({
                 param($ListenerObj, $Code, $Bytes, $Type, $Location, $RequestQueue)
                 try {
-                    $ctx = $ListenerObj.GetContext()
-                    $RequestQueue.Enqueue([string]$ctx.Request.RawUrl)
-                    $resp = $ctx.Response
-                    $resp.StatusCode = $Code
-                    if (-not [string]::IsNullOrEmpty($Location)) { $resp.Headers.Add('Location', $Location) }
-                    if (-not [string]::IsNullOrEmpty($Type)) { $resp.ContentType = $Type }
-                    if ($null -ne $Bytes -and $Bytes.Length -gt 0) {
-                        $resp.ContentLength64 = $Bytes.Length
-                        $resp.OutputStream.Write($Bytes, 0, $Bytes.Length)
+                    $client = $ListenerObj.AcceptTcpClient()
+                    try {
+                        $stream = $client.GetStream()
+                        $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::ASCII, $false, 1024, $true)
+                        try {
+                            $requestLine = $reader.ReadLine()
+                            $RequestQueue.Enqueue([string]$requestLine)
+                            while ($true) {
+                                $headerLine = $reader.ReadLine()
+                                if ([string]::IsNullOrEmpty($headerLine)) { break }
+                            }
+                        } finally {
+                            $reader.Dispose()
+                        }
+
+                        $reason = if ($Code -eq 302) { 'Found' } else { 'OK' }
+                        $bodyLength = if ($null -ne $Bytes) { $Bytes.Length } else { 0 }
+                        $headers = [System.Text.StringBuilder]::new()
+                        $null = $headers.Append("HTTP/1.1 $Code $reason`r`n")
+                        if (-not [string]::IsNullOrEmpty($Location)) { $null = $headers.Append("Location: $Location`r`n") }
+                        if (-not [string]::IsNullOrEmpty($Type)) { $null = $headers.Append("Content-Type: $Type`r`n") }
+                        $null = $headers.Append("Content-Length: $bodyLength`r`nConnection: close`r`n`r`n")
+                        $headerBytes = [System.Text.Encoding]::ASCII.GetBytes($headers.ToString())
+                        $stream.Write($headerBytes, 0, $headerBytes.Length)
+                        if ($bodyLength -gt 0) {
+                            $stream.Write($Bytes, 0, $bodyLength)
+                        }
+                        $stream.Flush()
+                    } finally {
+                        $client.Close()
                     }
-                    $resp.OutputStream.Close()
                 } catch {
                     $null = $_
                 }
@@ -77,7 +89,7 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
         .SYNOPSIS
         Stops and disposes a single-response loopback HTTP server.
         .DESCRIPTION
-        Closes the HttpListener, finishes the background runspace, and disposes resources.
+        Stops the TcpListener, finishes the background runspace, and disposes resources.
         .PARAMETER Server
         Server object returned by Start-OneShotImageServer.
         #>
@@ -87,8 +99,7 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             param([Parameter(Mandatory)][PSCustomObject]$Server)
 
             try {
-                if ($Server.Listener.IsListening) { $Server.Listener.Stop() }
-                $Server.Listener.Close()
+                $Server.Listener.Stop()
             } catch {
                 $null = $_
             }
