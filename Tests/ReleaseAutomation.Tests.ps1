@@ -343,8 +343,21 @@
     }
 
     Context -Name 'Repository CHANGELOG.md and two-stage release workflows' -Fixture {
+        BeforeAll -Scriptblock {
+            $script:unreleasedHeading = '(?m)^## \[Unreleased\]\r?$'
+        }
+
+        It -Name 'Matches only the exact Unreleased heading (<Case>)' -ForEach @(
+            @{ Case = 'LF'; Text = "## [Unreleased]`nbody"; Expected = $true }
+            @{ Case = 'CRLF'; Text = "## [Unreleased]`r`nbody"; Expected = $true }
+            @{ Case = 'trailing text'; Text = "## [Unreleased] notes`r`n"; Expected = $false }
+            @{ Case = 'trailing space'; Text = "## [Unreleased] `n"; Expected = $false }
+        ) -Test {
+            ($Text -cmatch $script:unreleasedHeading) | Should -Be -ExpectedValue $Expected
+        }
+
         It -Name 'Keeps an Unreleased section at the top of CHANGELOG.md' -Test {
-            $script:repoChangelog | Should -Match -RegularExpression '(?m)^## \[Unreleased\]$'
+            ($script:repoChangelog -cmatch $script:unreleasedHeading) | Should -BeTrue
             $unreleasedIdx = $script:repoChangelog.IndexOf('## [Unreleased]')
             $firstReleaseIdx = $script:repoChangelog.IndexOf('## [1.0.102]')
             $unreleasedIdx | Should -BeGreaterThan -ExpectedValue -1

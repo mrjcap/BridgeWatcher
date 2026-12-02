@@ -1,3 +1,6 @@
+[CmdletBinding()]
+param([switch]$ExportTestResults)
+
 $ErrorActionPreference = 'Stop'
 
 $totalSw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -57,6 +60,7 @@ Write-Output -InputObject 'Running Pester...'
 $pesterSw = [System.Diagnostics.Stopwatch]::StartNew()
 Import-Module -Name './BridgeWatcher/BridgeWatcher.psd1' -Force
 $config = New-PesterConfiguration -Hashtable (Import-PowerShellDataFile -Path './Tests/PesterConfiguration.psd1')
+$config.TestResult.Enabled = $ExportTestResults.IsPresent
 $r = Invoke-Pester -Configuration $config
 $pesterSw.Stop()
 Write-Output -InputObject ("Pester: {0:N2}s" -f $pesterSw.Elapsed.TotalSeconds)

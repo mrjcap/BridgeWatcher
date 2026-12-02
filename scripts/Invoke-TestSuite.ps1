@@ -313,8 +313,14 @@ function Get-HistoricalTestTiming {
 
     $parsed = ConvertFrom-Json -InputObject $raw
     foreach ($prop in $parsed.PSObject.Properties) {
+        $value = $prop.Value
         $val = 0.0
-        if ([double]::TryParse([string]$prop.Value, [ref]$val) -and $val -gt 0) {
+        if ($value -is [string]) {
+            if (-not [double]::TryParse($value, [ref]$val)) { continue }
+        } elseif ($null -ne $value -and $value.GetType() -in [int], [long], [double], [decimal], [bigint]) {
+            $val = [double]$value
+        }
+        if ($val -gt 0) {
             $map[$prop.Name.Replace('\', '/')] = $val
         }
     }
