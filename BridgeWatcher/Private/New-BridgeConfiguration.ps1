@@ -22,7 +22,7 @@ function Assert-BridgeConfigurationDefault {
         MaxConsecutiveFailures = @(1, 1440)
         HttpRequestTimeout     = @(1, 3600)
         MaxWaitTimeMinutes     = @(1, 120)
-        JsonDepth              = @(1, 20)
+        JsonDepth              = @(2, 20)
     }
     foreach ($boundName in $defaultBounds.Keys) {
         $bound = $defaultBounds[$boundName]
@@ -117,15 +117,16 @@ function Assert-BridgeConfigurationUrl {
     foreach ($urlName in @('Source', 'BaseImage', 'OCRApi', 'PushoverApi')) {
         $urlValue = $Urls.$urlName
         $parsedUri = $null
+        $allowedSchemes = if ($urlName -eq 'Source') { @('http', 'https') } else { @('https') }
         $isValid = ($urlValue -is [string]) -and
             -not [string]::IsNullOrWhiteSpace($urlValue) -and
             [uri]::IsWellFormedUriString($urlValue, [UriKind]::Absolute) -and
             [uri]::TryCreate($urlValue, [UriKind]::Absolute, [ref]$parsedUri) -and
-            ($parsedUri.Scheme -in @('http', 'https')) -and
+            ($parsedUri.Scheme -in $allowedSchemes) -and
             [string]::IsNullOrEmpty($parsedUri.UserInfo)
         if (-not $isValid) {
             throw [System.ArgumentException]::new(
-                "Configuration Urls.$urlName must be a well-formed absolute http or https URI without embedded credentials.",
+                "Configuration Urls.$urlName must be a well-formed absolute $($allowedSchemes -join ' or ') URI without embedded credentials.",
                 $urlName
             )
         }

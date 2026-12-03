@@ -284,7 +284,11 @@ function Get-BridgeStatusMonitor {
                 $iteration++
                 $updateBridgeStatusSplat = Get-BridgeMonitorActionSplat -OutputFile $OutputFile -Configuration $Configuration -BoundParameters $PSBoundParameters
 
-                & $Action $updateBridgeStatusSplat
+                $actionOutput = @(& $Action $updateBridgeStatusSplat 2>&1)
+                $actionOutput |
+                    Where-Object -FilterScript { $_ -is [System.Management.Automation.ErrorRecord] } |
+                    ForEach-Object -Process { Write-Error -ErrorRecord $_ -ErrorAction Stop }
+                $actionOutput
                 $consecutiveFailures = 0
             } catch {
                 if ($_.Exception -is [System.Management.Automation.ParameterBindingException]) {

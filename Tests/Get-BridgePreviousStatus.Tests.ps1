@@ -142,4 +142,24 @@ Write-Output 'PS51_OK'
             }
         }
     }
+
+    It -Name 'Filters out malformed snapshot rows missing GefyraStatus so comparison succeeds' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+        $malformedPath = Join-Path -Path $caseDir -ChildPath 'malformed.json'
+        Set-Content -LiteralPath $malformedPath -Value '[{"GefyraName":"Ισθμία"}]' -Encoding utf8
+
+        $previous = @(Get-BridgePreviousStatus -InputFile $malformedPath -Configuration $script:Config -WarningAction SilentlyContinue)
+        $current = @(
+            [PSCustomObject]@{
+                GefyraName   = 'Ισθμία'
+                GefyraStatus = $script:Config.Statuses.Open
+                ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?1'
+                ImageHash    = $null
+            }
+        )
+
+        $previous.Count | Should -Be -ExpectedValue 0
+        { Invoke-BridgeStatusComparison -PreviousState $previous -CurrentState $current -Configuration $script:Config } | Should -Not -Throw
+    }
 }

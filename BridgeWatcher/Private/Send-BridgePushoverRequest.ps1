@@ -30,7 +30,7 @@ function Send-BridgePushoverRequest {
     )
 
 
-    $pushoverApiUrl = $Configuration.Urls.PushoverApi
+    [ValidateScript({ ([uri]$_).Scheme -eq 'https' -and [string]::IsNullOrEmpty(([uri]$_).UserInfo) })][string]$pushoverApiUrl = $Configuration.Urls.PushoverApi
 
     $errorMessagePrefix = $Configuration.PushoverMessages.SendFailed
 
@@ -42,11 +42,12 @@ function Send-BridgePushoverRequest {
         Write-Verbose -Message "📲 Αποστολή ειδοποίησης Pushover (Τίτλος: $($Payload['title']))..."
 
         $invokeRestMethodSplat = @{
-            Method      = 'Post'
-            Uri         = $pushoverApiUrl
-            Body        = $Payload
-            TimeoutSec  = $Configuration.Defaults.HttpRequestTimeout
-            ErrorAction = 'Stop'
+            Method             = 'Post'
+            Uri                = $pushoverApiUrl
+            Body               = $Payload
+            TimeoutSec         = $Configuration.Defaults.HttpRequestTimeout
+            MaximumRedirection = 0
+            ErrorAction        = 'Stop'
         }
         $maxRetries = 3
         $result = $null
