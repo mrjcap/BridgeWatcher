@@ -117,22 +117,46 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
         }
 
         It -Name 'Εκτελείται σωστά με -WhatIf και δεν καλεί Invoke/Export' -Test {
-            $jsonFile = 'TestDrive:\bridge_status_whatif.json'
+            $missingParent = Join-Path -Path $TestDrive -ChildPath "whatif-missing-$([guid]::NewGuid().ToString('N'))"
+            $jsonFile = Join-Path -Path $missingParent -ChildPath 'bridge_status_whatif.json'
+            $expectedPreview = @([PSCustomObject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή' })
 
-            Set-Content -Path $jsonFile -Value '[]'
             Mock -CommandName Get-BridgePreviousStatus -MockWith { return @() }
-            Mock -CommandName Get-BridgeStatus -MockWith { return @() }
+            Mock -CommandName Get-BridgeStatus -MockWith { return $expectedPreview }.GetNewClosure()
             Mock -CommandName Invoke-BridgeStatusComparison -MockWith {}
             Mock -CommandName Export-BridgeStatusJson -MockWith {}
             Mock -CommandName Write-BridgeLog -MockWith {}
             Mock -CommandName Wait-BridgePathLock -MockWith { throw 'Should not lock during WhatIf' }
 
-            Update-BridgeStatus -Configuration $script:Config -OutputFile $jsonFile -ApiKey 'a' -PoUserKey 'u' -PoApiKey 'k' -WhatIf
+            $preview = @(Update-BridgeStatus -Configuration $script:Config -OutputFile $jsonFile -ApiKey 'a' -PoUserKey 'u' -PoApiKey 'k' -WhatIf)
 
+            $preview.Count | Should -Be -ExpectedValue 1
+            $preview[0].GefyraName | Should -Be -ExpectedValue 'Ισθμία'
+            Test-Path -LiteralPath $missingParent | Should -BeFalse
             Should -Not -Invoke -CommandName Wait-BridgePathLock -Scope It
             Should -Not -Invoke -CommandName Invoke-BridgeStatusComparison -Scope It
             Should -Not -Invoke -CommandName Export-BridgeStatusJson -Scope It
-            Should -Not -Invoke -CommandName Write-BridgeLog -ParameterFilter { $Message -eq 'Finished comparison and saved snapshot.' } -Scope It
+            Should -Not -Invoke -CommandName Write-BridgeLog -Scope It
+        }
+
+        It -Name 'Creates a missing snapshot parent directory before acquiring the path lock on normal runs' -Test {
+            $missingParent = Join-Path -Path $TestDrive -ChildPath "normal-missing-$([guid]::NewGuid().ToString('N'))"
+            $jsonFile = Join-Path -Path $missingParent -ChildPath 'bridge_status.json'
+            $lockCheck = @{ ParentExisted = $false }
+
+            Mock -CommandName Wait-BridgePathLock -MockWith {
+                $lockCheck.ParentExisted = Test-Path -LiteralPath $missingParent
+                return $null
+            }.GetNewClosure()
+            Mock -CommandName Get-BridgeStatus -MockWith { return @([PSCustomObject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή' }) }
+            Mock -CommandName Invoke-BridgeStatusComparison -MockWith { return @() }
+            Mock -CommandName Export-BridgeStatusJson -MockWith { return New-BridgeResult -Success $true }
+            Mock -CommandName Write-BridgeLog -MockWith {}
+
+            $null = Update-BridgeStatus -Configuration $script:Config -OutputFile $jsonFile -ApiKey 'a' -PoUserKey 'u' -PoApiKey 'k'
+
+            $lockCheck.ParentExisted | Should -BeTrue
+            Should -Invoke -CommandName Wait-BridgePathLock -Times 1 -Exactly -Scope It
         }
 
         It -Name 'Ρίχνει terminating error όταν η Export-BridgeStatusJson επιστρέφει Success = $false' -Test {
