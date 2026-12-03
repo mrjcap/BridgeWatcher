@@ -16,7 +16,7 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
         $result = Send-BridgePushoverRequest -Payload $payload -Configuration $script:Config
 
         $result.status | Should -Be -ExpectedValue 1
-        Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly -Scope It
+        Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly -Scope It -ParameterFilter { $MaximumRedirection -eq 0 }
     }
 
     It -Name 'Returns the accepted response and warns when logging fails' -Test {
@@ -32,7 +32,7 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
         $result = Send-BridgePushoverRequest -Payload $payload -Configuration $script:Config
 
         $result.status | Should -Be -ExpectedValue 1
-        Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly -Scope It
+        Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly -Scope It -ParameterFilter { $MaximumRedirection -eq 0 }
         Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Read-only file system*' }
     }
 
@@ -119,6 +119,15 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
         { Send-BridgePushoverRequest -Payload $payload -Configuration $script:Config -Verbose } | Should -Throw -ExpectedMessage '*Connection reset by peer*'
         Should -Invoke -CommandName Invoke-RestMethod -Times 3 -Exactly -Scope It
         Should -Invoke -CommandName Start-Sleep -Times 2 -Exactly -Scope It
+    }
+
+    It -Name 'Rejects mutated plaintext HTTP PushoverApi endpoints before dispatching credentials' -Test {
+        Mock -CommandName Invoke-RestMethod -MockWith { @{ status = 1 } }
+        $cfg = New-BridgeConfiguration
+        $cfg.Urls.PushoverApi = 'http://api.pushover.net/1/messages.json'
+
+        { Send-BridgePushoverRequest -Payload @{ message = 'test' } -Configuration $cfg } | Should -Throw
+        Should -Invoke -CommandName Invoke-RestMethod -Times 0 -Exactly -Scope It
     }
 }
 }

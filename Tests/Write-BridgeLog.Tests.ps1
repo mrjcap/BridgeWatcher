@@ -210,6 +210,122 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         Test-Path -LiteralPath $day1File | Should -BeTrue
         (Get-Content -LiteralPath $day1File -Raw) | Should -Match -RegularExpression '^\[23:59:59\] \[Ανάλυση\] midnight single read'
     }
+
+    It -Name 'Serializes concurrent Write-BridgeLog writers without losing entries or throwing sharing errors' -Test {
+        $concurrentDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $concurrentDir -Force
+        $manifestPath = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../BridgeWatcher/BridgeWatcher.psd1')).ProviderPath
+        $ready = [System.Threading.CountdownEvent]::new(3)
+        $errors = [System.Collections.Concurrent.ConcurrentBag[string]]::new()
+        $workerScript = {
+            param($Manifest, $LogDirPath, $WorkerId, $ReadyEvent, $ErrorBag)
+            Import-Module -Name $Manifest -Force
+            $cfg = New-BridgeConfiguration -LogDirectory $LogDirPath
+            $mod = Get-Module -Name 'BridgeWatcher'
+            $ReadyEvent.Signal() | Out-Null
+            $null = $ReadyEvent.Wait(5000)
+            for ($m = 1; $m -le 12; $m++) {
+                try {
+                    & $mod {
+                        param($StageName, $Msg, $ConfigObj)
+                        Write-BridgeLog -Stage $StageName -Message $Msg -Level 'Verbose' -Configuration $ConfigObj
+                    } 'Ανάλυση' "CONCURRENT-W$WorkerId-M$m" $cfg
+                } catch {
+                    $ErrorBag.Add("W$WorkerId-M$m`: $($_.Exception.Message)")
+                }
+            }
+        }
+
+        $workers = @()
+        $handles = @()
+        try {
+            for ($w = 1; $w -le 3; $w++) {
+                $ps = [powershell]::Create()
+                $null = $ps.AddScript($workerScript).AddArgument($manifestPath).AddArgument($concurrentDir).AddArgument($w).AddArgument($ready).AddArgument($errors)
+                $workers += $ps
+                $handles += $ps.BeginInvoke()
+            }
+            for ($i = 0; $i -lt $workers.Count; $i++) {
+                $null = $workers[$i].EndInvoke($handles[$i])
+            }
+        } finally {
+            foreach ($ps in $workers) { $ps.Dispose() }
+            $ready.Dispose()
+        }
+
+        $todayLog = Join-Path -Path $concurrentDir -ChildPath ("BridgeWatcher-{0}.log" -f (Get-Date -Format 'yyyy-MM-dd'))
+        $writtenMatches = @(Get-Content -LiteralPath $todayLog -Encoding utf8 | Where-Object -FilterScript { $_ -match 'CONCURRENT-W\d+-M\d+' })
+        $errors.Count | Should -Be -ExpectedValue 0 -Because "concurrent Write-BridgeLog failed: $($errors -join '; ')"
+        $writtenMatches.Count | Should -Be -ExpectedValue 36
+    }
+
+    It -Name 'Keeps the same log lock identity when creating a missing log directory before releasing' -Test {
+        $freshLogDir = Join-Path -Path (Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))) -ChildPath 'created-on-demand'
+        $script:observedLockContention = $false
+        Mock -CommandName Add-Content -MockWith {
+            param([string[]]$LiteralPath)
+            $targetPath = $LiteralPath[0]
+            [System.IO.Directory]::Exists([System.IO.Path]::GetDirectoryName($targetPath)) | Should -BeTrue
+            { Wait-BridgePathLock -Prefix 'BridgeWatcherLog' -PathKey $targetPath -TimeoutSeconds 0.08 } | Should -Throw -ExceptionType ([System.TimeoutException])
+            $script:observedLockContention = $true
+        }
+
+        $cfg = New-BridgeConfiguration -LogDirectory $freshLogDir
+        Write-BridgeLog -Configuration $cfg -Stage 'Ανάλυση' -Message 'init lock test'
+
+        $script:observedLockContention | Should -BeTrue
+    }
+
+    It -Name 'Retries Wait-BridgePathLock on contention, places locks beside existing targets, and falls back when parent is absent' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+        $lockKey = Join-Path -Path $caseDir -ChildPath 'status.json'
+        $held = Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $lockKey -TimeoutSeconds 5
+        try {
+            [System.IO.Path]::GetDirectoryName($held.Name) | Should -Be -ExpectedValue ([System.IO.Path]::GetFullPath($caseDir))
+            { Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $lockKey -TimeoutSeconds 0.08 } | Should -Throw -ExceptionType ([System.TimeoutException])
+        } finally {
+            $held.Dispose()
+        }
+
+        $missingParentKey = Join-Path -Path (Join-Path -Path $caseDir -ChildPath 'not-created-yet') -ChildPath 'future.log'
+        $fallbackLock = Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $missingParentKey -TimeoutSeconds 5
+        try {
+            [System.IO.Path]::GetDirectoryName($fallbackLock.Name).TrimEnd([System.IO.Path]::DirectorySeparatorChar) | Should -Be -ExpectedValue ([System.IO.Path]::GetTempPath().TrimEnd([System.IO.Path]::DirectorySeparatorChar))
+        } finally {
+            $fallbackLock.Dispose()
+        }
+
+        $manifestPath = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../BridgeWatcher/BridgeWatcher.psd1')).ProviderPath
+        $acquiredEvent = [System.Threading.ManualResetEventSlim]::new($false)
+        $ps = [powershell]::Create()
+        try {
+            $null = $ps.AddScript({
+                param($Manifest, $Key, $ReadySignal)
+                Import-Module -Name $Manifest -Force
+                $mod = Get-Module -Name 'BridgeWatcher'
+                $stream = & $mod { param($K) Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $K -TimeoutSeconds 5 } $Key
+                try {
+                    $ReadySignal.Set()
+                    Start-Sleep -Milliseconds 120
+                } finally {
+                    $stream.Dispose()
+                }
+            }).AddArgument($manifestPath).AddArgument($lockKey).AddArgument($acquiredEvent)
+            $handle = $ps.BeginInvoke()
+            $acquiredEvent.Wait(5000) | Should -BeTrue
+            $reacquired = Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $lockKey -TimeoutSeconds 5
+            try {
+                $reacquired | Should -BeOfType -ExpectedType ([System.IO.FileStream])
+            } finally {
+                $reacquired.Dispose()
+            }
+            $null = $ps.EndInvoke($handle)
+        } finally {
+            $ps.Dispose()
+            $acquiredEvent.Dispose()
+        }
+    }
 }
 
 

@@ -174,4 +174,39 @@ Describe -Name 'Send-Pushover' -Fixture {
             $Payload.expire -eq 3600
         }
     }
+
+    It -Name 'Honors caller WhatIfPreference and explicit WhatIf switches without sending requests' -Test {
+        Mock -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -MockWith { return @{ status = 1 } }
+
+        $prevWhatIf = $WhatIfPreference
+        try {
+            $WhatIfPreference = $true
+            Send-BridgePushover -Configuration $script:Config -PoUserKey 'u' -PoApiKey 'k' -Message 'skip via preference'
+            Should -Invoke -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -Times 0 -Exactly -Scope It
+
+            Send-BridgePushover -Configuration $script:Config -PoUserKey 'u' -PoApiKey 'k' -Message 'override preference' -WhatIf:$false
+            Should -Invoke -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -Times 1 -Exactly -Scope It
+
+            $WhatIfPreference = $false
+            Send-BridgePushover -Configuration $script:Config -PoUserKey 'u' -PoApiKey 'k' -Message 'skip via switch' -WhatIf
+            Should -Invoke -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -Times 1 -Exactly -Scope It
+        } finally {
+            $WhatIfPreference = $prevWhatIf
+        }
+    }
+
+    It -Name 'Accepts valid Pushover low priority <PriorityValue>' -ForEach @(
+        @{ PriorityValue = -2 }
+        @{ PriorityValue = -1 }
+    ) -Test {
+        Mock -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -MockWith { return @{ status = 1 } }
+
+        {
+            Send-BridgePushover -Configuration $script:Config -PoUserKey 'u' -PoApiKey 'k' -Message 'low priority' -Priority $PriorityValue
+        } | Should -Not -Throw
+
+        Should -Invoke -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -Times 1 -Exactly -Scope It -ParameterFilter {
+            $Payload.priority -eq $PriorityValue
+        }
+    }
 }

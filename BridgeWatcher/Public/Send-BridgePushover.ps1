@@ -57,7 +57,7 @@ function Send-BridgePushover {
         Justification = 'Το κλειδί API διαβάζεται από τα Docker secrets κατά το runtime, όχι από είσοδο χρήστη. Η μετατροπή σε SecureString δεν προσφέρει κανένα όφελος σε αυτό το μη διαδραστικό pipeline.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword', 'PoApiKey',
         Justification = 'Το κλειδί API διαβάζεται από τα Docker secrets κατά το runtime, όχι από είσοδο χρήστη. Η μετατροπή σε SecureString δεν προσφέρει κανένα όφελος σε αυτό το μη διαδραστικό pipeline.')]
-    [CmdletBinding()]
+    [CmdletBinding(SupportsShouldProcess)]
     [OutputType([void])]
     param (
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$PoUserKey,
@@ -78,7 +78,7 @@ function Send-BridgePushover {
         })]
         [string]$Url,
         [ValidateNotNullOrEmpty()][string]$UrlTitle,
-        [ValidateRange(0, 2)][int]$Priority,
+        [ValidateRange(-2, 2)][int]$Priority,
         [ValidateRange(30, 10800)][int]$Retry,
         [ValidateRange(1, 10800)][int]$Expire,
         [ValidateSet('pushover', 'bike', 'bugle', 'cashregister', 'classical', 'cosmic', 'falling', 'gamelan', 'incoming', 'intermission', 'magic', 'mechanical', 'pianobar', 'siren', 'spacealarm', 'tugboat', 'alien', 'climb', 'persistent', 'echo', 'updown', 'none')]
@@ -122,7 +122,10 @@ function Send-BridgePushover {
             ErrorAction   = 'Stop'
             Configuration = $Configuration
         }
-        [void](Send-BridgePushoverRequest @sendPushoverRequestSplat)
+        $WhatIfPreference = [bool](@($PSBoundParameters['WhatIf'], $PSCmdlet.GetVariableValue('WhatIfPreference')) | Where-Object -FilterScript { $null -ne $_ } | Select-Object -First 1)
+        if ($PSCmdlet.ShouldProcess('Pushover', 'Send notification')) {
+            [void](Send-BridgePushoverRequest @sendPushoverRequestSplat)
+        }
     } catch {
         $writeBridgeLogSplat = @{
             Stage         = 'Σφάλμα'
