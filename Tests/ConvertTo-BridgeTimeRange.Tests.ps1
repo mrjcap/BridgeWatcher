@@ -107,5 +107,17 @@ Describe -Name 'ConvertTo-BridgeTimeRange' -Fixture {
 
     }
 
+    Context -Name 'Όταν τα ψηφία ημερομηνίας ή ώρας έχουν επιπλέον γειτονικά ψηφία' -Fixture {
+        It -Name 'Rejects malformed timestamp digits without pairing a header timestamp (<Case>)' -ForEach @(
+            @{ Case = 'both endpoints malformed'; Text = '115/01/2024 10:000 to 115/01/2024 12:000' }
+            @{ Case = 'header with malformed range start'; Text = '15/01/2030 08:00 Από 15/01/2030 10:000 έως 15/01/2030 12:00' }
+            @{ Case = 'header with malformed range end'; Text = '15/01/2030 08:00 Από 15/01/2030 10:00 έως 15/01/2030 12:000' }
+            @{ Case = 'header with malformed start and no separator'; Text = '15/01/2030 08:00 15/01/2030 10:000 15/01/2030 12:00' }
+        ) -Test {
+            $result = ConvertTo-BridgeTimeRange -Lines @($Text)
+            $result | Should -BeNullOrEmpty
+        }
+    }
+
 }
 

@@ -332,6 +332,77 @@ Describe -Name 'ConvertFrom-BridgeOCRResult - Καταγραφή σφάλματ�
         Should -Invoke -CommandName Write-BridgeLog -ParameterFilter { $Stage -eq 'Σφάλμα' } -Times 1 -Exactly -Scope It
     }
 
+    It -Name 'Formats persisted From and To with InvariantCulture under de-DE so scheduled reopening triggers' -Test {
+        Mock -CommandName Write-BridgeLog -MockWith {}
+        $prevCulture = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        try {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('de-DE')
+            Mock -CommandName Get-Date -MockWith { [datetime]::new(2026, 4, 2, 10, 0, 0, [DateTimeKind]::Utc) }
+            $apiResponse = @{
+                responses = @(
+                    @{
+                        textAnnotations = @(
+                            @{ description = '02/04/2026 10:00 - 02/04/2026 12:00' }
+                        )
+                    }
+                )
+            }
+            $parsed = ConvertFrom-BridgeOCRResult -Configuration $script:Config -ApiResponse $apiResponse
+        } finally {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = $prevCulture
+        }
+
+        $parsed | Should -Not -BeNullOrEmpty
+        $parsed.From | Should -Be -ExpectedValue '02/04/2026 10:00'
+        $parsed.To | Should -Be -ExpectedValue '02/04/2026 12:00'
+
+        Mock -CommandName Get-Date -MockWith { [datetime]::new(2026, 4, 2, 15, 0, 0, [DateTimeKind]::Utc) }
+        $prevBridge = [PSCustomObject]@{
+            GefyraName   = 'Ισθμία'
+            GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+            To           = $parsed.To
+        }
+        $currBridge = [PSCustomObject]@{
+            GefyraName   = 'Ισθμία'
+            GefyraStatus = $script:Config.Statuses.Open
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?2'
+        }
+        Test-BridgeScheduledOpening -PreviousBridge $prevBridge -CurrentBridge $currBridge -Configuration $script:Config | Should -BeTrue
+    }
+
+    It -Name 'Normalizes invalid Athens DST spring-forward end time so reopening triggers after closure ends' -Test {
+        Mock -CommandName Write-BridgeLog -MockWith {}
+        Mock -CommandName Get-Date -MockWith { [datetime]::new(2026, 3, 29, 0, 15, 0, [DateTimeKind]::Utc) }
+        $apiResponse = @{
+            responses = @(
+                @{
+                    textAnnotations = @(
+                        @{ description = '29/03/2026 02:00 - 29/03/2026 03:30' }
+                    )
+                }
+            )
+        }
+        $parsed = ConvertFrom-BridgeOCRResult -Configuration $script:Config -ApiResponse $apiResponse
+
+        $parsed | Should -Not -BeNullOrEmpty
+        $parsed.To | Should -Be -ExpectedValue '29/03/2026 04:30'
+
+        Mock -CommandName Get-Date -MockWith { [datetime]::new(2026, 3, 30, 10, 0, 0, [DateTimeKind]::Utc) }
+        $prevBridge = [PSCustomObject]@{
+            GefyraName   = 'Ισθμία'
+            GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+            To           = $parsed.To
+        }
+        $currBridge = [PSCustomObject]@{
+            GefyraName   = 'Ισθμία'
+            GefyraStatus = $script:Config.Statuses.Open
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?2'
+        }
+        Test-BridgeScheduledOpening -PreviousBridge $prevBridge -CurrentBridge $currBridge -Configuration $script:Config | Should -BeTrue
+    }
+
 }
 }
 
