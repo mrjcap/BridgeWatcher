@@ -157,7 +157,7 @@ function Test-BridgeChangeIsActionable {
 
     if ($Change.SideIndicator -eq '==') {
         $logSplat.Message = "Καμία ουσιαστική αλλαγή στην $($Change.GefyraName)."
-        Write-BridgeLog @logSplat -Configuration $Configuration
+        Write-BridgeLogSafe @logSplat -Configuration $Configuration -WarningPrefix 'Comparison unchanged log write failed'
         Copy-BridgePreviousOcrProperty -PreviousBridge $prevBridge -CurrentBridge $currentBridge -PropertyNames $ocrProps
         return $false
     }
@@ -172,7 +172,7 @@ function Test-BridgeChangeIsActionable {
 
     if ($Change.GefyraStatus -ne $Configuration.Statuses.ClosedWithSchedule) {
         $logSplat.Message = "Καμία ουσιαστική αλλαγή στην $($Change.GefyraName)."
-        Write-BridgeLog @logSplat -Configuration $Configuration
+        Write-BridgeLogSafe @logSplat -Configuration $Configuration -WarningPrefix 'Comparison unchanged log write failed'
         return $false
     }
 
@@ -184,7 +184,7 @@ function Test-BridgeChangeIsActionable {
     $unchangedLegacyUrl = (-not $currentHasHashProperty) -and ($currUrl -eq $prevUrl)
     if ($missingCurrentHash -or $unchangedLegacyUrl) {
         $logSplat.Message = "Αποτυχία λήψης νέου hash. Επαναχρησιμοποίηση προηγούμενου hash για την $($Change.GefyraName)."
-        Write-BridgeLog @logSplat -Configuration $Configuration
+        Write-BridgeLogSafe @logSplat -Configuration $Configuration -WarningPrefix 'Comparison hash reuse log write failed'
         Copy-BridgePreviousOcrProperty -PreviousBridge $prevBridge -CurrentBridge $currentBridge -PropertyNames $ocrProps
         return $false
     }
@@ -196,7 +196,7 @@ function Test-BridgeChangeIsActionable {
     }
 
     $logSplat.Message = "Εντοπίστηκε ενημέρωση του προγράμματος κλεισίματος για την $($Change.GefyraName)."
-    Write-BridgeLog @logSplat -Configuration $Configuration
+    Write-BridgeLogSafe @logSplat -Configuration $Configuration -WarningPrefix 'Comparison schedule update log write failed'
     return $true
 }
 
@@ -333,7 +333,7 @@ function Invoke-BridgeStatusComparison {
                 Stage   = 'Ανάλυση'
                 Message = "🌉 $($change.GefyraName) ➜ $($change.GefyraStatus) ($($change.SideIndicator))"
             }
-            Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+            Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Comparison diff log write failed'
 
             $actionableSplat = @{
                 Change             = $change
@@ -352,7 +352,7 @@ function Invoke-BridgeStatusComparison {
                     Message = "❓ Άγνωστο combo: $key"
                     Level   = 'Warning'
                 }
-                Write-BridgeLog @writeBridgeLogSplat -Configuration $Configuration
+                Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Unknown status combo log write failed'
                 continue
             }
 

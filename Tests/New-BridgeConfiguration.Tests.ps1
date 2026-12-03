@@ -245,5 +245,23 @@ unresolvable TimezoneIds|{"Defaults":{"TimezoneIds":["Invalid/Zone"]}}|*Timezone
             $config = New-BridgeConfiguration
             $config.Urls.PushoverApi | Should -Be -ExpectedValue 'https://api.pushover.net/1/messages.json'
         }
+
+        It -Name 'Rejects plaintext HTTP endpoint for <ParameterName> at configuration time' -ForEach @(
+            @{ ParameterName = 'BaseUrl'; Value = 'http://www.topvision.gr/dioriga' }
+            @{ ParameterName = 'OCRApiUrl'; Value = 'http://vision.googleapis.com/v1/images:annotate' }
+            @{ ParameterName = 'PushoverApiUrl'; Value = 'http://api.pushover.net/1/messages.json' }
+        ) -Test {
+            $params = @{ $ParameterName = $Value }
+            { New-BridgeConfiguration @params } | Should -Throw -ExpectedMessage '*https*'
+        }
+
+        It -Name 'Rejects JsonDepth 1 in external configuration JSON' -Test {
+            $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $caseDir -Force
+            $cfgPath = Join-Path -Path $caseDir -ChildPath 'bad-depth.json'
+            Set-Content -LiteralPath $cfgPath -Value '{"Defaults":{"JsonDepth":1}}' -Encoding utf8
+
+            { New-BridgeConfiguration -ConfigurationPath $cfgPath } | Should -Throw -ExpectedMessage '*JsonDepth*'
+        }
     }
 }

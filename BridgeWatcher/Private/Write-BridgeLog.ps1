@@ -1,5 +1,69 @@
 ﻿<#
 .SYNOPSIS
+Acquires an exclusive cross-process file lock for a logical target file path.
+
+.DESCRIPTION
+Places a deterministic SHA-256 lock file beside the target file when its parent directory exists so workers share the same underlying lock inode regardless of temporary-directory settings or directory symlinks, falling back to the system temporary directory only when the parent directory does not yet exist. Retries with jitter until an exclusive FileStream handle is obtained or the timeout elapses.
+
+.PARAMETER Prefix
+Short namespace prefix for the lock file name.
+
+.PARAMETER PathKey
+Logical target path used to derive the lock file location and hash.
+
+.PARAMETER TimeoutSeconds
+Maximum time in seconds to wait before throwing a TimeoutException.
+
+.OUTPUTS
+[System.IO.FileStream]
+#>
+function Wait-BridgePathLock {
+    [CmdletBinding()]
+    [OutputType([System.IO.FileStream])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Prefix,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$PathKey,
+        [Parameter()][ValidateRange(0.01, 3600)][double]$TimeoutSeconds = 30
+    )
+
+    $fullKey = [System.IO.Path]::GetFullPath($PathKey)
+    $parentDir = [System.IO.Path]::GetDirectoryName($fullKey)
+    $leafName = [System.IO.Path]::GetFileName($fullKey)
+    $useParentDir = -not [string]::IsNullOrEmpty($parentDir) -and -not [string]::IsNullOrEmpty($leafName) -and [System.IO.Directory]::Exists($parentDir)
+    $lockDir = if ($useParentDir) { $parentDir } else { [System.IO.Path]::GetTempPath() }
+    $hashInput = if ($useParentDir) { $leafName } else { $fullKey }
+
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashHex = ([System.BitConverter]::ToString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($hashInput.ToLowerInvariant()))) -replace '-')
+    } finally {
+        $sha256.Dispose()
+    }
+
+    $lockPath = Join-Path -Path $lockDir -ChildPath ".${Prefix}_$hashHex.lock"
+    $lockStream = $null
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ($null -eq $lockStream) {
+        try {
+            $lockStream = [System.IO.File]::Open(
+                $lockPath,
+                [System.IO.FileMode]::OpenOrCreate,
+                [System.IO.FileAccess]::ReadWrite,
+                [System.IO.FileShare]::None
+            )
+        } catch [System.IO.IOException] {
+            $lastError = $_
+            if ([DateTime]::UtcNow -ge $deadline) {
+                throw [System.TimeoutException]::new("Timed out waiting for lock '$lockPath'.", $lastError.Exception)
+            }
+            $delayMs = Get-Random -Minimum 10 -Maximum 40
+            Start-Sleep -Milliseconds $delayMs
+        }
+    }
+    return $lockStream
+}
+<#
+.SYNOPSIS
 Διαγράφει ημερήσια αρχεία καταγραφής BridgeWatcher παλαιότερα από το όριο διατήρησης.
 
 .DESCRIPTION
@@ -92,6 +156,7 @@ function Write-BridgeLog {
     $logPath = Join-Path @joinPathSplat
     $logLine = "[$timeStr] [$Stage] $Message"
 
+    $lockStream = $null
     try {
         if (-not (Test-Path -LiteralPath $logDir)) {
             $newItemSplat = @{
@@ -102,6 +167,7 @@ function Write-BridgeLog {
             }
             [void](New-Item @newItemSplat)
         }
+        $lockStream = Wait-BridgePathLock -Prefix 'BridgeWatcherLog' -PathKey $logPath -TimeoutSeconds 30
         $isNewDailyLog = -not (Test-Path -LiteralPath $logPath)
         $isLegacy = $null -ne $env:IsLegacyPowerShell
         $isLegacyPowerShell = if ($isLegacy) { $env:IsLegacyPowerShell -eq 'true' } else { $PSVersionTable.PSVersion.Major -lt 6 }
@@ -117,6 +183,11 @@ function Write-BridgeLog {
     catch {
         Write-Warning -Message "Failed to write to log file '$logPath': $($_.Exception.Message)"
         $PSCmdlet.ThrowTerminatingError($_)
+    }
+    finally {
+        if ($null -ne $lockStream) {
+            $lockStream.Dispose()
+        }
     }
 
     if ($isNewDailyLog) {

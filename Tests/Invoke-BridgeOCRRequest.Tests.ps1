@@ -39,7 +39,7 @@ Describe -Name 'Invoke-BridgeOCRRequest' -Fixture {
 
         $response.responses[0].textAnnotations[0].description | Should -Be -ExpectedValue 'fake text'
 
-        Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly
+        Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly -Scope It -ParameterFilter { $MaximumRedirection -eq 0 }
 
     }
 
@@ -255,6 +255,15 @@ Describe -Name 'Invoke-BridgeOCRRequest' -Fixture {
         { Invoke-BridgeOCRRequest -Configuration $script:Config -ApiKey 'abc' -RequestBody '{}' } | Should -Throw -ExpectedMessage '*Name or service not known*'
         Should -Invoke -CommandName Invoke-RestMethod -Times 3 -Exactly -Scope It
         Should -Invoke -CommandName Start-Sleep -Times 2 -Exactly -Scope It
+    }
+
+    It -Name 'Rejects mutated plaintext HTTP OCRApi endpoints before dispatching credentials' -Test {
+        Mock -CommandName Invoke-RestMethod -MockWith { @{ responses = @(@{}) } }
+        $cfg = New-BridgeConfiguration
+        $cfg.Urls.OCRApi = 'http://vision.googleapis.com/v1/images:annotate'
+
+        { Invoke-BridgeOCRRequest -Configuration $cfg -ApiKey 'a' -RequestBody '{}' } | Should -Throw
+        Should -Invoke -CommandName Invoke-RestMethod -Times 0 -Exactly -Scope It
     }
 
 }

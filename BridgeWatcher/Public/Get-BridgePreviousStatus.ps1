@@ -61,7 +61,11 @@ function Get-BridgePreviousStatus {
             $results = $rawContent | ConvertFrom-Json @convertFromJsonSplat
 
             $validResults = @(@($results) | Where-Object -FilterScript {
-                $null -ne $_ -and $_.psobject.properties.match('GefyraName').Count -gt 0
+                $null -ne $_ -and
+                $_.psobject.properties.match('GefyraName').Count -gt 0 -and
+                -not [string]::IsNullOrWhiteSpace([string]$_.GefyraName) -and
+                $_.psobject.properties.match('GefyraStatus').Count -gt 0 -and
+                -not [string]::IsNullOrWhiteSpace([string]$_.GefyraStatus)
             })
 
             if ($validResults.Count -eq 0) {
