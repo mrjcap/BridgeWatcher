@@ -14,6 +14,12 @@ pwsh -NoProfile -File ./gate.ps1
 
 Confirm both exit code `0` and `GATE PASSED`.
 
+The gate writes JUnit test results only when you ask for them. Pass `-ExportTestResults` to write `testResults.xml`:
+
+```powershell
+pwsh -NoProfile -File ./gate.ps1 -ExportTestResults
+```
+
 ### Explicit Integration Verification
 
 The default `Tests/PesterConfiguration.psd1` excludes `Integration`-tagged tests (`Tests/Integration.Tests.ps1`).
