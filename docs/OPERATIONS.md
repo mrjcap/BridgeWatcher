@@ -122,7 +122,8 @@ ELASTICSEARCH_HOST=es.example.com ELASTICSEARCH_API_KEY=<id>:<api_key> \
 The Elasticsearch output uses HTTPS only. Set `ELASTICSEARCH_HOST` to a bare hostname, IPv4 address, or
 bracketed IPv6 address, without a scheme, port, or path. Set the port separately with `ELASTICSEARCH_PORT`
 (default: 9200). Remove `ELASTICSEARCH_PROTOCOL` or leave it set to `https`. When using Elasticsearch,
-the Compose sidecar refuses other protocol values before starting Filebeat. The Logstash output still defaults to port 5044.
+the Compose sidecar refuses other protocol values before starting Filebeat. The Logstash output still defaults
+to port 5044.
 
 Without Compose, bind-mount the log directory and point any shipper at it:
 

@@ -10,7 +10,7 @@ control A.8.26 (Application Security Requirements).
 | All function parameters must declare types | `[string]`, `[int]`, `[PSCustomObject]` | PSScriptAnalyzer |
 | Mandatory params use `[Parameter(Mandatory)]` | Applied to all required params | Pester tests |
 | String params use `[ValidateNotNullOrEmpty()]` | Applied to credential and content params | PSScriptAnalyzer |
-| URL params must validate format and scheme | `[ValidateScript({ ([uri]$_).Scheme -eq 'https' -and [string]::IsNullOrEmpty(([uri]$_).UserInfo) })]` on API request URLs; `Assert-BridgeConfigurationUrl` requires the `https` scheme for `Source`, `BaseImage`, `OCRApi` and `PushoverApi` | Runtime validation |
+| Validate endpoint URLs | `Assert-BridgeConfigurationUrl` rejects malformed URLs and userinfo | Runtime validation |
 | File paths must be validated before use | `Test-Path` checks before file operations | Code review |
 
 ## 2. Error handling
@@ -35,15 +35,17 @@ control A.8.26 (Application Security Requirements).
 
 | Requirement | Implementation |
 | --- | --- |
-| All external API calls must use HTTPS | `https` scheme enforced on configured `Source`, `BaseImage`, `OCRApi` and `PushoverApi` URLs at configuration time and before each request |
+| External API calls must use HTTPS | Configuration and request validation reject plaintext URLs |
 | TLS version must be 1.2 or higher | `[Net.ServicePointManager]::SecurityProtocol` |
 | Certificate validation must not be disabled | Default .NET validation preserved |
+
+The HTTPS requirement covers `Source`, `BaseImage`, `OCRApi`, and `PushoverApi`.
 
 ## 5. Data integrity
 
 | Requirement | Implementation |
 | --- | --- |
-| JSON output must use atomic writes | Temp file + `File.Replace` with backup when the snapshot exists, `Move-Item` when it does not |
+| JSON writes must be atomic | Replace an existing snapshot with a backup; move the temp file for a new snapshot |
 | Status files must be validated on read | `Test-Path` and JSON parse validation |
 | Previous status must survive process restart | Persisted to JSON snapshot file |
 
