@@ -339,9 +339,13 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             Should -Invoke -CommandName Get-BridgeImageBuffer -Times 6 -Exactly -Scope It
         }
 
-        It -Name 'Rejects plaintext at the image download boundary' -Test {
+        It -Name 'Rejects a <Case> URL at the image download boundary' -ForEach @(
+            @{ Case = 'plaintext'; ImageUrl = [UriBuilder]::new('http', 'example.com', -1, '/image').Uri.AbsoluteUri }
+            @{ Case = 'credential-bearing'; ImageUrl = 'https://test-user:test-password@example.com/image' }
+            @{ Case = 'relative'; ImageUrl = '/image.png' }
+        ) -Test {
             Mock -CommandName Invoke-WebRequest -MockWith { throw 'Unexpected download' }
-            { Get-BridgeImageBuffer -Url ([UriBuilder]::new('http', 'example.com', -1, '/image').Uri.AbsoluteUri) } | Should -Throw -ExpectedMessage '*HTTPS*'
+            { Get-BridgeImageBuffer -Url $ImageUrl } | Should -Throw -ExpectedMessage '*HTTPS*'
             Should -Invoke -CommandName Invoke-WebRequest -Times 0 -Exactly -Scope It
         }
 

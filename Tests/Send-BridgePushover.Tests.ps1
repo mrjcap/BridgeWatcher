@@ -74,6 +74,7 @@ Describe -Name 'Send-Pushover' -Fixture {
         @{ BadUrl = 'ftp://example.com/status' }
     ) -Test {
         param([string]$BadUrl)
+        Mock -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -MockWith { throw 'Unexpected notification' }
         $sendPushoverSplat = @{
             PoUserKey = 'U'
             PoApiKey  = 'T'
@@ -81,7 +82,8 @@ Describe -Name 'Send-Pushover' -Fixture {
             Url       = $BadUrl
         }
 
-        { Send-BridgePushover @sendPushoverSplat -Configuration $script:Config } | Should -Throw
+        { Send-BridgePushover @sendPushoverSplat -Configuration $script:Config } | Should -Throw -ExpectedMessage '*HTTPS*'
+        Should -Not -Invoke -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -Scope It
     }
 
     It -Name 'Preserves PushoverSendError when catch-block error logging fails' -Test {
