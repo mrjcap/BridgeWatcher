@@ -39,7 +39,19 @@ control A.8.26 (Application Security Requirements).
 | TLS version must be 1.2 or higher | `[Net.ServicePointManager]::SecurityProtocol` |
 | Certificate validation must not be disabled | Default .NET validation preserved |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b6b82812831fe426172f1560b89bffd1e14785af42ecb7933bdae67c0460d6f7 -->
+
 The HTTPS requirement covers `Source`, `BaseImage`, `OCRApi`, and `PushoverApi`.
+
+- **Status:** Set `Source` to the final HTTPS URL of the status page. Status requests do not follow redirects.
+- **Images:** Resolve `ImageSrc` against `BaseImage`. The resulting URL must serve the image directly over HTTPS
+  from an allowed origin: the port must match `BaseImage`, and the host must match after ignoring a leading
+  `www.` on either host. Image URLs must not contain embedded credentials. Image requests do not follow
+  redirects, so a redirect leaves `ImageHash` null when fetching a scheduled closure image.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## 5. Data integrity
 
