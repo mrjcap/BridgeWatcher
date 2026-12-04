@@ -98,10 +98,29 @@ function Assert-BridgeConfigurationTimezoneId {
 
 <#
 .SYNOPSIS
+Tests whether a URL is suitable for an HTTPS request or notification link.
+.DESCRIPTION
+Returns true for well-formed absolute HTTPS URLs with a host and without embedded credentials.
+.PARAMETER Url
+The candidate URL string.
+#>
+function Test-BridgeHttpsUrl {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter()][AllowNull()][object]$Url)
+
+    $parsed = $null
+    return ($Url -is [string] -and [uri]::IsWellFormedUriString($Url, [UriKind]::Absolute) -and
+        [uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$parsed) -and
+        $parsed.Scheme -eq 'https' -and $parsed.Host -and [string]::IsNullOrEmpty($parsed.UserInfo))
+}
+
+<#
+.SYNOPSIS
 Validates required endpoint URLs on a BridgeWatcher configuration object.
 
 .DESCRIPTION
-Ensures Source, BaseImage, OCRApi, and PushoverApi are well-formed absolute http or https URIs without embedded credentials.
+Ensures Source, BaseImage, OCRApi, and PushoverApi are well-formed absolute HTTPS URIs without embedded credentials.
 
 .PARAMETER Urls
 The Urls sub-object from the BridgeWatcher configuration.
@@ -115,18 +134,9 @@ function Assert-BridgeConfigurationUrl {
     )
 
     foreach ($urlName in @('Source', 'BaseImage', 'OCRApi', 'PushoverApi')) {
-        $urlValue = $Urls.$urlName
-        $parsedUri = $null
-        $allowedSchemes = if ($urlName -eq 'Source') { @('http', 'https') } else { @('https') }
-        $isValid = ($urlValue -is [string]) -and
-            -not [string]::IsNullOrWhiteSpace($urlValue) -and
-            [uri]::IsWellFormedUriString($urlValue, [UriKind]::Absolute) -and
-            [uri]::TryCreate($urlValue, [UriKind]::Absolute, [ref]$parsedUri) -and
-            ($parsedUri.Scheme -in $allowedSchemes) -and
-            [string]::IsNullOrEmpty($parsedUri.UserInfo)
-        if (-not $isValid) {
+        if (-not (Test-BridgeHttpsUrl -Url $Urls.$urlName)) {
             throw [System.ArgumentException]::new(
-                "Configuration Urls.$urlName must be a well-formed absolute $($allowedSchemes -join ' or ') URI without embedded credentials.",
+                "Configuration Urls.$urlName must be a well-formed absolute HTTPS URI without embedded credentials.",
                 $urlName
             )
         }

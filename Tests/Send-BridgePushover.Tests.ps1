@@ -52,7 +52,7 @@ Describe -Name 'Send-Pushover' -Fixture {
         { Send-BridgePushover @sendPushoverSplat -Configuration $script:Config } | Should -Not -Throw
     }
 
-    It -Name 'Αποδέχεται έγκυρο URL με http' -Test {
+    It -Name 'Rejects a plaintext notification link before sending' -Test {
         Mock -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -MockWith { return @{ status = 'ok' } }
         Mock -ModuleName BridgeWatcher -CommandName Write-BridgeLog -MockWith { }
 
@@ -60,10 +60,11 @@ Describe -Name 'Send-Pushover' -Fixture {
             PoUserKey = 'U'
             PoApiKey  = 'T'
             Message   = 'hello'
-            Url       = 'http://example.com'
+            Url       = ([UriBuilder]::new('http', 'example.com').Uri.AbsoluteUri)
         }
 
-        { Send-BridgePushover @sendPushoverSplat -Configuration $script:Config } | Should -Not -Throw
+        { Send-BridgePushover @sendPushoverSplat -Configuration $script:Config } | Should -Throw -ExpectedMessage '*HTTPS*'
+        Should -Invoke -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -Times 0 -Exactly -Scope It
     }
 
     It -Name 'Απορρίπτει άκυρο URL (<BadUrl>)' -TestCases @(
@@ -73,6 +74,7 @@ Describe -Name 'Send-Pushover' -Fixture {
         @{ BadUrl = 'ftp://example.com/status' }
     ) -Test {
         param([string]$BadUrl)
+        Mock -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -MockWith { throw 'Unexpected notification' }
         $sendPushoverSplat = @{
             PoUserKey = 'U'
             PoApiKey  = 'T'
@@ -80,7 +82,8 @@ Describe -Name 'Send-Pushover' -Fixture {
             Url       = $BadUrl
         }
 
-        { Send-BridgePushover @sendPushoverSplat -Configuration $script:Config } | Should -Throw
+        { Send-BridgePushover @sendPushoverSplat -Configuration $script:Config } | Should -Throw -ExpectedMessage '*HTTPS*'
+        Should -Not -Invoke -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -Scope It
     }
 
     It -Name 'Preserves PushoverSendError when catch-block error logging fails' -Test {

@@ -41,6 +41,7 @@ function Format-PlatyPSCommonParameterLine {
         [Parameter(Mandatory)][string]$Newline
     )
 
+    $Line = $Line -creplace '\[about_CommonParameters\]\(https?://go\.microsoft\.com/fwlink/\?LinkID=113216\)', '[about_CommonParameters](https://go.microsoft.com/fwlink/?LinkID=113216)'
     if ($Line.Length -le 120 -or -not $Line.StartsWith('This cmdlet supports the common parameters: ')) {
         return $Line
     }

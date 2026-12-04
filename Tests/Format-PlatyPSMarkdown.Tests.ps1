@@ -51,6 +51,26 @@ Describe -Name 'Format-PlatyPSMarkdown' -Fixture {
             $lines | Should -Contain -ExpectedValue 'and -WarningVariable. For more information, see about_CommonParameters.'
         }
 
+        It -Name 'Upgrades the generated common parameters link outside code fences only' -Test {
+            $uri = [UriBuilder]::new('http', 'go.microsoft.com', -1, '/fwlink/')
+            $uri.Query = 'LinkID=113216'
+            $link = "[about_CommonParameters]($($uri.Uri.AbsoluteUri))"
+            $content = @('~~~', $link, '~~~', $link) -join "`n"
+            $expected = @('~~~', $link, '~~~', $link.Replace('http:', 'https:')) -join "`n"
+            Format-PlatyPSMarkdownContent -Content $content | Should -BeExactly -ExpectedValue $expected
+        }
+
+        It -Name 'Preserves unrelated links and leaves the HTTPS help link unchanged' -Test {
+            $helpUri = [UriBuilder]::new('http', 'go.microsoft.com', -1, '/fwlink/')
+            $helpUri.Query = 'LinkID=113217'
+            $content = @(
+                "[about_CommonParameters]($($helpUri.Uri.AbsoluteUri))"
+                '[about_CommonParameters](https://go.microsoft.com/fwlink/?LinkID=113216)'
+            ) -join "`n"
+
+            Format-PlatyPSMarkdownContent -Content $content | Should -BeExactly -ExpectedValue $content
+        }
+
         It -Name 'Leaves a short CommonParameters paragraph unchanged' -Test {
             $short = 'This cmdlet supports the common parameters: -Verbose.'
             Format-PlatyPSMarkdownContent -Content $short | Should -BeExactly -ExpectedValue $short

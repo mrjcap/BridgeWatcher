@@ -119,13 +119,11 @@ ELASTICSEARCH_HOST=es.example.com ELASTICSEARCH_API_KEY=<id>:<api_key> \
   docker compose --profile siem up -d
 ```
 
-`LOGSTASH_PORT` defaults to 5044, `ELASTICSEARCH_PORT` to 9200 and `ELASTICSEARCH_PROTOCOL` to https. Filebeat
-exits with a missing-field error when a required variable is unset, so a placeholder host is never contacted.
-
-Setting `ELASTICSEARCH_PROTOCOL=http` sends `ELASTICSEARCH_API_KEY` in clear text.
-Use it only on a trusted, isolated network; leave the default `https` everywhere else. A scheme in
-`ELASTICSEARCH_HOST` (for example `http://es.example.com`) overrides `ELASTICSEARCH_PROTOCOL`, so set the host
-as a bare name and check it for an `http://` prefix.
+The Elasticsearch output uses HTTPS only. Set `ELASTICSEARCH_HOST` to a bare hostname, IPv4 address, or
+bracketed IPv6 address, without a scheme, port, or path. Set the port separately with `ELASTICSEARCH_PORT`
+(default: 9200). Remove `ELASTICSEARCH_PROTOCOL` or leave it set to `https`. When using Elasticsearch,
+the Compose sidecar refuses other protocol values before starting Filebeat. The Logstash output still defaults
+to port 5044.
 
 Without Compose, bind-mount the log directory and point any shipper at it:
 

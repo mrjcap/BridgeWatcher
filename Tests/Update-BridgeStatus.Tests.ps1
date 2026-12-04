@@ -548,8 +548,8 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
                         }.GetNewClosure()
                         $webStub = {
                             [CmdletBinding()]
-                            param([string]$Uri, [int]$TimeoutSec, [switch]$UseBasicParsing, [string]$Method)
-                            $null = $Uri, $TimeoutSec, $UseBasicParsing, $Method
+                            param([string]$Uri, [int]$TimeoutSec, [switch]$UseBasicParsing, [string]$Method, [int]$MaximumRedirection)
+                            $null = $Uri, $TimeoutSec, $UseBasicParsing, $Method, $MaximumRedirection
                             [System.Threading.Monitor]::Enter($SyncState.SyncRoot)
                             try {
                                 $SyncState.Active++

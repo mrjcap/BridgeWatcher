@@ -31,10 +31,10 @@ function Invoke-BridgeOCRGoogleCloud {
         [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration,
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ApiKey,
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][ValidateScript({
-                if ([Uri]::IsWellFormedUriString($_, [UriKind]::Absolute)) {
+                if (Test-BridgeHttpsUrl -Url $_) {
                     $true
                 } else {
-                    throw "Η παράμετρος '$_' δεν είναι ένα έγκυρο απόλυτο URI."
+                    throw 'The OCR image must have an absolute HTTPS URL without embedded credentials.'
                 }
             })][string]$ImageUri
     )

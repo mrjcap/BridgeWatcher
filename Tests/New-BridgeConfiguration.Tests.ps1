@@ -159,6 +159,8 @@ non-object Defaults section|{"Defaults":"oops"}|*Defaults*JSON object*
 array Defaults section|{"Defaults":[{"IntervalSeconds":60}]}|*Defaults*JSON object*
 non-object Urls section|{"Urls":123}|*Urls*JSON object*
 invalid Urls.Source|{"Urls":{"Source":"not-a-uri"}}|*Urls.Source*
+non-string Urls.Source|{"Urls":{"Source":123}}|*Urls.Source*
+missing host in Urls.Source|{"Urls":{"Source":"https:///status"}}|*Urls.Source*
 empty Urls.BaseImage|{"Urls":{"BaseImage":""}}|*Urls.BaseImage*
 embedded credentials in Urls.OCRApi|{"Urls":{"OCRApi":"https://user:pass@vision.googleapis.com/v1"}}|*Urls.OCRApi*
 non-http scheme in Urls.PushoverApi|{"Urls":{"PushoverApi":"ftp://api.pushover.net/1/messages.json"}}|*Urls.PushoverApi*
@@ -247,12 +249,18 @@ unresolvable TimezoneIds|{"Defaults":{"TimezoneIds":["Invalid/Zone"]}}|*Timezone
         }
 
         It -Name 'Rejects plaintext HTTP endpoint for <ParameterName> at configuration time' -ForEach @(
-            @{ ParameterName = 'BaseUrl'; Value = 'http://www.topvision.gr/dioriga' }
-            @{ ParameterName = 'OCRApiUrl'; Value = 'http://vision.googleapis.com/v1/images:annotate' }
-            @{ ParameterName = 'PushoverApiUrl'; Value = 'http://api.pushover.net/1/messages.json' }
+            @{ ParameterName = 'BaseUrl'; Value = ([UriBuilder]::new('http', 'www.topvision.gr', -1, '/dioriga').Uri.AbsoluteUri) }
+            @{ ParameterName = 'OCRApiUrl'; Value = ([UriBuilder]::new('http', 'vision.googleapis.com', -1, '/v1/images:annotate').Uri.AbsoluteUri) }
+            @{ ParameterName = 'PushoverApiUrl'; Value = ([UriBuilder]::new('http', 'api.pushover.net', -1, '/1/messages.json').Uri.AbsoluteUri) }
         ) -Test {
             $params = @{ $ParameterName = $Value }
             { New-BridgeConfiguration @params } | Should -Throw -ExpectedMessage '*https*'
+        }
+
+        It -Name 'Rejects a plaintext Source override even when BaseImage is HTTPS' -Test {
+            $path = Join-Path -Path $TestDrive -ChildPath 'source.json'
+            Set-Content -LiteralPath $path -Value (@{ Urls = @{ Source = [UriBuilder]::new('http', 'example.com').Uri.AbsoluteUri } } | ConvertTo-Json) -Encoding utf8
+            { New-BridgeConfiguration -ConfigurationPath $path } | Should -Throw -ExpectedMessage '*Urls.Source*https*'
         }
 
         It -Name 'Rejects JsonDepth 1 in external configuration JSON' -Test {

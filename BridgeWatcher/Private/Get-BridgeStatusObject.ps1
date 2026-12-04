@@ -107,6 +107,9 @@ function Get-BridgeImageBuffer {
         [string]$Url,
         [int]$TimeoutSec = 60
     )
+    if (-not (Test-BridgeHttpsUrl -Url $Url)) {
+        throw [System.ArgumentException]::new('The image URL must be an absolute HTTPS URL without embedded credentials.')
+    }
     $response = Invoke-WebRequest -Uri $Url -TimeoutSec $TimeoutSec -UseBasicParsing -MaximumRedirection 0 -ErrorAction Stop -Method Get
     try {
         $rawStream = ($response.PSObject.Properties.Match('RawContentStream') | Select-Object -ExpandProperty Value -First 1) -as [System.IO.MemoryStream]

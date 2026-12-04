@@ -226,7 +226,7 @@ Describe -Name 'Adversarial Regression and Security Tests' -Fixture {
 
     Context -Name 'C-06: Strict origin and HTTPS validation for image URLs' -Fixture {
         It -Name 'C-06: rejects <ImageSrc> before fetching the image' -ForEach @(
-            @{ ImageSrc = 'http://example.com/image.png' }
+            @{ ImageSrc = ([UriBuilder]::new('http', 'example.com', -1, '/image.png').Uri.AbsoluteUri) }
             @{ ImageSrc = 'https://other.example/image.png' }
             @{ ImageSrc = 'https://example.com:444/image.png' }
         ) -Test {

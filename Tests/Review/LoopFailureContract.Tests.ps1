@@ -193,7 +193,7 @@ Describe -Name "Loop Failure Contract Review" -Fixture {
 function Test-NonCompliant {
     for (`$i = 1; `$i -le 3; `$i++) {
         try {
-            Invoke-RestMethod -Uri 'http://example.com'
+            Invoke-RestMethod -Uri 'https://example.com'
         } catch {
             Start-Sleep -Seconds 2
         }
@@ -210,7 +210,7 @@ function Test-NonCompliant {
 function Test-NonCompliant {
     while (`$true) {
         try {
-            Invoke-RestMethod -Uri 'http://example.com'
+            Invoke-RestMethod -Uri 'https://example.com'
         } catch {
             Start-Sleep -Seconds 2
         }
@@ -226,7 +226,7 @@ function Test-NonCompliant {
 function Test-Compliant {
     for (`$i = 1; `$i -le 3; `$i++) {
         try {
-            Invoke-RestMethod -Uri 'http://example.com'
+            Invoke-RestMethod -Uri 'https://example.com'
             break
         } catch {
             if (`$i -eq 3) {

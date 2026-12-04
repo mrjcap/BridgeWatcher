@@ -164,6 +164,7 @@ Describe -Name 'Invoke-TestSuite Orchestrator' -Fixture {
             Merge-ShardJUnitXml -InputFiles @($j1, $j2) -OutputPath $mergedOut
             Test-Path -LiteralPath $mergedOut | Should -BeTrue
             [xml]$doc = Get-Content -LiteralPath $mergedOut -Raw
+            $doc.DocumentElement.GetAttribute('noNamespaceSchemaLocation', [System.Xml.Schema.XmlSchema]::InstanceNamespace) | Should -BeExactly -ExpectedValue 'junit_schema_4.xsd'
             $doc.DocumentElement.GetAttribute('tests') | Should -Be -ExpectedValue '5'
             $doc.DocumentElement.GetAttribute('failures') | Should -Be -ExpectedValue '1'
             $doc.DocumentElement.GetAttribute('disabled') | Should -Be -ExpectedValue '1'

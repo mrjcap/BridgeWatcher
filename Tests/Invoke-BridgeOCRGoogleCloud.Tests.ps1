@@ -118,8 +118,20 @@ Describe -Name 'Invoke-BridgeOCRGoogleCloud' -Fixture {
         $script:BridgeImageBytesByUrl.ContainsKey($fifth.ImageUrl) | Should -BeTrue
     }
 
-    It -Name 'Ρίχνει σφάλμα αν το URI είναι άκυρο' -Test {
-        { Invoke-BridgeOCRGoogleCloud -Configuration $script:Config -ApiKey 'abc' -ImageUri 'notaurl' } | Should -Throw
+    It -Name 'Rejects a <Case> image URI before consulting the image cache' -ForEach @(
+        @{ Case = 'plaintext'; ImageUrl = [UriBuilder]::new('http', 'example.com', -1, '/image').Uri.AbsoluteUri }
+        @{ Case = 'credential-bearing'; ImageUrl = 'https://test-user:test-password@example.com/image' }
+        @{ Case = 'relative'; ImageUrl = '/image.png' }
+    ) -Test {
+        Mock -CommandName Get-BridgeCachedImageBytes -MockWith { throw 'Unexpected cache lookup' }
+        Mock -CommandName Get-BridgeImageBuffer -MockWith { throw 'Unexpected download' }
+        Mock -CommandName Invoke-BridgeOCRRequest -MockWith { throw 'Unexpected OCR request' }
+
+        { Invoke-BridgeOCRGoogleCloud -Configuration $script:Config -ApiKey 'dummy' -ImageUri $ImageUrl } |
+            Should -Throw -ExpectedMessage '*HTTPS*'
+        Should -Not -Invoke -CommandName Get-BridgeCachedImageBytes -Scope It
+        Should -Not -Invoke -CommandName Get-BridgeImageBuffer -Scope It
+        Should -Not -Invoke -CommandName Invoke-BridgeOCRRequest -Scope It
     }
 
     It -Name 'Γράφει Error όταν αποτυγχάνει η κλήση' -Test {

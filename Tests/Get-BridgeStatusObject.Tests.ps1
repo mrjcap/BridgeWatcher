@@ -10,7 +10,7 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
 
         <#
         .SYNOPSIS
-        Starts a single-response loopback HTTP server on an ephemeral port.
+        Starts a single-response loopback HTTPS server on an ephemeral port.
         .DESCRIPTION
         Binds a TcpListener on 127.0.0.1 without requiring Windows URL ACL reservations and serves one configured HTTP/1.1 response in a background runspace.
         .PARAMETER StatusCode
@@ -36,13 +36,27 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             $listener.Start()
             $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
             $requests = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+            $key = [System.Security.Cryptography.RSA]::Create(2048)
+            $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+                'CN=localhost', $key, [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+                [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+            $now = [DateTimeOffset]::UtcNow
+            $generated = $request.CreateSelfSigned($now.AddMinutes(-1), $now.AddHours(1))
+            try {
+                $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+                    $generated.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx))
+            } finally {
+                $generated.Dispose()
+            }
             $ps = [powershell]::Create()
             $null = $ps.AddScript({
-                param($ListenerObj, $Code, $Bytes, $Type, $Location, $RequestQueue)
+                param($ListenerObj, $Code, $Bytes, $Type, $Location, $RequestQueue, $Certificate)
                 try {
                     $client = $ListenerObj.AcceptTcpClient()
                     try {
-                        $stream = $client.GetStream()
+                        $ListenerObj.Stop()
+                        $stream = [System.Net.Security.SslStream]::new($client.GetStream())
+                        $stream.AuthenticateAsServer($Certificate, $false, [System.Security.Authentication.SslProtocols]::Tls12, $false)
                         $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::ASCII, $false, 1024, $true)
                         try {
                             $requestLine = $reader.ReadLine()
@@ -74,13 +88,15 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
                 } catch {
                     $null = $_
                 }
-            }).AddArgument($listener).AddArgument($StatusCode).AddArgument($BodyBytes).AddArgument($ContentType).AddArgument($RedirectLocation).AddArgument($requests)
+            }).AddArgument($listener).AddArgument($StatusCode).AddArgument($BodyBytes).AddArgument($ContentType).AddArgument($RedirectLocation).AddArgument($requests).AddArgument($cert)
 
             return [PSCustomObject]@{
+                Certificate = $cert
+                Key         = $key
                 Listener   = $listener
                 PowerShell = $ps
                 Handle     = $ps.BeginInvoke()
-                Url        = "http://127.0.0.1:$port/image.php"
+                Url        = "https://127.0.0.1:$port/image.php"
                 Requests   = $requests
             }
         }
@@ -110,6 +126,8 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
                 $null = $_
             } finally {
                 $Server.PowerShell.Dispose()
+                $Server.Certificate.Dispose()
+                $Server.Key.Dispose()
             }
         }
     }
@@ -160,7 +178,7 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
                 Location      = 'isthmia'
                 Status        = $script:Config.Statuses.ClosedWithSchedule
                 Timestamp     = '2025-04-10T13:00:00Z'
-                ImageSrc      = 'http://169.254.169.254/latest/meta-data/schedule.php'
+                ImageSrc      = 'https://169.254.169.254/latest/meta-data/schedule.php'
             }
             { Get-BridgeStatusObject @untrustedSplat } | Should -Throw -ErrorId '*INVALID_IMAGE_HOST*'
             Should -Invoke -CommandName Get-BridgeImageBuffer -Times 0 -Exactly
@@ -175,7 +193,7 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
         It -Name 'Rejects ImageSrc with <Case> using INVALID_IMAGE_HOST' -ForEach @(
             @{ Case = 'embedded credentials'; ImageSrc = 'https://user:secret@www.topvision.gr/dioriga/image-bridge-open-no-schedule.php' }
             @{ Case = 'protocol-relative untrusted host'; ImageSrc = '//evil.example/image-bridge-open-no-schedule.php' }
-            @{ Case = 'malformed URI syntax'; ImageSrc = 'http://[::1' }
+            @{ Case = 'malformed URI syntax'; ImageSrc = 'https://[::1' }
         ) -Test {
             Mock -CommandName Get-BridgeImageBuffer -MockWith { }
             {
@@ -321,11 +339,35 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             Should -Invoke -CommandName Get-BridgeImageBuffer -Times 6 -Exactly -Scope It
         }
 
-        It -Name 'Refuses HTTP redirects when downloading bridge images' -Test {
+        It -Name 'Rejects a <Case> URL at the image download boundary' -ForEach @(
+            @{ Case = 'plaintext'; ImageUrl = [UriBuilder]::new('http', 'example.com', -1, '/image').Uri.AbsoluteUri }
+            @{ Case = 'credential-bearing'; ImageUrl = 'https://test-user:test-password@example.com/image' }
+            @{ Case = 'relative'; ImageUrl = '/image.png' }
+        ) -Test {
+            Mock -CommandName Invoke-WebRequest -MockWith { throw 'Unexpected download' }
+            { Get-BridgeImageBuffer -Url $ImageUrl } | Should -Throw -ExpectedMessage '*HTTPS*'
+            Should -Invoke -CommandName Invoke-WebRequest -Times 0 -Exactly -Scope It
+        }
+
+        It -Name 'Does not follow redirects for <Client> requests' -ForEach @(
+            @{ Client = 'status' }
+            @{ Client = 'image' }
+        ) -Test {
+            $PSDefaultParameterValues = @{'Invoke-WebRequest:SkipCertificateCheck' = $true}
             $targetServer = Start-OneShotImageServer -StatusCode 200 -BodyBytes ([byte[]]@(1, 2, 3, 4))
             $redirectServer = Start-OneShotImageServer -StatusCode 302 -RedirectLocation $targetServer.Url
             try {
-                { Get-BridgeImageBuffer -Url $redirectServer.Url -TimeoutSec 5 } | Should -Throw
+                if ($Client -eq 'status') {
+                    . "$PSScriptRoot/../BridgeWatcher/Public/Get-BridgeStatus.ps1"
+                    . "$PSScriptRoot/../BridgeWatcher/Private/Get-BridgeHttpExceptionInfo.ps1"
+                    $config = New-BridgeConfiguration
+                    $config.Urls.Source = $redirectServer.Url
+                    $config.Defaults.HttpRequestTimeout = 2
+                    Mock -CommandName Start-Sleep -MockWith {}
+                    { Get-BridgeStatus -Configuration $config } | Should -Throw -ErrorId '*HTTP_ERROR*'
+                } else {
+                    { Get-BridgeImageBuffer -Url $redirectServer.Url -TimeoutSec 5 } | Should -Throw
+                }
                 $redirectServer.Requests.Count | Should -Be -ExpectedValue 1
                 $targetServer.Requests.Count | Should -Be -ExpectedValue 0
             } finally {
@@ -336,6 +378,7 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
 
         It -Name 'Preserves raw binary image bytes when server responds with text/plain; charset=iso-8859-1' -Test {
             $pngHeader = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+            $PSDefaultParameterValues = @{'Invoke-WebRequest:SkipCertificateCheck' = $true}
             $server = Start-OneShotImageServer -StatusCode 200 -BodyBytes $pngHeader -ContentType 'text/plain; charset=iso-8859-1'
             try {
                 $downloaded = Get-BridgeImageBuffer -Url $server.Url -TimeoutSec 5

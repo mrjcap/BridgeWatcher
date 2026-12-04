@@ -27,7 +27,7 @@ Describe -Name 'Test Get-BridgeStatus function' -Fixture {
             }
             Mock -CommandName Get-BridgeStatusFromHtml -MockWith {
                 return @(
-                    [pscustomobject]@{Location = 'Isthmia'; Status = 'Ανοιχτή'; Timestamp = $timestamp; ImageSrc = 'image1.jpg'; BaseUrl = 'http://localhost' }
+                    [pscustomobject]@{Location = 'Isthmia'; Status = 'Ανοιχτή'; Timestamp = $timestamp; ImageSrc = 'image1.jpg'; BaseUrl = 'https://localhost' }
                 )
             }
             Mock -CommandName Export-BridgeStatusJson -MockWith {
@@ -43,10 +43,43 @@ Describe -Name 'Test Get-BridgeStatus function' -Fixture {
             $result[0].Status | Should -Be -ExpectedValue 'Ανοιχτή'
 
             Should -Invoke -CommandName Invoke-WebRequest -Times 1 -Exactly -Scope It -ParameterFilter {
-                $TimeoutSec -eq $script:Config.Defaults.HttpRequestTimeout
+                $TimeoutSec -eq $script:Config.Defaults.HttpRequestTimeout -and $MaximumRedirection -eq 0
             }
             Should -Invoke -CommandName Get-BridgeStatusFromHtml -Times 1 -Exactly -Scope It
             Should -Invoke -CommandName Export-BridgeStatusJson -Times 1 -Exactly -Scope It
+        }
+    }
+
+    It -Name 'Rejects a mutated <Case> source before sending a request' -ForEach @(
+        @{ Case = 'plaintext'; Source = [UriBuilder]::new('http', 'example.com').Uri.AbsoluteUri }
+        @{ Case = 'credential-bearing'; Source = 'https://test-user:test-password@example.com/status' }
+        @{ Case = 'relative'; Source = '/status' }
+    ) -Test {
+        $config = New-BridgeConfiguration
+        $config.Urls.Source = $Source
+        Mock -CommandName Invoke-WebRequest -MockWith { throw 'Unexpected request' }
+        Mock -CommandName Start-Sleep -MockWith {}
+        { Get-BridgeStatus -Configuration $config } | Should -Throw -ExpectedMessage '*HTTPS*'
+        Should -Invoke -CommandName Invoke-WebRequest -Times 0 -Exactly -Scope It
+    }
+
+    It -Name 'Logs a fetch start without recording the source query' -Test {
+        $config = New-BridgeConfiguration
+        $config.Urls.Source = 'https://example.com:8443/status?token=fixture-token'
+        Mock -CommandName Write-BridgeLogSafe -MockWith {}
+        Mock -CommandName Invoke-WebRequest -MockWith { [pscustomobject]@{ Content = '<html></html>' } }
+        Mock -CommandName Get-BridgeStatusFromHtml -MockWith { [pscustomobject]@{ Location = 'Isthmia' } }
+
+        $null = Get-BridgeStatus -Configuration $config
+
+        Should -Invoke -CommandName Invoke-WebRequest -Times 1 -Exactly -Scope It -ParameterFilter {
+            [string]$Uri -eq 'https://example.com:8443/status?token=fixture-token'
+        }
+        Should -Invoke -CommandName Write-BridgeLogSafe -Times 1 -Exactly -Scope It -ParameterFilter {
+            $WarningPrefix -eq 'Status fetch start log write failed'
+        }
+        Should -Not -Invoke -CommandName Write-BridgeLogSafe -Scope It -ParameterFilter {
+            $Message -like '*fixture-token*'
         }
     }
 

@@ -18,10 +18,13 @@ function Invoke-BridgeStatusWebRequest {
         [Parameter(Mandatory)][ValidateNotNull()][System.Management.Automation.PSCmdlet]$Cmdlet
     )
 
+    if (-not (Test-BridgeHttpsUrl -Url $Uri)) {
+        throw [System.ArgumentException]::new('The status source must be an absolute HTTPS URL without embedded credentials.')
+    }
     $maxRetries = 3
     for ($i = 1; $i -le $maxRetries; $i++) {
         try {
-            return Invoke-WebRequest -Uri $Uri -TimeoutSec $Configuration.Defaults.HttpRequestTimeout -UseBasicParsing -ErrorAction 'Stop'
+            return Invoke-WebRequest -Uri $Uri -TimeoutSec $Configuration.Defaults.HttpRequestTimeout -UseBasicParsing -MaximumRedirection 0 -ErrorAction 'Stop'
         } catch {
             $httpError = $_
             $errInfo = Get-BridgeHttpExceptionInfo -Exception $httpError.Exception -FatalStatusCodes @(400, 401, 403, 404)
@@ -83,7 +86,7 @@ function Get-BridgeStatus {
     )
     process {
         $Uri = $Configuration.Urls.Source
-        Write-BridgeLogSafe -Configuration $Configuration -Stage $Configuration.LoggingConfig.InfoStage -Message "🌐 Λήψη περιεχομένου από: $Uri" -WarningPrefix 'Status fetch start log write failed'
+        Write-BridgeLogSafe -Configuration $Configuration -Stage $Configuration.LoggingConfig.InfoStage -Message '🌐 Λήψη περιεχομένου' -WarningPrefix 'Status fetch start log write failed'
         $response = Invoke-BridgeStatusWebRequest -Uri $Uri -Configuration $Configuration -Cmdlet $PSCmdlet
         $htmlData = $response.Content
         Write-BridgeLogSafe -Configuration $Configuration -Stage $Configuration.LoggingConfig.InfoStage -Message '🔍 Ανάλυση HTML για εύρεση καταστάσεων γέφυρας' -WarningPrefix 'HTML parsing start log write failed'
