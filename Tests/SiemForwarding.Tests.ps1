@@ -31,9 +31,10 @@ Describe -Name 'SIEM forwarding configuration' -Fixture {
         }
     }
 
-    It -Name 'Runs the endpoint guard before Filebeat' -Test {
-        $script:compose | Should -Match -RegularExpression 'command: \["/bin/bash", "/usr/share/filebeat/check-endpoint.sh", "filebeat", "--environment", "container"\]'
+    It -Name 'Runs the endpoint guard for Elasticsearch before Filebeat' -Test {
+        $script:compose | Should -Match -RegularExpression 'command: \["/bin/bash", "/usr/share/filebeat/start-filebeat.sh"\]'
         $script:compose | Should -Match -RegularExpression '\./Docker/check-endpoint\.sh:/usr/share/filebeat/check-endpoint\.sh:ro'
+        $script:compose | Should -Match -RegularExpression '\./Docker/start-filebeat\.sh:/usr/share/filebeat/start-filebeat\.sh:ro'
         $bash = if ($IsWindows -and (Test-Path -LiteralPath 'C:/Program Files/Git/bin/bash.exe')) {
             'C:/Program Files/Git/bin/bash.exe'
         } else { 'bash' }
