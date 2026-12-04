@@ -66,14 +66,10 @@ function Send-BridgePushover {
         [ValidateNotNullOrEmpty()][string]$Device,
         [ValidateNotNullOrEmpty()][string]$Title,
         [ValidateScript({
-            $parsedUri = $null
-            if ([uri]::IsWellFormedUriString($_, [UriKind]::Absolute) -and
-                [uri]::TryCreate($_, [UriKind]::Absolute, [ref]$parsedUri) -and
-                $parsedUri.Scheme -in @('http', 'https') -and
-                [string]::IsNullOrEmpty($parsedUri.UserInfo)) {
+            if (Test-BridgeHttpsUrl -Url $_) {
                 $true
             } else {
-                throw "The parameter '$_' is not a valid absolute http or https URI without embedded credentials."
+                throw 'The notification link must be an absolute HTTPS URL without embedded credentials.'
             }
         })]
         [string]$Url,

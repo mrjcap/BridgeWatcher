@@ -118,6 +118,13 @@ Describe -Name 'Invoke-BridgeOCRGoogleCloud' -Fixture {
         $script:BridgeImageBytesByUrl.ContainsKey($fifth.ImageUrl) | Should -BeTrue
     }
 
+    It -Name 'Rejects plaintext image URIs before consulting the image cache' -Test {
+        Mock -CommandName Get-BridgeCachedImageBytes -MockWith { throw 'Unexpected cache lookup' }
+        { Invoke-BridgeOCRGoogleCloud -Configuration $script:Config -ApiKey 'dummy' -ImageUri ([UriBuilder]::new('http', 'example.com', -1, '/image').Uri.AbsoluteUri) } |
+            Should -Throw -ExpectedMessage '*HTTPS*'
+        Should -Invoke -CommandName Get-BridgeCachedImageBytes -Times 0 -Exactly -Scope It
+    }
+
     It -Name 'Ρίχνει σφάλμα αν το URI είναι άκυρο' -Test {
         { Invoke-BridgeOCRGoogleCloud -Configuration $script:Config -ApiKey 'abc' -ImageUri 'notaurl' } | Should -Throw
     }

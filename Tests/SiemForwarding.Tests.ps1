@@ -19,7 +19,8 @@ Describe -Name 'SIEM forwarding configuration' -Fixture {
     }
 
     It -Name 'Takes the Elasticsearch target and API key from environment variables' -Test {
-        $script:elasticsearch | Should -Match -RegularExpression '\$\{ELASTICSEARCH_HOST\}'
+        $script:elasticsearch | Should -Match -RegularExpression 'hosts:\s*\["https://\$\{ELASTICSEARCH_HOST\}:\$\{ELASTICSEARCH_PORT:9200\}"\]'
+        $script:elasticsearch | Should -Not -Match -RegularExpression 'ELASTICSEARCH_PROTOCOL'
         $script:elasticsearch | Should -Match -RegularExpression 'api_key:\s*"\$\{ELASTICSEARCH_API_KEY\}"'
     }
 
@@ -28,6 +29,16 @@ Describe -Name 'SIEM forwarding configuration' -Fixture {
         foreach ($name in 'LOGSTASH_HOST', 'ELASTICSEARCH_HOST', 'ELASTICSEARCH_API_KEY') {
             $script:compose | Should -Match -RegularExpression "(?m)^\s+-\s+$name\s*$"
         }
+    }
+
+    It -Name 'Runs the endpoint guard before Filebeat' -Test {
+        $script:compose | Should -Match -RegularExpression 'command: \["/bin/bash", "/usr/share/filebeat/check-endpoint.sh", "filebeat", "--environment", "container"\]'
+        $script:compose | Should -Match -RegularExpression '\./Docker/check-endpoint\.sh:/usr/share/filebeat/check-endpoint\.sh:ro'
+        $bash = if ($IsWindows -and (Test-Path -LiteralPath 'C:/Program Files/Git/bin/bash.exe')) {
+            'C:/Program Files/Git/bin/bash.exe'
+        } else { 'bash' }
+        & $bash ("$PSScriptRoot/filebeat-endpoint.sh".Replace('\', '/'))
+        $LASTEXITCODE | Should -Be -ExpectedValue 0
     }
 
     It -Name 'Runs Filebeat with a read-only root filesystem and explicit writable paths' -Test {

@@ -52,7 +52,7 @@ Describe -Name 'Send-Pushover' -Fixture {
         { Send-BridgePushover @sendPushoverSplat -Configuration $script:Config } | Should -Not -Throw
     }
 
-    It -Name 'Αποδέχεται έγκυρο URL με http' -Test {
+    It -Name 'Rejects a plaintext notification link before sending' -Test {
         Mock -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -MockWith { return @{ status = 'ok' } }
         Mock -ModuleName BridgeWatcher -CommandName Write-BridgeLog -MockWith { }
 
@@ -60,10 +60,11 @@ Describe -Name 'Send-Pushover' -Fixture {
             PoUserKey = 'U'
             PoApiKey  = 'T'
             Message   = 'hello'
-            Url       = 'http://example.com'
+            Url       = ([UriBuilder]::new('http', 'example.com').Uri.AbsoluteUri)
         }
 
-        { Send-BridgePushover @sendPushoverSplat -Configuration $script:Config } | Should -Not -Throw
+        { Send-BridgePushover @sendPushoverSplat -Configuration $script:Config } | Should -Throw -ExpectedMessage '*HTTPS*'
+        Should -Invoke -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -Times 0 -Exactly -Scope It
     }
 
     It -Name 'Απορρίπτει άκυρο URL (<BadUrl>)' -TestCases @(

@@ -255,6 +255,12 @@ unresolvable TimezoneIds|{"Defaults":{"TimezoneIds":["Invalid/Zone"]}}|*Timezone
             { New-BridgeConfiguration @params } | Should -Throw -ExpectedMessage '*https*'
         }
 
+        It -Name 'Rejects a plaintext Source override even when BaseImage is HTTPS' -Test {
+            $path = Join-Path -Path $TestDrive -ChildPath 'source.json'
+            Set-Content -LiteralPath $path -Value (@{ Urls = @{ Source = [UriBuilder]::new('http', 'example.com').Uri.AbsoluteUri } } | ConvertTo-Json) -Encoding utf8
+            { New-BridgeConfiguration -ConfigurationPath $path } | Should -Throw -ExpectedMessage '*Urls.Source*https*'
+        }
+
         It -Name 'Rejects JsonDepth 1 in external configuration JSON' -Test {
             $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
             $null = New-Item -ItemType Directory -Path $caseDir -Force

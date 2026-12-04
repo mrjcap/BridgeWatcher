@@ -26,6 +26,7 @@ services:
   filebeat:
     image: docker.elastic.co/beats/filebeat:9.5.7@sha256:6249b9ebe009870253817e73276ada580751aba41844bbb7923f9b764d3e94ad
     container_name: bridgewatcher-filebeat
+    command: ["/bin/bash", "/usr/share/filebeat/check-endpoint.sh", "filebeat", "--environment", "container"]
     profiles:
       - siem
     restart: unless-stopped
@@ -47,6 +48,7 @@ services:
     volumes:
       - log-data:/var/log/bridgewatcher:ro
       - ${FILEBEAT_CONFIG:-./Docker/filebeat.yml}:/usr/share/filebeat/filebeat.yml:ro
+      - ./Docker/check-endpoint.sh:/usr/share/filebeat/check-endpoint.sh:ro
       - filebeat-data:/usr/share/filebeat/data
     depends_on:
       - bridgewatcher

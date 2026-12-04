@@ -27,7 +27,7 @@ Describe -Name 'Test Get-BridgeStatus function' -Fixture {
             }
             Mock -CommandName Get-BridgeStatusFromHtml -MockWith {
                 return @(
-                    [pscustomobject]@{Location = 'Isthmia'; Status = 'Ανοιχτή'; Timestamp = $timestamp; ImageSrc = 'image1.jpg'; BaseUrl = 'http://localhost' }
+                    [pscustomobject]@{Location = 'Isthmia'; Status = 'Ανοιχτή'; Timestamp = $timestamp; ImageSrc = 'image1.jpg'; BaseUrl = 'https://localhost' }
                 )
             }
             Mock -CommandName Export-BridgeStatusJson -MockWith {
@@ -43,11 +43,20 @@ Describe -Name 'Test Get-BridgeStatus function' -Fixture {
             $result[0].Status | Should -Be -ExpectedValue 'Ανοιχτή'
 
             Should -Invoke -CommandName Invoke-WebRequest -Times 1 -Exactly -Scope It -ParameterFilter {
-                $TimeoutSec -eq $script:Config.Defaults.HttpRequestTimeout
+                $TimeoutSec -eq $script:Config.Defaults.HttpRequestTimeout -and $MaximumRedirection -eq 0
             }
             Should -Invoke -CommandName Get-BridgeStatusFromHtml -Times 1 -Exactly -Scope It
             Should -Invoke -CommandName Export-BridgeStatusJson -Times 1 -Exactly -Scope It
         }
+    }
+
+    It -Name 'Rejects a mutated plaintext source before sending a request' -Test {
+        $config = New-BridgeConfiguration
+        $config.Urls.Source = ([UriBuilder]::new('http', 'example.com').Uri.AbsoluteUri)
+        Mock -CommandName Invoke-WebRequest -MockWith { throw 'Unexpected request' }
+        Mock -CommandName Start-Sleep -MockWith {}
+        { Get-BridgeStatus -Configuration $config } | Should -Throw -ExpectedMessage '*HTTPS*'
+        Should -Invoke -CommandName Invoke-WebRequest -Times 0 -Exactly -Scope It
     }
 
     Context -Name 'Αποτυχία ανάκτησης HTML' -Fixture {
