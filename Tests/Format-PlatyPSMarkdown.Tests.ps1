@@ -60,6 +60,17 @@ Describe -Name 'Format-PlatyPSMarkdown' -Fixture {
             Format-PlatyPSMarkdownContent -Content $content | Should -BeExactly -ExpectedValue $expected
         }
 
+        It -Name 'Preserves unrelated links and leaves the HTTPS help link unchanged' -Test {
+            $helpUri = [UriBuilder]::new('http', 'go.microsoft.com', -1, '/fwlink/')
+            $helpUri.Query = 'LinkID=113217'
+            $content = @(
+                "[about_CommonParameters]($($helpUri.Uri.AbsoluteUri))"
+                '[about_CommonParameters](https://go.microsoft.com/fwlink/?LinkID=113216)'
+            ) -join "`n"
+
+            Format-PlatyPSMarkdownContent -Content $content | Should -BeExactly -ExpectedValue $content
+        }
+
         It -Name 'Leaves a short CommonParameters paragraph unchanged' -Test {
             $short = 'This cmdlet supports the common parameters: -Verbose.'
             Format-PlatyPSMarkdownContent -Content $short | Should -BeExactly -ExpectedValue $short

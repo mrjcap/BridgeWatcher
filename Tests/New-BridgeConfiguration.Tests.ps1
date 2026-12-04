@@ -159,6 +159,8 @@ non-object Defaults section|{"Defaults":"oops"}|*Defaults*JSON object*
 array Defaults section|{"Defaults":[{"IntervalSeconds":60}]}|*Defaults*JSON object*
 non-object Urls section|{"Urls":123}|*Urls*JSON object*
 invalid Urls.Source|{"Urls":{"Source":"not-a-uri"}}|*Urls.Source*
+non-string Urls.Source|{"Urls":{"Source":123}}|*Urls.Source*
+missing host in Urls.Source|{"Urls":{"Source":"https:///status"}}|*Urls.Source*
 empty Urls.BaseImage|{"Urls":{"BaseImage":""}}|*Urls.BaseImage*
 embedded credentials in Urls.OCRApi|{"Urls":{"OCRApi":"https://user:pass@vision.googleapis.com/v1"}}|*Urls.OCRApi*
 non-http scheme in Urls.PushoverApi|{"Urls":{"PushoverApi":"ftp://api.pushover.net/1/messages.json"}}|*Urls.PushoverApi*
