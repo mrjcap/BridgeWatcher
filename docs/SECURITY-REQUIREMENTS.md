@@ -39,7 +39,8 @@ control A.8.26 (Application Security Requirements).
 | TLS version must be 1.2 or higher | `[Net.ServicePointManager]::SecurityProtocol` |
 | Certificate validation must not be disabled | Default .NET validation preserved |
 
-The HTTPS requirement covers `Source`, `BaseImage`, `OCRApi`, and `PushoverApi`.
+The HTTPS requirement covers `Source`, `BaseImage`, `OCRApi`, and `PushoverApi`. Status and image requests
+do not follow redirects, so set `Source` to the final HTTPS URL.
 
 ## 5. Data integrity
 
