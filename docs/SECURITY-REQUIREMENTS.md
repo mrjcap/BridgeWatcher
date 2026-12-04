@@ -10,7 +10,7 @@ control A.8.26 (Application Security Requirements).
 | All function parameters must declare types | `[string]`, `[int]`, `[PSCustomObject]` | PSScriptAnalyzer |
 | Mandatory params use `[Parameter(Mandatory)]` | Applied to all required params | Pester tests |
 | String params use `[ValidateNotNullOrEmpty()]` | Applied to credential and content params | PSScriptAnalyzer |
-| URL params must validate format and scheme | `[ValidateScript({ ([uri]$_).Scheme -eq 'https' -and [string]::IsNullOrEmpty(([uri]$_).UserInfo) })]` on API request URLs; `Assert-BridgeConfigurationUrl` requires the `https` scheme for `BaseImage`, `OCRApi` and `PushoverApi`, and `http` or `https` for `Source` | Runtime validation |
+| URL params must validate format and scheme | `[ValidateScript({ ([uri]$_).Scheme -eq 'https' -and [string]::IsNullOrEmpty(([uri]$_).UserInfo) })]` on API request URLs; `Assert-BridgeConfigurationUrl` requires the `https` scheme for `Source`, `BaseImage`, `OCRApi` and `PushoverApi` | Runtime validation |
 | File paths must be validated before use | `Test-Path` checks before file operations | Code review |
 
 ## 2. Error handling
@@ -35,7 +35,7 @@ control A.8.26 (Application Security Requirements).
 
 | Requirement | Implementation |
 | --- | --- |
-| All external API calls must use HTTPS | `https` scheme enforced on configured `BaseImage`, `OCRApi` and `PushoverApi` URLs at configuration time and before each request |
+| All external API calls must use HTTPS | `https` scheme enforced on configured `Source`, `BaseImage`, `OCRApi` and `PushoverApi` URLs at configuration time and before each request |
 | TLS version must be 1.2 or higher | `[Net.ServicePointManager]::SecurityProtocol` |
 | Certificate validation must not be disabled | Default .NET validation preserved |
 
