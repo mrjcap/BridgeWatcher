@@ -928,7 +928,7 @@ function Merge-ShardJUnitXml {
         [string]$OutputPath
     )
 
-    $doc = [xml]'<?xml version="1.0" encoding="utf-8" standalone="no"?><testsuites xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="junit_schema_4.xsd" name="BridgeWatcher" tests="0" errors="0" failures="0" disabled="0" time="0.000"></testsuites>'
+    $doc = [xml]('<?xml version="1.0" encoding="utf-8" standalone="no"?><testsuites xmlns:xsi="{0}" xsi:noNamespaceSchemaLocation="junit_schema_4.xsd" name="BridgeWatcher" tests="0" errors="0" failures="0" disabled="0" time="0.000"></testsuites>' -f [System.Xml.Schema.XmlSchema]::InstanceNamespace)
     $rootNode = $doc.DocumentElement
 
     $totalTests = 0

@@ -178,7 +178,7 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
                 Location      = 'isthmia'
                 Status        = $script:Config.Statuses.ClosedWithSchedule
                 Timestamp     = '2025-04-10T13:00:00Z'
-                ImageSrc      = 'http://169.254.169.254/latest/meta-data/schedule.php'
+                ImageSrc      = 'https://169.254.169.254/latest/meta-data/schedule.php'
             }
             { Get-BridgeStatusObject @untrustedSplat } | Should -Throw -ErrorId '*INVALID_IMAGE_HOST*'
             Should -Invoke -CommandName Get-BridgeImageBuffer -Times 0 -Exactly
@@ -193,7 +193,7 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
         It -Name 'Rejects ImageSrc with <Case> using INVALID_IMAGE_HOST' -ForEach @(
             @{ Case = 'embedded credentials'; ImageSrc = 'https://user:secret@www.topvision.gr/dioriga/image-bridge-open-no-schedule.php' }
             @{ Case = 'protocol-relative untrusted host'; ImageSrc = '//evil.example/image-bridge-open-no-schedule.php' }
-            @{ Case = 'malformed URI syntax'; ImageSrc = 'http://[::1' }
+            @{ Case = 'malformed URI syntax'; ImageSrc = 'https://[::1' }
         ) -Test {
             Mock -CommandName Get-BridgeImageBuffer -MockWith { }
             {

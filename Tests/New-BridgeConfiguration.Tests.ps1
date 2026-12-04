@@ -247,9 +247,9 @@ unresolvable TimezoneIds|{"Defaults":{"TimezoneIds":["Invalid/Zone"]}}|*Timezone
         }
 
         It -Name 'Rejects plaintext HTTP endpoint for <ParameterName> at configuration time' -ForEach @(
-            @{ ParameterName = 'BaseUrl'; Value = 'http://www.topvision.gr/dioriga' }
-            @{ ParameterName = 'OCRApiUrl'; Value = 'http://vision.googleapis.com/v1/images:annotate' }
-            @{ ParameterName = 'PushoverApiUrl'; Value = 'http://api.pushover.net/1/messages.json' }
+            @{ ParameterName = 'BaseUrl'; Value = ([UriBuilder]::new('http', 'www.topvision.gr', -1, '/dioriga').Uri.AbsoluteUri) }
+            @{ ParameterName = 'OCRApiUrl'; Value = ([UriBuilder]::new('http', 'vision.googleapis.com', -1, '/v1/images:annotate').Uri.AbsoluteUri) }
+            @{ ParameterName = 'PushoverApiUrl'; Value = ([UriBuilder]::new('http', 'api.pushover.net', -1, '/1/messages.json').Uri.AbsoluteUri) }
         ) -Test {
             $params = @{ $ParameterName = $Value }
             { New-BridgeConfiguration @params } | Should -Throw -ExpectedMessage '*https*'

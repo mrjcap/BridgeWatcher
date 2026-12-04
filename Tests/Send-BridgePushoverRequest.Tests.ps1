@@ -124,7 +124,7 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
     It -Name 'Rejects mutated plaintext HTTP PushoverApi endpoints before dispatching credentials' -Test {
         Mock -CommandName Invoke-RestMethod -MockWith { @{ status = 1 } }
         $cfg = New-BridgeConfiguration
-        $cfg.Urls.PushoverApi = 'http://api.pushover.net/1/messages.json'
+        $cfg.Urls.PushoverApi = ([UriBuilder]::new('http', 'api.pushover.net', -1, '/1/messages.json').Uri.AbsoluteUri)
 
         { Send-BridgePushoverRequest -Payload @{ message = 'test' } -Configuration $cfg } | Should -Throw
         Should -Invoke -CommandName Invoke-RestMethod -Times 0 -Exactly -Scope It

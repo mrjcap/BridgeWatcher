@@ -142,7 +142,7 @@ Describe -Name 'Retry Jitter Requirement Review' -Fixture {
 function Test-BadMock {
     for (`$i = 1; `$i -le 3; `$i++) {
         try {
-            Invoke-WebRequest -Uri 'http://example.com'
+            Invoke-WebRequest -Uri 'https://example.com'
         } catch {
             Start-Sleep -Seconds 5
         }
@@ -159,7 +159,7 @@ function Test-BadMock {
 function Test-BadMock {
     for (`$i = 1; `$i -le 3; `$i++) {
         try {
-            Invoke-RestMethod -Uri 'http://example.com'
+            Invoke-RestMethod -Uri 'https://example.com'
         } catch {
             `$sleep = [Math]::Pow(2, `$i)
             Start-Sleep -Seconds `$sleep
@@ -177,7 +177,7 @@ function Test-BadMock {
 function Test-GoodMock {
     for (`$i = 1; `$i -le 3; `$i++) {
         try {
-            Invoke-RestMethod -Uri 'http://example.com'
+            Invoke-RestMethod -Uri 'https://example.com'
         } catch {
             `$sleep = [Math]::Pow(2, `$i)
             `$jitter = Get-Random -Minimum 0 -Maximum 3
