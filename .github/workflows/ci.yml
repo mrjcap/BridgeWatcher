@@ -275,15 +275,6 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-pwsh-${{ env.POWERSHELL_VERSION }}-pester-${{ env.PESTER_VERSION }}-pssa-${{ env.PSSA_VERSION }}-
 
-      - name: Restore historical test timings (main)
-        id: timings_cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /tmp/bridgewatcher-timings
-          key: timings-main-${{ github.sha }}
-          restore-keys: |
-            timings-main-
-
       - name: Verify or install pinned PowerShell modules
         shell: pwsh
         env:
@@ -348,17 +339,14 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $cachedTimings = '/tmp/bridgewatcher-timings/test-timings.json'
-          $seedTimings = './Tests/test-timings.seed.json'
-          $timingsIn = if (Test-Path -LiteralPath $cachedTimings) { $cachedTimings } elseif (Test-Path -LiteralPath $seedTimings) { $seedTimings } else { '' }
           $sharedSeed = [int](([long]$env:RUN_ID % 2147483000) + [long]$env:RUN_ATTEMPT)
-          Write-Output "Running unit test shard $($env:SHARD_INDEX)/$($env:SHARD_COUNT) with shared seed=$sharedSeed (timings source: $timingsIn)."
+          Write-Output "Running unit test shard $($env:SHARD_INDEX)/$($env:SHARD_COUNT) with shared seed=$sharedSeed."
           $shardParams = @{
             ShardCount = [int]$env:SHARD_COUNT
             ShardIndex = [int]$env:SHARD_INDEX
             Shuffle = $true
             Seed = $sharedSeed
-            TimingsPath = $timingsIn
+            TimingsPath = './Tests/test-timings.seed.json'
             EmitShardArtifactsDirectory = "./shard-output/shard-$($env:SHARD_INDEX)"
             CoverageThreshold = 100
           }
@@ -524,13 +512,6 @@ jobs:
             -TestResultOutputPath './testResults.xml' `
             -RecordTimingsPath '/tmp/bridgewatcher-timings/test-timings.json' `
             -CoverageThreshold 100
-
-      - name: Save per-file test timings (main only)
-        if: ${{ steps.merge_shards.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /tmp/bridgewatcher-timings
-          key: timings-main-${{ github.sha }}
 
       - name: Upload merged test and coverage artifacts
         if: steps.merge_shards.outcome == 'success'
