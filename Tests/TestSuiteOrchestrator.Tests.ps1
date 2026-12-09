@@ -24,6 +24,15 @@ Describe -Name 'Invoke-TestSuite Orchestrator' -Fixture {
     }
 
     Context -Name 'Balanced shard partitioning and completeness verification' -Fixture {
+        It -Name 'Assigns CI unit shards from the same checked-in timing file' -Test {
+            $workflowPath = Join-Path -Path $script:repoRoot -ChildPath '.github/workflows/ci.yml'
+            $workflow = Get-Content -LiteralPath $workflowPath -Raw
+            $unitJob = [regex]::Match($workflow, '(?ms)^  unit-tests:\s*\n.*?(?=^  [\w-]+:|\z)').Value
+            $unitJob | Should -Match -RegularExpression "(?m)^\s+TimingsPath\s*=\s*'\./Tests/test-timings\.seed\.json'\s*$"
+            $seedPath = Join-Path -Path $script:repoRoot -ChildPath 'Tests/test-timings.seed.json'
+            (Get-HistoricalTestTiming -Path $seedPath).Count | Should -BeGreaterThan -ExpectedValue 0
+        }
+
         It -Name 'Balances heavy test files across shards using LPT timings and falls back safely for unmeasured files' -Test {
             $root = Join-Path -Path $TestDrive -ChildPath 'repo'
             $files = @(
