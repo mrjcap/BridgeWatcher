@@ -1,7 +1,7 @@
 FROM mcr.microsoft.com/dotnet/runtime:11.0.1-alpine3.25-amd64@sha256:bb6e07a1d73a19288b6a2b7a0d2c509046a8b2a6a73196c60f9ebf2c171cf666
 
 # renovate: datasource=github-releases depName=PowerShell/PowerShell
-ARG POWERSHELL_VERSION=7.7.0
+ARG POWERSHELL_VERSION=7.7.1
 ARG PUID=99
 ARG PGID=100
 
