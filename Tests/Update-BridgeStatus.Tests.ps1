@@ -287,6 +287,56 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
             (Get-BridgePreviousStatus -InputFile $params.OutputFile -Configuration $script:Config).GefyraStatus | Should -BeExactly -ExpectedValue $script:Config.Statuses.Open
         }
 
+        It -Name 'Replays the detailed schedule only if its checkpoint failed: <Case>' -ForEach @(
+            @{ Case = 'failed'; FailCheckpoint = $true; FirstHash = 'A'; FirstWrites = 1; TotalSends = 2 }
+            @{ Case = 'saved'; FailCheckpoint = $false; FirstHash = 'B'; FirstWrites = 2; TotalSends = 1 }
+        ) -Test {
+            $snapshot = Join-Path -Path $TestDrive -ChildPath "schedule-$Case.json"
+            $params = @{
+                OutputFile = $snapshot; Configuration = $script:Config; Confirm = $false
+                ApiKey = 'ocr'; PoUserKey = 'user'; PoApiKey = 'app'
+            }
+            $seed = [pscustomobject]@{
+                GefyraName = $script:Config.BridgeNames.isthmia; GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+                ImageHash = 'A'; ImageUrl = 'https://example.com/schedule'; Timestamp = '2030-01-15T10:00:00Z'
+            }
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            (Export-BridgeStatusJson -Data $seed -Path $snapshot -Configuration $script:Config -Confirm:$false).Success | Should -BeTrue
+            Mock -CommandName Get-BridgeStatus -MockWith {
+                $current = $seed.PSObject.Copy()
+                $current.ImageHash = 'B'
+                $current
+            }
+            Mock -CommandName Invoke-BridgeOCRGoogleCloud -MockWith {
+                [pscustomobject]@{ From = '15/01/2030 11:30'; To = '15/01/2030 12:00' }
+            }
+            Mock -CommandName Send-BridgePushover -MockWith {}
+            $detailed = { $Message -like '*15/01/2030 11:30*15/01/2030 12:00*' }
+            $fault = @{ Armed = $FailCheckpoint }
+            Mock -CommandName Invoke-BridgeFileReplace -MockWith {
+                if ($fault.Armed) {
+                    $fault.Armed = $false
+                    throw [System.IO.IOException]::new('First schedule checkpoint failed before replacement')
+                }
+                [System.IO.File]::Replace($SourcePath, $DestinationPath, $BackupPath)
+            }
+
+            if ($FailCheckpoint) {
+                { Update-BridgeStatus @params } | Should -Throw -ExpectedMessage '*First schedule checkpoint failed before replacement*'
+            } else {
+                $null = Update-BridgeStatus @params
+            }
+            Should -Invoke -CommandName Send-BridgePushover -Times 1 -Exactly -Scope It -ParameterFilter $detailed
+            Should -Invoke -CommandName Invoke-BridgeFileReplace -Times $FirstWrites -Exactly -Scope It
+            (Get-BridgePreviousStatus -InputFile $snapshot -Configuration $script:Config).ImageHash | Should -BeExactly -ExpectedValue $FirstHash
+
+            $null = Update-BridgeStatus @params
+            Should -Invoke -CommandName Send-BridgePushover -Times $TotalSends -Exactly -Scope It -ParameterFilter $detailed
+            Should -Invoke -CommandName Send-BridgePushover -Times $TotalSends -Exactly -Scope It
+            Should -Invoke -CommandName Invoke-BridgeFileReplace -Times 3 -Exactly -Scope It
+            (Get-BridgePreviousStatus -InputFile $snapshot -Configuration $script:Config).ImageHash | Should -BeExactly -ExpectedValue 'B'
+        }
+
         It -Name 'Retries an image-level Vision error and sends the recovered schedule' -Test {
             $params = @{
                 OutputFile = (Join-Path -Path $TestDrive -ChildPath 'vision-recovery.json'); Configuration = $script:Config
