@@ -1,4 +1,4 @@
-FROM mcr.microsoft.com/dotnet/runtime:11.0.0-alpine3.24-amd64@sha256:a0ac7a4038d29b72ac0d40039afecf22fe2f9872e077dd6d929db5d31d3ccd65
+FROM mcr.microsoft.com/dotnet/runtime:11.0.1-alpine3.25-amd64@sha256:bb6e07a1d73a19288b6a2b7a0d2c509046a8b2a6a73196c60f9ebf2c171cf666
 
 # renovate: datasource=github-releases depName=PowerShell/PowerShell
 ARG POWERSHELL_VERSION=7.7.0
