@@ -287,9 +287,10 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
             (Get-BridgePreviousStatus -InputFile $params.OutputFile -Configuration $script:Config).GefyraStatus | Should -BeExactly -ExpectedValue $script:Config.Statuses.Open
         }
 
-        It -Name 'Replays the detailed schedule only if its checkpoint failed: <Case>' -ForEach @(
-            @{ Case = 'failed'; FailCheckpoint = $true; FirstHash = 'A'; FirstWrites = 1; TotalSends = 2 }
-            @{ Case = 'saved'; FailCheckpoint = $false; FirstHash = 'B'; FirstWrites = 1; TotalSends = 1 }
+        It -Name 'Avoids replaying a delivered schedule in the same process after checkpoint failure and replays only after a process restart: <Case>' -ForEach @(
+            @{ Case = 'same-process-recovery'; FailCheckpoint = $true; SimulateRestart = $false; FirstHash = 'A'; TotalSends = 1 }
+            @{ Case = 'restart-after-failed-checkpoint'; FailCheckpoint = $true; SimulateRestart = $true; FirstHash = 'A'; TotalSends = 2 }
+            @{ Case = 'saved'; FailCheckpoint = $false; SimulateRestart = $false; FirstHash = 'B'; TotalSends = 1 }
         ) -Test {
             $snapshot = Join-Path -Path $TestDrive -ChildPath "schedule-$Case.json"
             $params = @{
@@ -327,9 +328,12 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
                 $null = Update-BridgeStatus @params
             }
             Should -Invoke -CommandName Send-BridgePushover -Times 1 -Exactly -Scope It -ParameterFilter $detailed
-            Should -Invoke -CommandName Invoke-BridgeFileReplace -Times $FirstWrites -Exactly -Scope It
+            Should -Invoke -CommandName Invoke-BridgeFileReplace -Times 1 -Exactly -Scope It
             (Get-BridgePreviousStatus -InputFile $snapshot -Configuration $script:Config).ImageHash | Should -BeExactly -ExpectedValue $FirstHash
 
+            if ($SimulateRestart) {
+                $script:PendingCheckpointBySnapshot.Clear()
+            }
             $null = Update-BridgeStatus @params
             Should -Invoke -CommandName Send-BridgePushover -Times $TotalSends -Exactly -Scope It -ParameterFilter $detailed
             Should -Invoke -CommandName Send-BridgePushover -Times $TotalSends -Exactly -Scope It
