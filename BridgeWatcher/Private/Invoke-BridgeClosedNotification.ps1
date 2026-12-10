@@ -165,11 +165,7 @@ function Invoke-BridgeScheduledClosureNotification {
     }
     Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Notification.Configuration
     Write-Warning -Message "OCR failed for $($entryImageUrl): $($ocrError.Exception.Message)"
-    $fallbackMarker = if ($failedHash) { $failedHash } else { '*' }
-    if ($notifiedHash -in @('*', $fallbackMarker)) {
-        if ($notifiedHash -ne $fallbackMarker) {
-            Set-BridgeEntryProperty -Entry $entry -PropertyName 'FallbackNotifiedImageHash' -Value $fallbackMarker
-        }
+    if ($failedHash -and $failedHash -eq $notifiedHash) {
         return
     }
     $fallback = @{
@@ -177,7 +173,9 @@ function Invoke-BridgeScheduledClosureNotification {
         Message = "Δεν κατέστη δυνατή η αυτόματη ανάγνωση του προγράμματος κλεισίματος. Δείτε την εικόνα εδώ: $entryImageUrl"
     }
     Send-BridgeNotification @Notification @fallback
-    Set-BridgeEntryProperty -Entry $entry -PropertyName 'FallbackNotifiedImageHash' -Value $fallbackMarker
+    if ($failedHash) {
+        Set-BridgeEntryProperty -Entry $entry -PropertyName 'FallbackNotifiedImageHash' -Value $failedHash
+    }
 }
 
 <#

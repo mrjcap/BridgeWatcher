@@ -1058,6 +1058,36 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
         $events.Count | Should -Be -ExpectedValue 1
         $events[0].Type | Should -Be -ExpectedValue 'Closed'
     }
+
+    It -Name 'Does not carry a legacy wildcard fallback marker onto a hashed schedule update and preserves prior To (dictionary: <AsDictionary>)' -TestCases @(
+        @{ AsDictionary = $false }
+        @{ AsDictionary = $true }
+    ) -Test {
+        param([bool]$AsDictionary)
+        $prev = @{
+            GefyraName                = 'Ισθμία'
+            GefyraStatus              = $script:Config.Statuses.ClosedWithSchedule
+            ImageUrl                  = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+            ImageHash                 = $null
+            FallbackNotifiedImageHash = '*'
+            To                        = '15/01/2030 12:00'
+        }
+        $curr = @{
+            GefyraName   = 'Ισθμία'
+            GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?2'
+            ImageHash    = 'hashB'
+        }
+        if (-not $AsDictionary) {
+            $prev = [pscustomobject]$prev
+            $curr = [pscustomobject]$curr
+        }
+        $events = @(Invoke-BridgeStatusComparison -PreviousState @($prev) -CurrentState @($curr) -Configuration $script:Config)
+        $events.Count | Should -Be -ExpectedValue 1
+        $events[0].Type | Should -Be -ExpectedValue 'Closed'
+        (Get-BridgeOptionalProperty -InputObject $curr -PropertyName 'FallbackNotifiedImageHash') | Should -BeNullOrEmpty
+        $curr.To | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
+    }
 }
 }
 
