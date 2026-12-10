@@ -5,7 +5,7 @@
 Computes a content stamp for a snapshot file path.
 
 .DESCRIPTION
-Returns MISSING when the file does not exist or an uppercase SHA-256 hex digest of its bytes when present.
+Returns MISSING when the file does not exist or a composite LastWriteTimeUtc.Ticks, Length, and uppercase SHA-256 stamp when present.
 
 .PARAMETER Path
 The resolved filesystem path of the snapshot file.
