@@ -211,6 +211,21 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
             $CurrentState[0].GefyraName -eq $script:Config.BridgeNames.poseidonia
         }
 
+        $prevSeed = @(Get-BridgePreviousStatus -InputFile $script:OutputFile -Configuration $script:Config)
+        $prevSeed[0].GefyraStatus = $script:Config.Statuses.ClosedForMaintenance
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ Prev = $prevSeed; Out = $script:OutputFile; Cfg = $script:Config } -ScriptBlock {
+            $null = Export-BridgeStatusJson -Data $Prev -Path $Out -Configuration $Cfg -Confirm:$false
+        }
+        $script:FailOnce = $true
+        { Update-BridgeStatus @script:Update } | Should -Throw -ExpectedMessage '*Simulated disk error*'
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ Prev = $prevSeed; Out = $script:OutputFile; Cfg = $script:Config } -ScriptBlock {
+            $null = Export-BridgeStatusJson -Data $Prev -Path $Out -Configuration $Cfg -Confirm:$false
+        }
+        $null = Update-BridgeStatus @script:Update
+        Should -Invoke -ModuleName BridgeWatcher -CommandName Invoke-BridgeOpenedNotification -Times 4 -Exactly -Scope It -ParameterFilter {
+            $CurrentState[0].GefyraName -eq $script:Config.BridgeNames.poseidonia
+        }
+
         InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $TestDrive } -ScriptBlock {
             $script:PendingCheckpointBySnapshot.Clear()
             $dummy = @([pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Ανοιχτή' })

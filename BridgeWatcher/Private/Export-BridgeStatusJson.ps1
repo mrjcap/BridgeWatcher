@@ -250,6 +250,10 @@ function Export-BridgeStatusJson {
 
                 $json = ConvertTo-Json -InputObject $dataToExport -Depth $resolvedDepth -Compress
                 Write-BridgeAtomicJson -Path $Path -JsonContent $json
+                if (Get-Command -Name 'Clear-BridgePendingSnapshot' -CommandType Function -ErrorAction SilentlyContinue) {
+                    $resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+                    Clear-BridgePendingSnapshot -ResolvedSnapshot $resolvedPath
+                }
 
                 $writeBridgeLogSplat = @{
                     Stage   = $analysisStage

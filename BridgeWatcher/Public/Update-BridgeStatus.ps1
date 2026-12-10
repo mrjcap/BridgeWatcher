@@ -16,13 +16,15 @@ function Get-BridgeSnapshotFileStamp {
     param (
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Path
     )
-    if (-not [System.IO.File]::Exists($Path)) {
+    $info = [System.IO.FileInfo]::new($Path)
+    if (-not $info.Exists) {
         return 'MISSING'
     }
     $bytes = [System.IO.File]::ReadAllBytes($Path)
     $sha256 = [System.Security.Cryptography.SHA256]::Create()
     try {
-        return ([System.BitConverter]::ToString($sha256.ComputeHash($bytes)) -replace '-')
+        $digest = ([System.BitConverter]::ToString($sha256.ComputeHash($bytes)) -replace '-')
+        return "$($info.LastWriteTimeUtc.Ticks):$($info.Length):$digest"
     } finally {
         $sha256.Dispose()
     }
