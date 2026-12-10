@@ -229,6 +229,28 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
         Assert-OpenedAlertCount -BridgeName $script:Config.BridgeNames.isthmia -Times 1
     }
 
+    It -Name 'Keeps pending checkpoints separate for Linux snapshot paths that differ only by case' -Skip:($IsLinux -ne $true) -Test {
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $TestDrive; Cfg = $script:Config } -ScriptBlock {
+            $lower = Join-Path -Path $Dir -ChildPath 'case-checkpoint.json'
+            $upper = Join-Path -Path $Dir -ChildPath 'Case-checkpoint.json'
+            try {
+                Save-BridgePendingSnapshot -ResolvedSnapshot $lower -CheckpointState @([pscustomobject]@{ GefyraName = 'Lower' })
+                @(Resolve-BridgePreviousSnapshot -OutputFile $upper -ResolvedSnapshot $upper -Configuration $Cfg).Count | Should -Be -ExpectedValue 0
+
+                Save-BridgePendingSnapshot -ResolvedSnapshot $upper -CheckpointState @([pscustomobject]@{ GefyraName = 'Upper' })
+                (Resolve-BridgePreviousSnapshot -OutputFile $lower -ResolvedSnapshot $lower -Configuration $Cfg).GefyraName | Should -Be -ExpectedValue 'Lower'
+                (Resolve-BridgePreviousSnapshot -OutputFile $upper -ResolvedSnapshot $upper -Configuration $Cfg).GefyraName | Should -Be -ExpectedValue 'Upper'
+
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $upper
+                @(Resolve-BridgePreviousSnapshot -OutputFile $upper -ResolvedSnapshot $upper -Configuration $Cfg).Count | Should -Be -ExpectedValue 0
+                (Resolve-BridgePreviousSnapshot -OutputFile $lower -ResolvedSnapshot $lower -Configuration $Cfg).GefyraName | Should -Be -ExpectedValue 'Lower'
+            } finally {
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $lower
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $upper
+            }
+        }
+    }
+
     It -Name 'Discards a stale pending checkpoint when the snapshot file changes externally and bounds cache entries' -Test {
         $fault = @{ Armed = $true }
         Register-SingleReplaceFailureMock -FaultState $fault -ErrorMessage 'Simulated disk error'

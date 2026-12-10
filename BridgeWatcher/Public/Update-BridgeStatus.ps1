@@ -1,4 +1,9 @@
-﻿$script:PendingCheckpointBySnapshot = [System.Collections.Generic.Dictionary[string, hashtable]]::new([System.StringComparer]::OrdinalIgnoreCase)
+﻿$snapshotPathComparers = @{
+    $true  = [System.StringComparer]::OrdinalIgnoreCase
+    $false = [System.StringComparer]::Ordinal
+}
+$isWindowsPlatform = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
+$script:PendingCheckpointBySnapshot = [System.Collections.Generic.Dictionary[string, hashtable]]::new($snapshotPathComparers[$isWindowsPlatform])
 
 <#
 .SYNOPSIS
