@@ -289,7 +289,7 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
 
         It -Name 'Replays the detailed schedule only if its checkpoint failed: <Case>' -ForEach @(
             @{ Case = 'failed'; FailCheckpoint = $true; FirstHash = 'A'; FirstWrites = 1; TotalSends = 2 }
-            @{ Case = 'saved'; FailCheckpoint = $false; FirstHash = 'B'; FirstWrites = 2; TotalSends = 1 }
+            @{ Case = 'saved'; FailCheckpoint = $false; FirstHash = 'B'; FirstWrites = 1; TotalSends = 1 }
         ) -Test {
             $snapshot = Join-Path -Path $TestDrive -ChildPath "schedule-$Case.json"
             $params = @{
@@ -333,7 +333,7 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
             $null = Update-BridgeStatus @params
             Should -Invoke -CommandName Send-BridgePushover -Times $TotalSends -Exactly -Scope It -ParameterFilter $detailed
             Should -Invoke -CommandName Send-BridgePushover -Times $TotalSends -Exactly -Scope It
-            Should -Invoke -CommandName Invoke-BridgeFileReplace -Times 3 -Exactly -Scope It
+            Should -Invoke -CommandName Invoke-BridgeFileReplace -Times 2 -Exactly -Scope It
             (Get-BridgePreviousStatus -InputFile $snapshot -Configuration $script:Config).ImageHash | Should -BeExactly -ExpectedValue 'B'
         }
 

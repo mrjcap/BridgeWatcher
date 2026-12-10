@@ -278,13 +278,15 @@ function Update-BridgeStatus {
                 $PSCmdlet.ThrowTerminatingError($notificationFailures[0])
             }
 
-            $exportBridgeStatusJsonSplat = @{
-                Data          = $snapshotCurrent
-                Path          = $OutputFile
-                Configuration = $Configuration
+            if ($notifiedBridgeNames.Count -eq 0) {
+                $exportBridgeStatusJsonSplat = @{
+                    Data          = $snapshotCurrent
+                    Path          = $OutputFile
+                    Configuration = $Configuration
+                }
+                $exportResult = Export-BridgeStatusJson @exportBridgeStatusJsonSplat
+                Assert-BridgeSnapshotExport -ExportResult $exportResult -OutputFile $OutputFile -Cmdlet $PSCmdlet
             }
-            $exportResult = Export-BridgeStatusJson @exportBridgeStatusJsonSplat
-            Assert-BridgeSnapshotExport -ExportResult $exportResult -OutputFile $OutputFile -Cmdlet $PSCmdlet
             $writeBridgeLogSplat.Message = 'Finished comparison and saved snapshot.'
             Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Update completion log write failed'
             return $snapshotCurrent

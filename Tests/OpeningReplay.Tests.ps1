@@ -70,11 +70,11 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
         $null = Update-BridgeStatus @params
         Should -Invoke -CommandName Invoke-BridgeOpenedNotification -ModuleName BridgeWatcher -Times 0 -Exactly
         Should -Invoke -CommandName Invoke-BridgeClosedNotification -ModuleName BridgeWatcher -Times 1 -Exactly
-        $poll.Writes.Count | Should -Be -ExpectedValue 2
+        $poll.Writes.Count | Should -Be -ExpectedValue 1
         $poll.Now = $endUtc
         $null = Update-BridgeStatus @params
         Should -Invoke -CommandName Invoke-BridgeOpenedNotification -ModuleName BridgeWatcher -Times 0 -Exactly
-        $poll.Writes.Count | Should -Be -ExpectedValue 3
+        $poll.Writes.Count | Should -Be -ExpectedValue 2
         foreach ($snapshot in $poll.Writes) {
             $bridge = $snapshot | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
             foreach ($property in $saved.PSObject.Properties.Name) {

@@ -1,4 +1,4 @@
-﻿BeforeAll -Scriptblock {
+BeforeAll -Scriptblock {
     Import-Module -Name "$PSScriptRoot/../BridgeWatcher/BridgeWatcher.psd1" -Force
 }
 
@@ -125,5 +125,20 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
         Should -Invoke -ModuleName BridgeWatcher -CommandName Invoke-BridgeOpenedNotification -Times 2 -Exactly -ParameterFilter {
             $CurrentState[0].GefyraName -eq $script:Config.BridgeNames.isthmia
         }
+    }
+
+    It -Name 'Does not perform a redundant final snapshot write after per-bridge checkpoints already persisted all changes' -Test {
+        $script:WriteCount = 0
+        Mock -ModuleName BridgeWatcher -CommandName Invoke-BridgeFileReplace -MockWith {
+            $script:WriteCount++
+            if ($script:WriteCount -gt 2) {
+                throw [System.IO.IOException]::new('Unexpected redundant snapshot replace')
+            }
+            [System.IO.File]::Replace($SourcePath, $DestinationPath, $BackupPath)
+        }
+        $null = Update-BridgeStatus @script:Update
+        $script:WriteCount | Should -Be -ExpectedValue 2
+        $saved = @(Get-BridgePreviousStatus -InputFile $script:OutputFile -Configuration $script:Config)
+        @($saved | Where-Object -Property GefyraStatus -EQ -Value $script:Config.Statuses.Open).Count | Should -Be -ExpectedValue 2
     }
 }
