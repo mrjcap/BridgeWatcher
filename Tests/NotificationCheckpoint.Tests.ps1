@@ -1,5 +1,58 @@
 ﻿BeforeAll -Scriptblock {
     Import-Module -Name "$PSScriptRoot/../BridgeWatcher/BridgeWatcher.psd1" -Force
+
+    <#
+    .SYNOPSIS
+    Asserts the exact number of opened notifications sent for one bridge.
+
+    .DESCRIPTION
+    Checks Invoke-BridgeOpenedNotification call count inside the BridgeWatcher module for the given bridge name.
+
+    .PARAMETER BridgeName
+    The localized bridge name to match in the parameter filter.
+
+    .PARAMETER Times
+    The expected exact invocation count.
+    #>
+    function Assert-OpenedAlertCount {
+        param(
+            [Parameter(Mandatory)][string]$BridgeName,
+            [Parameter(Mandatory)][int]$Times
+        )
+        $script:ExpectedOpenedBridge = $BridgeName
+        Should -Invoke -ModuleName BridgeWatcher -CommandName Invoke-BridgeOpenedNotification -Times $Times -Exactly -ParameterFilter {
+            $CurrentState[0].GefyraName -eq $script:ExpectedOpenedBridge
+        }
+    }
+
+    <#
+    .SYNOPSIS
+    Mocks Invoke-BridgeFileReplace to throw once while armed and otherwise perform real atomic replacement.
+
+    .DESCRIPTION
+    Configures a module-scoped Invoke-BridgeFileReplace mock driven by a mutable hashtable so checkpoint failure recovery tests share one fault-injection path.
+
+    .PARAMETER FaultState
+    Hashtable containing an Armed boolean key that resets to false after throwing.
+
+    .PARAMETER ErrorMessage
+    The IOException message thrown when FaultState.Armed is true.
+    #>
+    function Register-SingleReplaceFailureMock {
+        param(
+            [Parameter(Mandatory)][hashtable]$FaultState,
+            [Parameter(Mandatory)][string]$ErrorMessage
+        )
+        $script:ReplaceFaultState = $FaultState
+        $script:ReplaceFaultMessage = $ErrorMessage
+        Mock -ModuleName BridgeWatcher -CommandName Invoke-BridgeFileReplace -MockWith {
+            if ($script:ReplaceFaultState.Armed) {
+                $script:ReplaceFaultState.Armed = $false
+                throw [System.IO.IOException]::new($script:ReplaceFaultMessage)
+            }
+            [System.IO.File]::Replace($SourcePath, $DestinationPath, $BackupPath)
+        }
+    }
 }
 
 Describe -Name 'Per-bridge notification checkpoints' -Fixture {
@@ -124,6 +177,112 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
         }
         Should -Invoke -ModuleName BridgeWatcher -CommandName Invoke-BridgeOpenedNotification -Times 2 -Exactly -ParameterFilter {
             $CurrentState[0].GefyraName -eq $script:Config.BridgeNames.isthmia
+        }
+    }
+
+    It -Name 'Does not perform a redundant final snapshot write after per-bridge checkpoints already persisted all changes' -Test {
+        $script:WriteCount = 0
+        Mock -ModuleName BridgeWatcher -CommandName Invoke-BridgeFileReplace -MockWith {
+            $script:WriteCount++
+            if ($script:WriteCount -gt 2) {
+                throw [System.IO.IOException]::new('Unexpected redundant snapshot replace')
+            }
+            [System.IO.File]::Replace($SourcePath, $DestinationPath, $BackupPath)
+        }
+        $null = Update-BridgeStatus @script:Update
+        $script:WriteCount | Should -Be -ExpectedValue 2
+        $saved = @(Get-BridgePreviousStatus -InputFile $script:OutputFile -Configuration $script:Config)
+        @($saved | Where-Object -Property GefyraStatus -EQ -Value $script:Config.Statuses.Open).Count | Should -Be -ExpectedValue 2
+    }
+
+    It -Name 'Does not replay Poseidonia on same-process recovery after its checkpoint fails, and delivers Isthmia once' -Test {
+        $fault = @{ Armed = $true }
+        Register-SingleReplaceFailureMock -FaultState $fault -ErrorMessage 'Transient disk error on Poseidonia checkpoint'
+
+        { Update-BridgeStatus @script:Update } | Should -Throw -ExpectedMessage '*Transient disk error*'
+        Assert-OpenedAlertCount -BridgeName $script:Config.BridgeNames.poseidonia -Times 1
+        Assert-OpenedAlertCount -BridgeName $script:Config.BridgeNames.isthmia -Times 0
+
+        $null = Update-BridgeStatus @script:Update
+        Assert-OpenedAlertCount -BridgeName $script:Config.BridgeNames.poseidonia -Times 1
+        Assert-OpenedAlertCount -BridgeName $script:Config.BridgeNames.isthmia -Times 1
+        $saved = @(Get-BridgePreviousStatus -InputFile $script:OutputFile -Configuration $script:Config)
+        @($saved | Where-Object -Property GefyraStatus -EQ -Value $script:Config.Statuses.Open).Count | Should -Be -ExpectedValue 2
+    }
+
+    It -Name 'Does not replay Poseidonia on cold-start recovery after its checkpoint fails' -Test {
+        Remove-Item -LiteralPath $script:OutputFile -Confirm:$false
+        $script:FailFirstExport = $true
+        Mock -ModuleName BridgeWatcher -CommandName Export-BridgeStatusJson -MockWith {
+            if ($script:FailFirstExport) {
+                $script:FailFirstExport = $false
+                return [pscustomobject]@{ Success = $false; ErrorCode = 'JSON_EXPORT_FAILURE'; ErrorMessage = 'Cold start disk full' }
+            }
+            $json = ConvertTo-Json -InputObject $Data -Depth 5 -Compress
+            Set-Content -LiteralPath $Path -Value $json -Encoding utf8BOM
+            return [pscustomobject]@{ Success = $true; Data = @{ ExportedPath = $Path; RecordCount = @($Data).Count }; ErrorMessage = ''; ErrorCode = '' }
+        }
+
+        { Update-BridgeStatus @script:Update } | Should -Throw -ExpectedMessage '*Cold start disk full*'
+        $null = Update-BridgeStatus @script:Update
+        Assert-OpenedAlertCount -BridgeName $script:Config.BridgeNames.poseidonia -Times 1
+        Assert-OpenedAlertCount -BridgeName $script:Config.BridgeNames.isthmia -Times 1
+    }
+
+    It -Name 'Keeps pending checkpoints separate for Linux snapshot paths that differ only by case' -Skip:($IsLinux -ne $true) -Test {
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $TestDrive; Cfg = $script:Config } -ScriptBlock {
+            $lower = Join-Path -Path $Dir -ChildPath 'case-checkpoint.json'
+            $upper = Join-Path -Path $Dir -ChildPath 'Case-checkpoint.json'
+            try {
+                Save-BridgePendingSnapshot -ResolvedSnapshot $lower -CheckpointState @([pscustomobject]@{ GefyraName = 'Lower' })
+                @(Resolve-BridgePreviousSnapshot -OutputFile $upper -ResolvedSnapshot $upper -Configuration $Cfg).Count | Should -Be -ExpectedValue 0
+
+                Save-BridgePendingSnapshot -ResolvedSnapshot $upper -CheckpointState @([pscustomobject]@{ GefyraName = 'Upper' })
+                (Resolve-BridgePreviousSnapshot -OutputFile $lower -ResolvedSnapshot $lower -Configuration $Cfg).GefyraName | Should -Be -ExpectedValue 'Lower'
+                (Resolve-BridgePreviousSnapshot -OutputFile $upper -ResolvedSnapshot $upper -Configuration $Cfg).GefyraName | Should -Be -ExpectedValue 'Upper'
+
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $upper
+                @(Resolve-BridgePreviousSnapshot -OutputFile $upper -ResolvedSnapshot $upper -Configuration $Cfg).Count | Should -Be -ExpectedValue 0
+                (Resolve-BridgePreviousSnapshot -OutputFile $lower -ResolvedSnapshot $lower -Configuration $Cfg).GefyraName | Should -Be -ExpectedValue 'Lower'
+            } finally {
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $lower
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $upper
+            }
+        }
+    }
+
+    It -Name 'Discards a stale pending checkpoint when the snapshot file changes externally and bounds cache entries' -Test {
+        $fault = @{ Armed = $true }
+        Register-SingleReplaceFailureMock -FaultState $fault -ErrorMessage 'Simulated disk error'
+        { Update-BridgeStatus @script:Update } | Should -Throw -ExpectedMessage '*Simulated disk error*'
+
+        Remove-Item -LiteralPath $script:OutputFile -Confirm:$false
+        $null = Update-BridgeStatus @script:Update
+        Assert-OpenedAlertCount -BridgeName $script:Config.BridgeNames.poseidonia -Times 2
+
+        $prevSeed = @(Get-BridgePreviousStatus -InputFile $script:OutputFile -Configuration $script:Config)
+        $prevSeed[0].GefyraStatus = $script:Config.Statuses.ClosedForMaintenance
+        $writeSeed = {
+            InModuleScope -ModuleName BridgeWatcher -Parameters @{ Prev = $prevSeed; Out = $script:OutputFile; Cfg = $script:Config } -ScriptBlock {
+                $null = Export-BridgeStatusJson -Data $Prev -Path $Out -Configuration $Cfg -Confirm:$false
+            }
+        }
+        & $writeSeed
+        $fault.Armed = $true
+        { Update-BridgeStatus @script:Update } | Should -Throw -ExpectedMessage '*Simulated disk error*'
+        & $writeSeed
+        $null = Update-BridgeStatus @script:Update
+        Assert-OpenedAlertCount -BridgeName $script:Config.BridgeNames.poseidonia -Times 4
+
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $TestDrive } -ScriptBlock {
+            $script:PendingCheckpointBySnapshot.Clear()
+            $dummy = @([pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Ανοιχτή' })
+            foreach ($i in 1..17) {
+                $p = Join-Path -Path $Dir -ChildPath "cap-$i.json"
+                Save-BridgePendingSnapshot -ResolvedSnapshot $p -CheckpointState $dummy
+            }
+            $script:PendingCheckpointBySnapshot.Count | Should -Be -ExpectedValue 1
+            $script:PendingCheckpointBySnapshot.Clear()
         }
     }
 }
