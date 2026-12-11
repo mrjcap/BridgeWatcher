@@ -8,9 +8,35 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
 
         <#
         .SYNOPSIS
+        Traverses both operands of a non-logical BinaryExpressionAst, inserting a sequence boundary only when both sides contain logical operators.
+        .DESCRIPTION
+        Preserves logical operators inside comparisons like ($a -and $b) -eq $true without splitting homogeneous outer chains such as $a -and $b -eq $c -and $d.
+        .PARAMETER Node
+        Non-logical BinaryExpressionAst to inspect.
+        .PARAMETER Operators
+        Ordered list receiving collected logical operator strings.
+        #>
+        function Add-NonLogicalBinaryBooleanOperator {
+            [CmdletBinding()]
+            [OutputType([void])]
+            param (
+                [Parameter(Mandatory)][BinaryExpressionAst]$Node,
+                [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$Operators
+            )
+            $leftOps = [System.Collections.Generic.List[string]]::new()
+            $rightOps = [System.Collections.Generic.List[string]]::new()
+            Add-BooleanOperatorInOrder -Node $Node.Left -Operators $leftOps
+            Add-BooleanOperatorInOrder -Node $Node.Right -Operators $rightOps
+            foreach ($op in $leftOps) { $Operators.Add($op) }
+            if ($leftOps.Count -gt 0 -and $rightOps.Count -gt 0) { $Operators.Add('SEP') }
+            foreach ($op in $rightOps) { $Operators.Add($op) }
+        }
+
+        <#
+        .SYNOPSIS
         Collects logical operator tokens from a boolean expression in exact in-order traversal.
         .DESCRIPTION
-        Walks BinaryExpressionAst left-to-right (Left, Operator, Right) and unwraps parentheses and single-expression pipelines so operator sequences reflect evaluation order rather than outer expression start offsets.
+        Walks BinaryExpressionAst left-to-right (Left, Operator, Right) and unwraps parentheses, comparisons, unary operators, casts, and single-expression pipelines so operator sequences reflect evaluation order rather than outer expression start offsets.
         .PARAMETER Node
         AST expression node to traverse.
         .PARAMETER Operators
@@ -30,6 +56,10 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
                 Add-BooleanOperatorInOrder -Node $Node.Right -Operators $Operators
                 return
             }
+            if ($Node -is [BinaryExpressionAst]) {
+                Add-NonLogicalBinaryBooleanOperator -Node $Node -Operators $Operators
+                return
+            }
             if ($Node -is [PipelineChainAst]) {
                 Add-BooleanOperatorInOrder -Node $Node.LhsPipelineChain -Operators $Operators
                 $Operators.Add($Node.Operator.ToString())
@@ -40,7 +70,11 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
                 Add-BooleanOperatorInOrder -Node $Node.Pipeline -Operators $Operators
                 return
             }
-            if ($Node -is [UnaryExpressionAst] -and $Node.TokenKind -eq [TokenKind]::Not) {
+            if ($Node -is [CommandExpressionAst]) {
+                Add-BooleanOperatorInOrder -Node $Node.Expression -Operators $Operators
+                return
+            }
+            if ($Node -is [UnaryExpressionAst] -or $Node -is [ConvertExpressionAst]) {
                 Add-BooleanOperatorInOrder -Node $Node.Child -Operators $Operators
                 return
             }
@@ -53,7 +87,7 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
         .SYNOPSIS
         Counts logical operator sequence changes inside a boolean expression AST.
         .DESCRIPTION
-        Collects logical operators in in-order traversal and adds one for each change of operator kind across -and, -or, &&, and ||.
+        Collects logical operators in in-order traversal and adds one for each change of operator kind across -and, -or, &&, and ||, resetting sequence tracking across non-logical binary boundaries.
         .PARAMETER Expression
         The AST expression node to inspect.
         #>
@@ -69,6 +103,10 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
             $score = 0
             $previousKind = $null
             foreach ($kind in $ops) {
+                if ($kind -eq 'SEP') {
+                    $previousKind = $null
+                    continue
+                }
                 if ($kind -ne $previousKind) {
                     $score++
                     $previousKind = $kind
@@ -251,9 +289,44 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
 
         <#
         .SYNOPSIS
+        Tests whether a logical expression is enclosed by an outer logical expression through transparent expression wrappers below RootNode.
+        .DESCRIPTION
+        Walks Parent links through CommandExpressionAst, single-element PipelineAst, ParenExpressionAst, UnaryExpressionAst, ConvertExpressionAst, and non-logical BinaryExpressionAst nodes so inner operands of expressions like ($a -and $b) -or ($c -or $d) are not double-counted.
+        .PARAMETER Candidate
+        Logical BinaryExpressionAst or PipelineChainAst under inspection.
+        .PARAMETER RootNode
+        Root leaf statement AST node currently being scored.
+        #>
+        function Test-HasEnclosingLogicalExpression {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][Ast]$Candidate,
+                [Parameter(Mandatory)][Ast]$RootNode
+            )
+            $cursor = $Candidate.Parent
+            while ($null -ne $cursor -and $cursor -ne $RootNode) {
+                if (($cursor -is [BinaryExpressionAst] -and $cursor.Operator -in @([TokenKind]::And, [TokenKind]::Or)) -or
+                    ($cursor -is [PipelineChainAst])) {
+                    return $true
+                }
+                $isWrapper = ($cursor -is [ParenExpressionAst]) -or
+                    ($cursor -is [CommandExpressionAst]) -or
+                    ($cursor -is [UnaryExpressionAst]) -or
+                    ($cursor -is [ConvertExpressionAst]) -or
+                    ($cursor -is [BinaryExpressionAst]) -or
+                    ($cursor -is [PipelineAst] -and $cursor.PipelineElements.Count -eq 1)
+                if (-not $isWrapper) { return $false }
+                $cursor = $cursor.Parent
+            }
+            return $false
+        }
+
+        <#
+        .SYNOPSIS
         Scores embedded control flow, logical expressions, ternaries, nested script blocks, and direct recursion inside a leaf statement AST.
         .DESCRIPTION
-        Dispatches embedded control-flow statements and ternaries structurally, counts ordinary boolean operator sequences once, and records direct recursion in RecursionState.
+        Dispatches root ternaries and script blocks structurally, traverses embedded control-flow statements, counts top-level boolean operator sequences once, and records direct recursion in RecursionState.
         .PARAMETER Node
         The statement or expression AST node to inspect.
         .PARAMETER Nesting
@@ -274,6 +347,9 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
             )
             if ($Node -is [TernaryExpressionAst]) {
                 return (Measure-TernaryComplexity -Node $Node -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState)
+            }
+            if ($Node -is [ScriptBlockExpressionAst]) {
+                return (Measure-AstCognitiveComplexity -Node $Node.ScriptBlock -Nesting ($Nesting + 1) -FunctionName $FunctionName -RecursionState $RecursionState)
             }
             $score = 0
             $embedded = @($Node.FindAll({
@@ -299,11 +375,8 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
                 ($n -is [BinaryExpressionAst] -and $n.Operator -in @([TokenKind]::And, [TokenKind]::Or)) -or
                 ($n -is [PipelineChainAst])
             }, $false) | Where-Object -FilterScript {
-                $p = $_.Parent
-                $isNestedLogical = ($p -is [BinaryExpressionAst] -and $p.Operator -in @([TokenKind]::And, [TokenKind]::Or)) -or
-                    ($p -is [PipelineChainAst]) -or
-                    ($p -is [ParenExpressionAst] -and $p.Parent -is [BinaryExpressionAst] -and $p.Parent.Operator -in @([TokenKind]::And, [TokenKind]::Or))
-                (-not $isNestedLogical) -and (-not (Test-HasIntermediateStructuralAncestor -Candidate $_ -RootNode $Node))
+                (-not (Test-HasEnclosingLogicalExpression -Candidate $_ -RootNode $Node)) -and
+                (-not (Test-HasIntermediateStructuralAncestor -Candidate $_ -RootNode $Node))
             })
             foreach ($expr in $topLogical) {
                 $score += Measure-BooleanOperatorSequence -Expression $expr
@@ -352,6 +425,45 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
 
         <#
         .SYNOPSIS
+        Scores ScriptBlockAst, StatementBlockAst, or nested FunctionDefinitionAst container nodes.
+        .DESCRIPTION
+        Returns the complexity score for container AST nodes, or -1 when Node is not one of these container types.
+        .PARAMETER Node
+        AST node to inspect.
+        .PARAMETER Nesting
+        Current nesting depth.
+        .PARAMETER FunctionName
+        Name of the enclosing function for direct recursion detection.
+        .PARAMETER RecursionState
+        Shared hashtable recording direct recursion.
+        #>
+        function Measure-ContainerNodeComplexity {
+            [CmdletBinding()]
+            [OutputType([int])]
+            param (
+                [Parameter(Mandatory)][Ast]$Node,
+                [Parameter(Mandatory)][int]$Nesting,
+                [Parameter(Mandatory)][string]$FunctionName,
+                [Parameter(Mandatory)][hashtable]$RecursionState
+            )
+            if ($Node -is [ScriptBlockAst]) {
+                $stmts = @($Node.BeginBlock, $Node.ProcessBlock, $Node.EndBlock | Where-Object -FilterScript { $null -ne $_ } | ForEach-Object -Process { $_.Statements })
+                return (Measure-StatementSequenceComplexity -Statements $stmts -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState)
+            }
+            if ($Node -is [StatementBlockAst]) {
+                return (Measure-StatementSequenceComplexity -Statements $Node.Statements -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState)
+            }
+            if ($Node -is [FunctionDefinitionAst]) {
+                $nestedRec = @{ Detected = $false }
+                $inner = Measure-AstCognitiveComplexity -Node $Node.Body -Nesting ($Nesting + 1) -FunctionName $Node.Name -RecursionState $nestedRec
+                if ($nestedRec.Detected) { return ($inner + 1) }
+                return $inner
+            }
+            return -1
+        }
+
+        <#
+        .SYNOPSIS
         Recursively computes Sonar Cognitive Complexity for a PowerShell AST node.
         .DESCRIPTION
         Dispatches container blocks, structural control-flow statements, labeled jumps, and leaf expressions according to the SonarSource Cognitive Complexity specification.
@@ -374,18 +486,8 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
                 [Parameter(Mandatory)][hashtable]$RecursionState
             )
             if ($null -eq $Node) { return 0 }
-            if ($Node -is [ScriptBlockAst]) {
-                $stmts = @($Node.BeginBlock, $Node.ProcessBlock, $Node.EndBlock | Where-Object -FilterScript { $null -ne $_ } | ForEach-Object -Process { $_.Statements })
-                return (Measure-StatementSequenceComplexity -Statements $stmts -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState)
-            }
-            if ($Node -is [StatementBlockAst]) {
-                return (Measure-StatementSequenceComplexity -Statements $Node.Statements -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState)
-            }
-            if ($Node -is [FunctionDefinitionAst]) {
-                $nestedRec = @{ Detected = $false }
-                $inner = Measure-AstCognitiveComplexity -Node $Node.Body -Nesting ($Nesting + 1) -FunctionName $Node.Name -RecursionState $nestedRec
-                return ($inner + $(if ($nestedRec.Detected) { 1 } else { 0 }))
-            }
+            $containerScore = Measure-ContainerNodeComplexity -Node $Node -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState
+            if ($containerScore -ge 0) { return $containerScore }
             if ($Node -is [IfStatementAst]) {
                 return (Measure-IfStatementComplexity -Node $Node -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState)
             }
@@ -542,9 +644,31 @@ function Test-NestedTernaries {
             $boolViolations = @(Get-CognitiveComplexityViolation -Source $boolAssignSource -Path 'Fixture.ps1' -MaxComplexity 15)
             $boolViolations.Count | Should -Be -ExpectedValue 1
             $boolViolations[0].Score | Should -Be -ExpectedValue 16
+
+            $wrappedComparisonLines = (1..8 | ForEach-Object -Process { 'if (($a -and $b) -eq $true) {}' }) -join "`n"
+            $wrappedComparisonSource = "function Test-WrappedComparisons {`nparam(`$a, `$b)`n$wrappedComparisonLines`n}"
+            $wrappedViolations = @(Get-CognitiveComplexityViolation -Source $wrappedComparisonSource -Path 'Fixture.ps1' -MaxComplexity 15)
+            $wrappedViolations.Count | Should -Be -ExpectedValue 1
+            $wrappedViolations[0].Score | Should -Be -ExpectedValue 16
+
+            $bangNegatedLines = (1..8 | ForEach-Object -Process { 'if (!($a -and $b)) {}' }) -join "`n"
+            $bangNegatedSource = "function Test-BangNegated {`nparam(`$a, `$b)`n$bangNegatedLines`n}"
+            $bangViolations = @(Get-CognitiveComplexityViolation -Source $bangNegatedSource -Path 'Fixture.ps1' -MaxComplexity 15)
+            $bangViolations.Count | Should -Be -ExpectedValue 1
+            $bangViolations[0].Score | Should -Be -ExpectedValue 16
+
+            $ternaryScriptBlock = @'
+function Test-TernaryScriptBlock {
+    param($a, $b, $c, $d, $e, $f, $g)
+    return ($a ? { if ($b) { if ($c) { if ($d) { if ($e) { if ($f) { if ($g) { 1 } } } } } } } : 0)
+}
+'@
+            $ternarySbViolations = @(Get-CognitiveComplexityViolation -Source $ternaryScriptBlock -Path 'Fixture.ps1' -MaxComplexity 15)
+            $ternarySbViolations.Count | Should -Be -ExpectedValue 1
+            $ternarySbViolations[0].Score | Should -BeGreaterThan -ExpectedValue 15
         }
 
-        It -Name 'Scores in-order boolean operators, single-increment recursion, single ternary, elseif/else, and labeled jumps accurately' -Test {
+        It -Name 'Scores in-order boolean operators, parenthesized boolean assignments without double-counting, single-increment recursion, single ternary, elseif/else, and labeled jumps accurately' -Test {
             $parenthesizedBool = @'
 function Test-InOrderBool {
     param($a, $b, $c, $d)
@@ -557,6 +681,21 @@ function Test-InOrderBool {
             $boolAst = [Parser]::ParseInput($parenthesizedBool, [ref]$null, [ref]$null)
             $boolFn = $boolAst.Find({ param($n) $n -is [FunctionDefinitionAst] }, $true)
             Measure-FunctionCognitiveComplexity -FunctionAst $boolFn | Should -Be -ExpectedValue 12
+
+            $parenthesizedAssign = @'
+function Test-ParenthesizedBoolAssign {
+    param($a, $b, $c, $d)
+    $x1 = ($a -and $b) -or ($c -or $d)
+    $x2 = ($a -and $b) -or ($c -or $d)
+    $x3 = ($a -and $b) -or ($c -or $d)
+    $x4 = ($a -and $b) -or ($c -or $d)
+    return @($x1, $x2, $x3, $x4)
+}
+'@
+            $assignBoolAst = [Parser]::ParseInput($parenthesizedAssign, [ref]$null, [ref]$null)
+            $assignBoolFn = $assignBoolAst.Find({ param($n) $n -is [FunctionDefinitionAst] }, $true)
+            Measure-FunctionCognitiveComplexity -FunctionAst $assignBoolFn | Should -Be -ExpectedValue 8
+            @(Get-CognitiveComplexityViolation -Source $parenthesizedAssign -Path 'Fixture.ps1' -MaxComplexity 15) | Should -BeNullOrEmpty
 
             $multiRec = @'
 function Invoke-DoubleRecursion {
