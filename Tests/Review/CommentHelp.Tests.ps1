@@ -191,9 +191,9 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
 
         <#
         .SYNOPSIS
-        Returns the nearest enclosing FunctionDefinitionAst for a node, or RootAst when at top level.
+        Returns the nearest enclosing FunctionDefinitionAst or ScriptBlockExpressionAst for a node, or RootAst when at top level.
         .DESCRIPTION
-        Used to isolate variable initialization records inside nested functions from outer example scopes.
+        Isolates variable initialization records inside nested functions and unexecuted scriptblocks from outer example scopes.
         .PARAMETER Node
         AST node to inspect.
         .PARAMETER RootAst
@@ -208,7 +208,8 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             )
             $cursor = $Node.Parent
             while ($null -ne $cursor -and $cursor -ne $RootAst) {
-                if ($cursor -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
+                if ($cursor -is [System.Management.Automation.Language.FunctionDefinitionAst] -or
+                    $cursor -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
                     return $cursor
                 }
                 $cursor = $cursor.Parent
@@ -220,7 +221,7 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
         .SYNOPSIS
         Tests whether CandidateScope is the same as or an ancestor of TargetScope.
         .DESCRIPTION
-        Returns true only when assignments in CandidateScope are visible to calls inside TargetScope without leaking from unrelated nested functions.
+        Returns true only when assignments in CandidateScope are visible to calls inside TargetScope without leaking from unrelated nested functions or scriptblocks.
         .PARAMETER CandidateScope
         Scope AST containing an assignment.
         .PARAMETER TargetScope
@@ -243,13 +244,110 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
 
         <#
         .SYNOPSIS
-        Collects earliest completion offsets of variable assignments visible to a specific call scope.
+        Records an assignment completion offset into CompletedByVar when it completes earlier than any previous record.
         .DESCRIPTION
-        Excludes assignments inside uncalled nested functions and records AssignmentStatementAst.Extent.EndOffset so self-referential assignments do not satisfy mandatory argument checks.
+        Updates CompletedByVar keyed by lowercase variable name with the earliest completion offset.
+        .PARAMETER CompletedByVar
+        Mutable map of variable names to earliest completion offsets.
+        .PARAMETER VariableName
+        Variable name without leading dollar sign.
+        .PARAMETER EndOffset
+        Completion offset of the initializing statement or dot-sourced call.
+        #>
+        function Add-CompletedAssignmentOffset {
+            [CmdletBinding()]
+            [OutputType([void])]
+            param (
+                [Parameter(Mandatory)][hashtable]$CompletedByVar,
+                [Parameter(Mandatory)][string]$VariableName,
+                [Parameter(Mandatory)][int]$EndOffset
+            )
+            $key = $VariableName.ToLowerInvariant()
+            if (-not $CompletedByVar.ContainsKey($key) -or $EndOffset -lt $CompletedByVar[$key]) {
+                $CompletedByVar[$key] = $EndOffset
+            }
+        }
+
+        <#
+        .SYNOPSIS
+        Resolves the AST body (ScriptBlockExpressionAst or FunctionDefinitionAst) targeted by a dot-sourced CommandAst.
+        .DESCRIPTION
+        Returns the inline scriptblock or named function definition invoked by . { ... } or . Function-Name, or $null when unresolved.
+        .PARAMETER DotCall
+        Dot-sourced CommandAst to resolve.
+        .PARAMETER FunctionByName
+        Case-insensitive map of function names to FunctionDefinitionAst nodes.
+        #>
+        function Resolve-DotSourcedTargetBody {
+            [CmdletBinding()]
+            [OutputType([System.Management.Automation.Language.Ast])]
+            param (
+                [Parameter(Mandatory)][System.Management.Automation.Language.CommandAst]$DotCall,
+                [Parameter(Mandatory)][hashtable]$FunctionByName
+            )
+            $firstElem = $DotCall.CommandElements[0]
+            if ($firstElem -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
+                return $firstElem
+            }
+            $name = $DotCall.GetCommandName()
+            if ($null -ne $name -and $FunctionByName.ContainsKey($name.ToLowerInvariant())) {
+                return $FunctionByName[$name.ToLowerInvariant()]
+            }
+            return $null
+        }
+
+        <#
+        .SYNOPSIS
+        Adds variable initializations performed by dot-sourced functions or scriptblocks visible to CallScope.
+        .DESCRIPTION
+        Resolves dot-sourced commands (. Initialize-Config or . { $config = ... }) visible in CallScope and credits their direct variable assignments at the dot-source call EndOffset.
         .PARAMETER RootAst
         Root AST of the parsed example code.
         .PARAMETER CallScope
-        Enclosing function scope (or root AST) of the command call being validated.
+        Enclosing scope of the command call being validated.
+        .PARAMETER CompletedByVar
+        Mutable map of variable names to earliest completion offsets.
+        #>
+        function Add-DotSourcedAssignmentOffset {
+            [CmdletBinding()]
+            [OutputType([void])]
+            param (
+                [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$RootAst,
+                [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$CallScope,
+                [Parameter(Mandatory)][hashtable]$CompletedByVar
+            )
+            $fnByName = @{}
+            foreach ($fn in $RootAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+                $fnByName[$fn.Name.ToLowerInvariant()] = $fn
+            }
+            $dotCalls = @($RootAst.FindAll({
+                param($n)
+                $n -is [System.Management.Automation.Language.CommandAst] -and
+                $n.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot
+            }, $true))
+            foreach ($dotCall in $dotCalls) {
+                $dotScope = Get-ExampleEnclosingFunctionScope -Node $dotCall -RootAst $RootAst
+                if (-not (Test-IsScopeVisibleToTarget -CandidateScope $dotScope -TargetScope $CallScope)) { continue }
+                $targetBody = Resolve-DotSourcedTargetBody -DotCall $dotCall -FunctionByName $fnByName
+                if ($null -eq $targetBody) { continue }
+                foreach ($assign in $targetBody.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
+                    if ($assign.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                        (Get-ExampleEnclosingFunctionScope -Node $assign -RootAst $RootAst) -eq $targetBody) {
+                        Add-CompletedAssignmentOffset -CompletedByVar $CompletedByVar -VariableName $assign.Left.VariablePath.UserPath -EndOffset $dotCall.Extent.EndOffset
+                    }
+                }
+            }
+        }
+
+        <#
+        .SYNOPSIS
+        Collects earliest completion offsets of variable assignments visible to a specific call scope.
+        .DESCRIPTION
+        Excludes assignments inside uncalled nested functions or unexecuted scriptblocks, credits preceding dot-sourced functions/scriptblocks, and records completion EndOffset so self-referential assignments do not satisfy mandatory argument checks.
+        .PARAMETER RootAst
+        Root AST of the parsed example code.
+        .PARAMETER CallScope
+        Enclosing function or scriptblock scope (or root AST) of the command call being validated.
         #>
         function Get-VisibleCompletedAssignmentEndMap {
             [CmdletBinding()]
@@ -263,12 +361,9 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
                 if ($assign.Left -isnot [System.Management.Automation.Language.VariableExpressionAst]) { continue }
                 $assignScope = Get-ExampleEnclosingFunctionScope -Node $assign -RootAst $RootAst
                 if (-not (Test-IsScopeVisibleToTarget -CandidateScope $assignScope -TargetScope $CallScope)) { continue }
-                $varName = $assign.Left.VariablePath.UserPath.ToLowerInvariant()
-                $endOffset = $assign.Extent.EndOffset
-                if (-not $completedByVar.ContainsKey($varName) -or $endOffset -lt $completedByVar[$varName]) {
-                    $completedByVar[$varName] = $endOffset
-                }
+                Add-CompletedAssignmentOffset -CompletedByVar $completedByVar -VariableName $assign.Left.VariablePath.UserPath -EndOffset $assign.Extent.EndOffset
             }
+            Add-DotSourcedAssignmentOffset -RootAst $RootAst -CallScope $CallScope -CompletedByVar $completedByVar
             return $completedByVar
         }
 
@@ -459,6 +554,10 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             $nestedFnEx = [PSCustomObject]@{ Raw = $nestedFnCode; Code = $nestedFnCode; Remarks = '' }
             @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $nestedFnEx -MandatoryParams @('InputFile', 'Configuration')) | Should -Match -RegularExpression '\[M5b\]'
 
+            $deferredSbCode = "`$initialize = { `$config = [pscustomobject]@{} }`nGet-BridgePreviousStatus -InputFile 'a.json' -Configuration `$config"
+            $deferredSbEx = [PSCustomObject]@{ Raw = $deferredSbCode; Code = $deferredSbCode; Remarks = '' }
+            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $deferredSbEx -MandatoryParams @('InputFile', 'Configuration')) | Should -Match -RegularExpression '\[M5b\]'
+
             $selfRefCode = "`$config = Get-BridgePreviousStatus -InputFile 'a.json' -Configuration `$config"
             $selfRefEx = [PSCustomObject]@{ Raw = $selfRefCode; Code = $selfRefCode; Remarks = '' }
             @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $selfRefEx -MandatoryParams @('InputFile', 'Configuration')) | Should -Match -RegularExpression '\[M5b\]'
@@ -474,13 +573,17 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             @(Get-CmdletDocExampleViolation -MarkdownContent $docWithPlaceholder -FileName 'Sample.md') | Should -Match -RegularExpression '\[M5a\]'
         }
 
-        It -Name 'Splits whitespace-only blank lines and accepts self-contained examples with prior initialized mandatory variables and disclosed custom actions' -Test {
+        It -Name 'Splits whitespace-only blank lines and accepts self-contained examples with prior or dot-sourced mandatory variables and disclosed custom actions' -Test {
             $blockWithWhitespaceBlank = "<#`n.EXAMPLE`n`$config = New-BridgeConfiguration`nGet-BridgePreviousStatus -InputFile 'a.json' -Configuration `$config`n   `t  `nReads the previous status snapshot.`n#>"
             $parsed = @(Get-HelpExampleBlock -BlockText $blockWithWhitespaceBlank)
             $parsed.Count | Should -Be -ExpectedValue 1
             $parsed[0].Code | Should -BeExactly -ExpectedValue "`$config = New-BridgeConfiguration`nGet-BridgePreviousStatus -InputFile 'a.json' -Configuration `$config"
             $parsed[0].Remarks | Should -BeExactly -ExpectedValue 'Reads the previous status snapshot.'
             @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $parsed[0] -MandatoryParams @('InputFile', 'Configuration')) | Should -BeNullOrEmpty
+
+            $dotSourcedCode = "function Initialize-Config { `$config = [pscustomobject]@{} }`n. Initialize-Config`nGet-BridgePreviousStatus -InputFile 'a.json' -Configuration `$config"
+            $dotSourcedEx = [PSCustomObject]@{ Raw = $dotSourcedCode; Code = $dotSourcedCode; Remarks = '' }
+            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $dotSourcedEx -MandatoryParams @('InputFile', 'Configuration')) | Should -BeNullOrEmpty
 
             $validAction = [PSCustomObject]@{
                 Raw     = "`$config = New-BridgeConfiguration`nGet-BridgeStatusMonitor -Configuration `$config -OutputFile 'a.json' -Action { Write-Verbose 'hi' }`n`nIllustrative logging-only example."

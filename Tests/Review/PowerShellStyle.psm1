@@ -501,22 +501,27 @@ function Get-TrackedGitPath {
     $start.WorkingDirectory = $RepositoryRoot
     $start.UseShellExecute = $false
     $start.RedirectStandardOutput = $true
-    $start.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false, $true)
     foreach ($arg in 'ls-files', '-z', '--cached') { $start.ArgumentList.Add($arg) }
     if ($PathSpecs.Count -gt 0) {
         $start.ArgumentList.Add('--')
         foreach ($spec in $PathSpecs) { $start.ArgumentList.Add($spec) }
     }
     $proc = [System.Diagnostics.Process]::Start($start)
+    $ms = [System.IO.MemoryStream]::new()
     try {
-        $raw = $proc.StandardOutput.ReadToEnd()
+        $proc.StandardOutput.BaseStream.CopyTo($ms)
         $proc.WaitForExit()
         if ($proc.ExitCode -ne 0) {
             throw 'Could not list tracked Git files.'
         }
+        $rawBytes = $ms.ToArray()
     } finally {
+        $ms.Dispose()
         $proc.Dispose()
     }
+    if ($rawBytes.Length -eq 0) { return [string[]]@() }
+    $strictUtf8 = [System.Text.UTF8Encoding]::new($false, $true)
+    $raw = $strictUtf8.GetString($rawBytes)
     return [string[]]@($raw.Split([char]0, [System.StringSplitOptions]::RemoveEmptyEntries))
 }
 
