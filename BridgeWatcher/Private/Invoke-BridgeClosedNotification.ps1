@@ -128,11 +128,13 @@ function Invoke-BridgeScheduledClosureNotification {
         [Parameter(Mandatory)][ref]$OcrFailed
     )
 
+    $ocrDownloadedHash = $null
     $ocrSplat = @{
-        ApiKey        = $ApiKey
-        ImageUri      = $entryImageUrl
-        ErrorAction   = 'Stop'
-        Configuration = $Notification.Configuration
+        ApiKey              = $ApiKey
+        ImageUri            = $entryImageUrl
+        ErrorAction         = 'Stop'
+        Configuration       = $Notification.Configuration
+        DownloadedImageHash = [ref]$ocrDownloadedHash
     }
     $notifiedHash = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'FallbackNotifiedImageHash'
     $ocrResult = $null
@@ -156,10 +158,11 @@ function Invoke-BridgeScheduledClosureNotification {
         return
     }
     $OcrFailed.Value = $true
-    $failedHash = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'ImageHash'
-    if ($failedHash) {
+    $entryHash = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'ImageHash'
+    if ($entryHash) {
         $entry.ImageHash = $null
     }
+    $failedHash = if ($entryHash) { $entryHash } else { $ocrDownloadedHash }
     $writeBridgeLogSplat = @{
         Stage         = 'Σφάλμα'
         Message       = "❌ Απέτυχε η OCR για $($entryImageUrl): $($ocrError.Exception.Message)"

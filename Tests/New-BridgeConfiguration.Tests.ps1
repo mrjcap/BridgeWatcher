@@ -7,11 +7,14 @@ Describe -Name 'New-BridgeConfiguration' -Fixture {
 
     BeforeEach -Scriptblock {
         $script:SavedOutEnv = $Env:BRIDGEWATCHER_OUT
+        $script:SavedPendingEnv = $Env:BRIDGEWATCHER_PENDING_DIR
         $Env:BRIDGEWATCHER_OUT = $null
+        $Env:BRIDGEWATCHER_PENDING_DIR = $null
     }
 
     AfterEach -Scriptblock {
         $Env:BRIDGEWATCHER_OUT = $script:SavedOutEnv
+        $Env:BRIDGEWATCHER_PENDING_DIR = $script:SavedPendingEnv
     }
 
     Context -Name 'Default Instantiation' -Fixture {
@@ -38,6 +41,15 @@ Describe -Name 'New-BridgeConfiguration' -Fixture {
             $Env:BRIDGEWATCHER_OUT = '/app/logs'
             $config = New-BridgeConfiguration
             $config.Defaults.LogDirectory | Should -Be -ExpectedValue '/app/logs'
+        }
+
+        It -Name 'Defaults PendingCheckpointDirectory to BRIDGEWATCHER_PENDING_DIR when set and TestDrive otherwise' -Test {
+            $configDefault = New-BridgeConfiguration
+            $configDefault.Defaults.PendingCheckpointDirectory | Should -Be -ExpectedValue 'TestDrive:\pending-checkpoints'
+
+            $Env:BRIDGEWATCHER_PENDING_DIR = '/app/checkpoints'
+            $configEnv = New-BridgeConfiguration
+            $configEnv.Defaults.PendingCheckpointDirectory | Should -Be -ExpectedValue '/app/checkpoints'
         }
 
         It -Name 'Defaults LogDirectory to TestDrive:\logs when running in Pester' -Test {

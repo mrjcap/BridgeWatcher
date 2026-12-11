@@ -266,6 +266,35 @@ function Test-BridgeCleanOpenPage {
 
 <#
     .SYNOPSIS
+    Resolves an observation timestamp to a UTC DateTime, falling back to current UTC time when absent or unparseable.
+
+    .DESCRIPTION
+    Converts a DateTimeOffset, DateTime, or roundtrip ISO timestamp string into UTC so post-end reopening checks evaluate against when the webpage was observed rather than a later wall clock.
+
+    .PARAMETER ReferenceTimestamp
+    The observation timestamp from the current bridge record, if present.
+#>
+function Get-BridgeReferenceUtcTime {
+    [CmdletBinding()]
+    [OutputType([datetime])]
+    param (
+        [Parameter()][AllowNull()][object]$ReferenceTimestamp = $null
+    )
+    if ($ReferenceTimestamp -is [datetimeoffset]) {
+        return $ReferenceTimestamp.UtcDateTime
+    }
+    if ($ReferenceTimestamp -is [datetime]) {
+        return $ReferenceTimestamp.ToUniversalTime()
+    }
+    $parsedOffset = [datetimeoffset]::MinValue
+    if ($ReferenceTimestamp -is [string] -and [datetimeoffset]::TryParse($ReferenceTimestamp, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsedOffset)) {
+        return $parsedOffset.UtcDateTime
+    }
+    return (Get-Date).ToUniversalTime()
+}
+
+<#
+    .SYNOPSIS
     Evaluates whether a strict dd/MM/yyyy HH:mm schedule timestamp is valid and in the past.
 
     .DESCRIPTION
@@ -276,19 +305,24 @@ function Test-BridgeCleanOpenPage {
 
     .PARAMETER Configuration
     The configuration containing the bridge time zone IDs.
+
+    .PARAMETER ReferenceTimestamp
+    Optional observation timestamp used instead of wall-clock UTC time.
 #>
 function Test-BridgeTimestampPassed {
     [CmdletBinding()]
     [OutputType([PSCustomObject])]
     param (
         [Parameter()][AllowNull()][object]$TimestampText,
-        [Parameter(Mandatory)][PSCustomObject]$Configuration
+        [Parameter(Mandatory)][PSCustomObject]$Configuration,
+        [Parameter()][AllowNull()][object]$ReferenceTimestamp = $null
     )
     $end = [datetime]::MinValue
     if ($TimestampText -isnot [string] -or -not [datetime]::TryParseExact($TimestampText, 'dd/MM/yyyy HH:mm',
             [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$end)) {
         return [PSCustomObject]@{ Valid = $false; Passed = $false }
     }
+    $referenceUtc = Get-BridgeReferenceUtcTime -ReferenceTimestamp $ReferenceTimestamp
     $timezoneIds = $Configuration.Defaults.TimezoneIds
     if (-not $timezoneIds) { $timezoneIds = @('GTB Standard Time', 'Europe/Athens') }
     foreach ($id in $timezoneIds) {
@@ -307,7 +341,7 @@ function Test-BridgeTimestampPassed {
         } else {
             [TimeZoneInfo]::ConvertTimeToUtc($end, $zone)
         }
-        return [PSCustomObject]@{ Valid = $true; Passed = ($endUtc -lt (Get-Date).ToUniversalTime()) }
+        return [PSCustomObject]@{ Valid = $true; Passed = ($endUtc -lt $referenceUtc) }
     }
     return [PSCustomObject]@{ Valid = $true; Passed = $false }
 }
@@ -402,13 +436,14 @@ function Test-BridgeOpeningTimeBoundPassed {
     if (-not (Test-BridgeCleanOpenPage -PreviousBridge $PreviousBridge -CurrentBridge $CurrentBridge)) {
         return $false
     }
+    $observedTimestamp = Get-BridgeOptionalProperty -InputObject $CurrentBridge -PropertyName 'Timestamp'
     $savedTo = Get-BridgeOptionalProperty -InputObject $PreviousBridge -PropertyName 'To'
-    $toCheck = Test-BridgeTimestampPassed -TimestampText $savedTo -Configuration $Configuration
+    $toCheck = Test-BridgeTimestampPassed -TimestampText $savedTo -Configuration $Configuration -ReferenceTimestamp $observedTimestamp
     if ($toCheck.Valid) {
         return $toCheck.Passed
     }
     $minimumTo = Get-BridgeOptionalProperty -InputObject $PreviousBridge -PropertyName 'MinimumTo'
-    $minCheck = Test-BridgeTimestampPassed -TimestampText $minimumTo -Configuration $Configuration
+    $minCheck = Test-BridgeTimestampPassed -TimestampText $minimumTo -Configuration $Configuration -ReferenceTimestamp $observedTimestamp
     return (-not $minCheck.Valid -or $minCheck.Passed)
 }
 

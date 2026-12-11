@@ -123,9 +123,8 @@ Describe -Name 'Invoke-BridgeStatusComparison - Ειδοποιήσεις' -Fixtu
 
         Mock -CommandName Send-BridgePushover -MockWith { }
 
-        $timestamp = Get-Date
-
         Mock -CommandName Get-Date -MockWith { [datetime]::new(2030, 1, 15, 10, 1, 0, [DateTimeKind]::Utc) }
+        $timestamp = Get-Date
         $previous = @{ GefyraName = 'Ισθμία'; GefyraStatus = 'Κλειστή με πρόγραμμα'; To = '15/01/2030 12:00'; ImageUrl = 'image-bridge-open-with-schedule-isthmia.php?1'; Observation = @{ Status = 'Ανοιχτή'; ReopeningConfirmed = $false; ConsecutiveOpenCount = 1 } }
 
         $current = @{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή'; timestamp = $timestamp; ImageUrl = 'image-bridge-open-no-schedule.php?2' }
@@ -1100,6 +1099,19 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
         Get-BridgeOpenObservationCount -Bridge $bridgeWithoutCount -ExpectedStatus $script:Config.Statuses.Open | Should -Be -ExpectedValue 0
         $minimalConfig = [PSCustomObject]@{ Defaults = [PSCustomObject]@{} }
         Get-BridgeReopenConfirmPollCount -Configuration $minimalConfig -PropertyName 'ScheduledReopenConfirmPolls' -Fallback 2 | Should -Be -ExpectedValue 2
+    }
+
+    It -Name 'Resolves DateTimeOffset, DateTime, ISO string, and null reference timestamps in Get-BridgeReferenceUtcTime' -Test {
+        $dto = [datetimeoffset]::new(2030, 1, 15, 11, 59, 59, [timespan]::FromHours(2))
+        $dt = [datetime]::new(2030, 1, 15, 9, 59, 59, [DateTimeKind]::Utc)
+        (Get-BridgeReferenceUtcTime -ReferenceTimestamp $dto) | Should -Be -ExpectedValue $dt
+        (Get-BridgeReferenceUtcTime -ReferenceTimestamp $dt) | Should -Be -ExpectedValue $dt
+        (Get-BridgeReferenceUtcTime -ReferenceTimestamp '2030-01-15T09:59:59Z') | Should -Be -ExpectedValue $dt
+        (Get-BridgeReferenceUtcTime -ReferenceTimestamp $null).Kind | Should -Be -ExpectedValue ([DateTimeKind]::Utc)
+
+        $resBefore = Test-BridgeTimestampPassed -TimestampText '15/01/2030 12:00' -Configuration $script:Config -ReferenceTimestamp $dto
+        $resBefore.Valid | Should -BeTrue
+        $resBefore.Passed | Should -BeFalse
     }
 }
 }

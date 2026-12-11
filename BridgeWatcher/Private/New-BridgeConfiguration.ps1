@@ -38,12 +38,14 @@ function Assert-BridgeConfigurationDefault {
             )
         }
     }
-    $logDir = $Defaults.LogDirectory
-    if ($logDir -isnot [string] -or [string]::IsNullOrWhiteSpace($logDir)) {
-        throw [System.ArgumentException]::new(
-            'Configuration Defaults.LogDirectory must be a non-empty string.',
-            'LogDirectory'
-        )
+    foreach ($dirName in @('LogDirectory', 'PendingCheckpointDirectory')) {
+        $dirVal = $Defaults.$dirName
+        if ($dirVal -isnot [string] -or [string]::IsNullOrWhiteSpace($dirVal)) {
+            throw [System.ArgumentException]::new(
+                "Configuration Defaults.$dirName must be a non-empty string.",
+                $dirName
+            )
+        }
     }
     Assert-BridgeConfigurationTimezoneId -TimezoneIds $Defaults.TimezoneIds
 }
@@ -285,6 +287,15 @@ function New-BridgeConfiguration {
         ForEach-Object -Process { $_.Trim() } |
         Select-Object -First 1
 
+    $testDrivePending = if (Test-Path -Path 'TestDrive:\') { 'TestDrive:\pending-checkpoints' } else { '' }
+    $localAppData = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)
+    $userPendingBase = @($localAppData, $LogDirectory) | Where-Object -FilterScript { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+    $defaultPendingDir = Join-Path -Path (Join-Path -Path $userPendingBase -ChildPath 'BridgeWatcher') -ChildPath 'pending-checkpoints'
+    $pendingCheckpointDir = @($Env:BRIDGEWATCHER_PENDING_DIR, $testDrivePending, $defaultPendingDir) |
+        Where-Object -FilterScript { -not [string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object -Process { $_.Trim() } |
+        Select-Object -First 1
+
     $sourceUrl = @($BaseUrl, 'https://www.topvision.gr/dioriga') | Where-Object -FilterScript { $_ } | Select-Object -First 1
     $ocrUrl = @($OCRApiUrl, 'https://vision.googleapis.com/v1/images:annotate') | Where-Object -FilterScript { $_ } | Select-Object -First 1
     $poUrl = @($PushoverApiUrl, 'https://api.pushover.net/1/messages.json') | Where-Object -FilterScript { $_ } | Select-Object -First 1
@@ -306,6 +317,7 @@ function New-BridgeConfiguration {
             ScheduledReopenConfirmPolls   = 2
             UnreadableScheduleReopenPolls = 3
             LogDirectory                  = $LogDirectory
+            PendingCheckpointDirectory    = $pendingCheckpointDir
             TimezoneIds                   = @('GTB Standard Time', 'Europe/Athens')
         }
         Statuses                  = [PSCustomObject]@{

@@ -297,10 +297,11 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
     It -Name 'Recovers durable pending checkpoint across restart, discards corrupt or stale journals, and warns if journal write fails' -Test {
         InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $TestDrive; Cfg = $script:Config } -ScriptBlock {
             $snap = Join-Path -Path $Dir -ChildPath 'durable-journal-test.json'
-            $journal = Get-BridgePendingCheckpointPath -ResolvedSnapshot $snap
+            $journal = Get-BridgePendingCheckpointPath -ResolvedSnapshot $snap -Configuration $Cfg
+            $savedLegacy = $env:IsLegacyPowerShell
             try {
                 $recordNoHash = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = $Cfg.Statuses.Open }
-                Save-BridgePendingSnapshot -ResolvedSnapshot $snap -CheckpointState @($recordNoHash)
+                Save-BridgePendingSnapshot -ResolvedSnapshot $snap -CheckpointState @($recordNoHash) -Configuration $Cfg
                 $script:PendingCheckpointBySnapshot.Clear()
 
                 $recovered = @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg)
@@ -309,10 +310,24 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
                 ($recovered[0].PSObject.Properties.Name -contains 'ImageHash') | Should -BeTrue
                 $recovered[0].ImageHash | Should -BeNullOrEmpty
 
+                $env:IsLegacyPowerShell = 'true'
+                Save-BridgePendingSnapshot -ResolvedSnapshot $snap -CheckpointState @($recordNoHash) -Configuration $Cfg
+                $script:PendingCheckpointBySnapshot.Clear()
+                @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg).Count | Should -Be -ExpectedValue 1
+                $env:IsLegacyPowerShell = $savedLegacy
+
                 $script:PendingCheckpointBySnapshot.Clear()
                 Set-Content -LiteralPath $journal -Value '{invalid json' -Encoding utf8BOM
                 @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg).Count | Should -Be -ExpectedValue 0
                 Test-Path -LiteralPath $journal | Should -BeFalse
+
+                Set-Content -LiteralPath $journal -Value '{}' -Encoding utf8BOM
+                @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg).Count | Should -Be -ExpectedValue 0
+                Test-Path -LiteralPath $journal | Should -BeFalse
+
+                Test-BridgePendingCheckpointEnvelope -Parsed $null -CurrentStamp 'MISSING' | Should -BeFalse
+                Test-BridgePendingCheckpointEnvelope -Parsed ([pscustomobject]@{ Stamp = 'MISSING'; Data = @($null) }) -CurrentStamp 'MISSING' | Should -BeFalse
+                Test-BridgePendingCheckpointEnvelope -Parsed ([pscustomobject]@{ Stamp = 'MISSING'; Data = @([pscustomobject]@{ GefyraName = '' }) }) -CurrentStamp 'MISSING' | Should -BeFalse
 
                 Write-BridgePendingCheckpointFile -JournalPath $journal -Stamp 'STALE_STAMP' -CheckpointState @($recordNoHash)
                 @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg).Count | Should -Be -ExpectedValue 0
@@ -323,8 +338,173 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
                 Write-BridgePendingCheckpointFile -JournalPath $journal -Stamp 'MISSING' -CheckpointState @($recordNoHash)
                 Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Temp journal move blocked*' }
             } finally {
-                Clear-BridgePendingSnapshot -ResolvedSnapshot $snap
+                $env:IsLegacyPowerShell = $savedLegacy
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $snap -Configuration $Cfg
             }
+        }
+    }
+
+    It -Name 'Preserves a newer shared journal written by another process when local memory cache is stale' -Test {
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $TestDrive; Cfg = $script:Config } -ScriptBlock {
+            $snap = Join-Path -Path $Dir -ChildPath 'shared-journal-test.json'
+            $journal = Get-BridgePendingCheckpointPath -ResolvedSnapshot $snap -Configuration $Cfg
+            try {
+                $recS0 = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = $Cfg.Statuses.ClosedForMaintenance; ImageHash = $null }
+                $recS1 = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = $Cfg.Statuses.Open; ImageHash = $null }
+                Set-Content -LiteralPath $snap -Value (ConvertTo-Json -InputObject @($recS0) -Compress) -Encoding utf8BOM
+                Save-BridgePendingSnapshot -ResolvedSnapshot $snap -CheckpointState @($recS0) -Configuration $Cfg
+
+                Set-Content -LiteralPath $snap -Value (ConvertTo-Json -InputObject @($recS0) -Depth 5) -Encoding utf8BOM
+                $stampS1 = Get-BridgeSnapshotFileStamp -Path $snap
+                Write-BridgePendingCheckpointFile -JournalPath $journal -Stamp $stampS1 -CheckpointState @($recS1)
+
+                $resolved = @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg)
+                $resolved.Count | Should -Be -ExpectedValue 1
+                $resolved[0].GefyraStatus | Should -BeExactly -ExpectedValue $Cfg.Statuses.Open
+                Test-Path -LiteralPath $journal | Should -BeTrue
+            } finally {
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $snap -Configuration $Cfg
+            }
+        }
+    }
+
+    It -Name 'Rejects untrusted, foreign-owned, world-writable, or symlinked pending checkpoint paths and still sends initial alerts' -Test {
+        $untrustedDir = Join-Path -Path $TestDrive -ChildPath 'untrusted-pending'
+        $null = New-Item -ItemType Directory -Path $untrustedDir -Force
+        $cfgUntrusted = New-BridgeConfiguration -LogDirectory $TestDrive
+        $cfgUntrusted.Defaults.PendingCheckpointDirectory = $untrustedDir
+        $freshSnap = Join-Path -Path $TestDrive -ChildPath 'fresh-cold-start.json'
+
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ UntrustedDir = $untrustedDir; FreshSnap = $freshSnap; Cfg = $cfgUntrusted; LinkDir = $TestDrive } -ScriptBlock {
+            $script:PendingCheckpointBySnapshot.Clear()
+            $journalPath = Get-BridgePendingCheckpointPath -ResolvedSnapshot $FreshSnap -Configuration $Cfg
+            $forgedPayload = [pscustomobject]@{
+                Stamp = 'MISSING'
+                Data  = @(
+                    [pscustomobject]@{ GefyraName = $Cfg.BridgeNames.poseidonia; GefyraStatus = $Cfg.Statuses.Open; ImageUrl = "$($Cfg.Urls.BaseImage)/image-bridge-open-no-schedule.php?1"; ImageHash = $null },
+                    [pscustomobject]@{ GefyraName = $Cfg.BridgeNames.isthmia; GefyraStatus = $Cfg.Statuses.Open; ImageUrl = "$($Cfg.Urls.BaseImage)/image-bridge-open-no-schedule.php?1"; ImageHash = $null }
+                )
+            }
+            Set-Content -LiteralPath $journalPath -Value (ConvertTo-Json -InputObject $forgedPayload -Depth 5 -Compress) -Encoding utf8BOM
+            Set-BridgePrivatePathMode -Path $UntrustedDir -Mode '777'
+
+            Mock -CommandName Write-Warning -MockWith {}
+            Test-BridgeOwnedPrivatePath -Path (Join-Path -Path $LinkDir -ChildPath 'nonexistent-checkpoint-path') | Should -BeFalse
+            Test-BridgeOwnedPrivatePath -Path $UntrustedDir | Should -BeFalse
+            (Read-BridgePendingCheckpointFile -JournalPath $journalPath -CurrentStamp 'MISSING') | Should -BeNullOrEmpty
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Ignoring untrusted pending checkpoint*' }
+
+            Write-BridgePendingCheckpointFile -JournalPath $journalPath -Stamp 'MISSING' -CheckpointState @($forgedPayload.Data[0])
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*not privately owned*' }
+
+            Set-BridgePrivatePathMode -Path $UntrustedDir -Mode '700'
+            Set-BridgePrivatePathMode -Path $journalPath -Mode '666'
+            Write-BridgePendingCheckpointFile -JournalPath $journalPath -Stamp 'MISSING' -CheckpointState @($forgedPayload.Data[0])
+            Should -Invoke -CommandName Write-Warning -Times 2 -Exactly -Scope It -ParameterFilter { $Message -like '*not privately owned*' }
+
+            $symTarget = Join-Path -Path $LinkDir -ChildPath 'symlink-target.txt'
+            $symLink = Join-Path -Path $LinkDir -ChildPath 'symlink-journal.json'
+            Set-Content -LiteralPath $symTarget -Value 'x' -Encoding utf8
+            $null = New-Item -ItemType SymbolicLink -Path $symLink -Target $symTarget -Force
+            Test-BridgeOwnedPrivatePath -Path $symLink | Should -BeFalse
+
+            $missingMeta = Get-BridgeUnixPathMeta -Path (Join-Path -Path $LinkDir -ChildPath 'does-not-exist-stat')
+            $missingMeta.OwnerUid | Should -Be -ExpectedValue -1
+        }
+
+        $updateUntrusted = @{ OutputFile = $freshSnap; ApiKey = 'a'; PoUserKey = 'u'; PoApiKey = 'k'; Configuration = $cfgUntrusted }
+        $null = Update-BridgeStatus @updateUntrusted -WarningAction SilentlyContinue
+        Assert-OpenedAlertCount -BridgeName $cfgUntrusted.BridgeNames.poseidonia -Times 1
+        Assert-OpenedAlertCount -BridgeName $cfgUntrusted.BridgeNames.isthmia -Times 1
+
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ UntrustedDir = $untrustedDir } -ScriptBlock {
+            Mock -CommandName Get-Command -MockWith { $null } -ParameterFilter { $Name -in @('stat', 'id', 'chmod') }
+            Get-BridgeUnixPathMeta -Path $UntrustedDir | Should -BeNullOrEmpty
+            Set-BridgePrivatePathMode -Path $UntrustedDir -Mode '700'
+
+            Mock -CommandName Get-BridgeUnixPathMeta -MockWith { [pscustomobject]@{ OwnerUid = 99999; CurrentUid = 1001; Mode = 0x180 } }
+            Test-BridgeOwnedPrivatePath -Path $UntrustedDir | Should -BeFalse
+        }
+    }
+
+    It -Name 'Persists bridge A observation reset before rethrowing bridge B notification failure and falls back to pending checkpoint when export fails' -Test {
+        $caseSnap = Join-Path -Path $TestDrive -ChildPath 'obs-reset-on-peer-fail.json'
+        $cfgReset = New-BridgeConfiguration -LogDirectory $TestDrive
+        $cfgReset.Defaults.TimezoneIds = @('Europe/Athens')
+        $base = $cfgReset.Urls.BaseImage.TrimEnd('/')
+        $pastTo = '01/01/2020 12:00'
+
+        $seed = @(
+            [pscustomobject]@{
+                GefyraName   = $cfgReset.BridgeNames.poseidonia
+                GefyraStatus = $cfgReset.Statuses.ClosedWithSchedule
+                ImageUrl     = "$base/image-bridge-open-with-schedule-posidonia.php?1"
+                ImageHash    = 'h1'
+                To           = $pastTo
+                Observation  = [pscustomobject]@{ Status = $cfgReset.Statuses.Open; ReopeningConfirmed = $false; ConsecutiveOpenCount = 1 }
+            },
+            [pscustomobject]@{
+                GefyraName   = $cfgReset.BridgeNames.isthmia
+                GefyraStatus = $cfgReset.Statuses.ClosedForMaintenance
+                ImageUrl     = "$base/image-bridge-close-for-maintenance.php?1"
+                ImageHash    = $null
+            }
+        )
+        ConvertTo-Json -InputObject $seed -Depth 6 | Set-Content -LiteralPath $caseSnap -Encoding utf8BOM
+
+        $script:peerPoll = @{ Phase = 'reset-and-fail'; FailIsthmia = $true }
+        Mock -ModuleName BridgeWatcher -CommandName Get-BridgeStatus -MockWith {
+            if ($script:peerPoll.Phase -eq 'reset-and-fail') {
+                return @(
+                    [pscustomobject]@{ GefyraName = $cfgReset.BridgeNames.poseidonia; GefyraStatus = $cfgReset.Statuses.ClosedWithSchedule; ImageUrl = "$base/image-bridge-open-with-schedule-posidonia.php?1"; ImageHash = 'h1'; HasScheduleImage = $true; Timestamp = (Get-Date -Format o) },
+                    [pscustomobject]@{ GefyraName = $cfgReset.BridgeNames.isthmia; GefyraStatus = $cfgReset.Statuses.Open; ImageUrl = "$base/image-bridge-open-no-schedule.php?2"; ImageHash = $null; HasScheduleImage = $false; Timestamp = (Get-Date -Format o) }
+                )
+            }
+            return @(
+                [pscustomobject]@{ GefyraName = $cfgReset.BridgeNames.poseidonia; GefyraStatus = $cfgReset.Statuses.Open; ImageUrl = "$base/image-bridge-open-no-schedule.php?3"; ImageHash = $null; HasScheduleImage = $false; Timestamp = (Get-Date -Format o) },
+                [pscustomobject]@{ GefyraName = $cfgReset.BridgeNames.isthmia; GefyraStatus = $cfgReset.Statuses.Open; ImageUrl = "$base/image-bridge-open-no-schedule.php?2"; ImageHash = $null; HasScheduleImage = $false; Timestamp = (Get-Date -Format o) }
+            )
+        }
+        Mock -ModuleName BridgeWatcher -CommandName Invoke-BridgeOpenedNotification -MockWith {
+            param($CurrentState)
+            if ($script:peerPoll.FailIsthmia -and $CurrentState[0].GefyraName -eq $cfgReset.BridgeNames.isthmia) {
+                throw 'Peer Isthmia delivery failure'
+            }
+        }
+
+        $updateReset = @{ OutputFile = $caseSnap; ApiKey = 'a'; PoUserKey = 'u'; PoApiKey = 'k'; Configuration = $cfgReset }
+        { Update-BridgeStatus @updateReset } | Should -Throw -ExpectedMessage '*Peer Isthmia delivery failure*'
+
+        $afterFail = @(Get-BridgePreviousStatus -InputFile $caseSnap -Configuration $cfgReset)
+        $posAfterFail = $afterFail | Where-Object -Property GefyraName -EQ -Value $cfgReset.BridgeNames.poseidonia
+        $istAfterFail = $afterFail | Where-Object -Property GefyraName -EQ -Value $cfgReset.BridgeNames.isthmia
+        $posAfterFail.PSObject.Properties['Observation'] | Should -BeNullOrEmpty
+        $istAfterFail.GefyraStatus | Should -BeExactly -ExpectedValue $cfgReset.Statuses.ClosedForMaintenance
+
+        $script:peerPoll.Phase = 'next-open'
+        $script:peerPoll.FailIsthmia = $false
+        $null = Update-BridgeStatus @updateReset
+        Assert-OpenedAlertCount -BridgeName $cfgReset.BridgeNames.poseidonia -Times 0
+        Assert-OpenedAlertCount -BridgeName $cfgReset.BridgeNames.isthmia -Times 2
+
+        $afterFirstOpen = @(Get-BridgePreviousStatus -InputFile $caseSnap -Configuration $cfgReset) | Where-Object -Property GefyraName -EQ -Value $cfgReset.BridgeNames.poseidonia
+        $afterFirstOpen.Observation.ConsecutiveOpenCount | Should -Be -ExpectedValue 1
+
+        ConvertTo-Json -InputObject $seed -Depth 6 | Set-Content -LiteralPath $caseSnap -Encoding utf8BOM
+        $script:peerPoll.Phase = 'reset-and-fail'
+        $script:peerPoll.FailIsthmia = $true
+        Mock -ModuleName BridgeWatcher -CommandName Export-BridgeStatusJson -MockWith {
+            [pscustomobject]@{ Success = $false; ErrorCode = 'JSON_EXPORT_FAILURE'; ErrorMessage = 'Disk full during reset save' }
+        }
+        { Update-BridgeStatus @updateReset } | Should -Throw -ExpectedMessage '*Peer Isthmia delivery failure*'
+
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ Snap = $caseSnap; Cfg = $cfgReset } -ScriptBlock {
+            $script:PendingCheckpointBySnapshot.Clear()
+            $recoveredReset = @(Resolve-BridgePreviousSnapshot -OutputFile $Snap -ResolvedSnapshot $Snap -Configuration $Cfg)
+            $posRecovered = $recoveredReset | Where-Object -Property GefyraName -EQ -Value $Cfg.BridgeNames.poseidonia
+            $posRecovered.PSObject.Properties['Observation'] | Should -BeNullOrEmpty
+            Test-BridgeObservationStateChanged -PreviousState @() -CandidateState @([pscustomobject]@{ GefyraName = $Cfg.BridgeNames.poseidonia; Observation = [pscustomobject]@{ ConsecutiveOpenCount = 1 } }) | Should -BeTrue
+            Clear-BridgePendingSnapshot -ResolvedSnapshot $Snap -Configuration $Cfg
         }
     }
 }
