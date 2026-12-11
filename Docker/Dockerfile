@@ -60,9 +60,11 @@ RUN if [ "${PGID}" = "100" ]; then \
     fi && \
     mkdir -p /home/appuser/scripts/modules \
             /app/logs \
+            /app/checkpoints \
             /tmp && \
-    chown -R ${PUID}:${PGID} /home/appuser /app/logs && \
+    chown -R ${PUID}:${PGID} /home/appuser /app/logs /app/checkpoints && \
     chmod -R 755 /home/appuser /app/logs && \
+    chmod 700 /app/checkpoints && \
     chmod 1777 /tmp
 
 USER appuser

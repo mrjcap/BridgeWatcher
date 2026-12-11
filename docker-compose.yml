@@ -14,10 +14,13 @@ services:
         limits:
           cpus: '0.5'
           memory: 256M
+    environment:
+      - BRIDGEWATCHER_PENDING_DIR=/app/checkpoints
     tmpfs:
       - /tmp:rw,noexec,nosuid
     volumes:
       - log-data:/app/logs
+      - checkpoint-data:/app/checkpoints
     secrets:
       - api_key
       - pushover_token
@@ -56,6 +59,7 @@ services:
 
 volumes:
   log-data:
+  checkpoint-data:
   filebeat-data:
 
 secrets:

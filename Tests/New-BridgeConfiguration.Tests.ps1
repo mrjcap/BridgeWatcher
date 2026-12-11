@@ -7,11 +7,14 @@ Describe -Name 'New-BridgeConfiguration' -Fixture {
 
     BeforeEach -Scriptblock {
         $script:SavedOutEnv = $Env:BRIDGEWATCHER_OUT
+        $script:SavedPendingEnv = $Env:BRIDGEWATCHER_PENDING_DIR
         $Env:BRIDGEWATCHER_OUT = $null
+        $Env:BRIDGEWATCHER_PENDING_DIR = $null
     }
 
     AfterEach -Scriptblock {
         $Env:BRIDGEWATCHER_OUT = $script:SavedOutEnv
+        $Env:BRIDGEWATCHER_PENDING_DIR = $script:SavedPendingEnv
     }
 
     Context -Name 'Default Instantiation' -Fixture {
@@ -24,6 +27,8 @@ Describe -Name 'New-BridgeConfiguration' -Fixture {
             $config = New-BridgeConfiguration
             $config.Defaults.IntervalSeconds | Should -Be -ExpectedValue 300
             $config.Defaults.MaxIterations | Should -Be -ExpectedValue 100
+            $config.Defaults.ScheduledReopenConfirmPolls | Should -Be -ExpectedValue 2
+            $config.Defaults.UnreadableScheduleReopenPolls | Should -Be -ExpectedValue 3
         }
 
         It -Name 'Normalizes URLs' -Test {
@@ -36,6 +41,15 @@ Describe -Name 'New-BridgeConfiguration' -Fixture {
             $Env:BRIDGEWATCHER_OUT = '/app/logs'
             $config = New-BridgeConfiguration
             $config.Defaults.LogDirectory | Should -Be -ExpectedValue '/app/logs'
+        }
+
+        It -Name 'Defaults PendingCheckpointDirectory to BRIDGEWATCHER_PENDING_DIR when set and TestDrive otherwise' -Test {
+            $configDefault = New-BridgeConfiguration
+            $configDefault.Defaults.PendingCheckpointDirectory | Should -Be -ExpectedValue 'TestDrive:\pending-checkpoints'
+
+            $Env:BRIDGEWATCHER_PENDING_DIR = '/app/checkpoints'
+            $configEnv = New-BridgeConfiguration
+            $configEnv.Defaults.PendingCheckpointDirectory | Should -Be -ExpectedValue '/app/checkpoints'
         }
 
         It -Name 'Defaults LogDirectory to TestDrive:\logs when running in Pester' -Test {
@@ -148,6 +162,8 @@ non-integer IntervalSeconds|{"Defaults":{"IntervalSeconds":"fast"}}|*IntervalSec
 zero HttpRequestTimeout|{"Defaults":{"HttpRequestTimeout":0}}|*HttpRequestTimeout*
 negative MaxWaitTimeMinutes|{"Defaults":{"MaxWaitTimeMinutes":-5}}|*MaxWaitTimeMinutes*
 zero JsonDepth|{"Defaults":{"JsonDepth":0}}|*JsonDepth*
+zero ScheduledReopenConfirmPolls|{"Defaults":{"ScheduledReopenConfirmPolls":0}}|*ScheduledReopenConfirmPolls*
+zero UnreadableScheduleReopenPolls|{"Defaults":{"UnreadableScheduleReopenPolls":0}}|*UnreadableScheduleReopenPolls*
 blank LogDirectory|{"Defaults":{"LogDirectory":"   "}}|*LogDirectory*
 null JSON root|null|*JSON object*
 singleton-array JSON root|[{"Defaults":{"IntervalSeconds":60}}]|*JSON object*

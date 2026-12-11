@@ -121,5 +121,7 @@
         $filebeatSection | Should -Match -RegularExpression 'profiles:\s*(?:\[\s*"?siem"?\s*\]|\r?\n\s*-\s*siem\b)'
         $filebeatSection | Should -Match -RegularExpression 'security_opt:\s*(?:\[\s*"?no-new-privileges:true"?\s*\]|\r?\n\s*-\s*no-new-privileges:true\b)'
         $filebeatSection | Should -Match -RegularExpression 'cap_drop:\s*(?:\[\s*"?ALL"?\s*\]|\r?\n\s*-\s*ALL\b)'
+        $script:composeContent | Should -Match -RegularExpression 'BRIDGEWATCHER_PENDING_DIR=/app/checkpoints'
+        $script:composeContent | Should -Match -RegularExpression 'checkpoint-data:/app/checkpoints'
     }
 }
