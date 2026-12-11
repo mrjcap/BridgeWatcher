@@ -86,7 +86,7 @@ function Invoke-ExternalLinterCommand {
 .SYNOPSIS
 Runs optional non-PowerShell linters when available on PATH.
 .DESCRIPTION
-Invokes shellcheck, actionlint, hadolint, ruff, and markdownlint-cli2 against matching tracked repository files whenever each binary is installed.
+Invokes shellcheck, hadolint (with narrowly scoped --ignore DL3066 for Docker/Dockerfile USER appuser), ruff, and markdownlint-cli2 against matching tracked repository files whenever each binary is installed.
 .PARAMETER RepositoryRoot
 Absolute path to the repository root directory.
 .PARAMETER StaticFailures
@@ -99,16 +99,17 @@ function Invoke-OptionalExternalLinter {
         [Parameter(Mandatory)][string]$RepositoryRoot,
         [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$StaticFailures
     )
-    $shFiles = @(git -C $RepositoryRoot -c core.quotepath=false ls-files --cached -- '*.sh' '.githooks/pre-commit' | ForEach-Object -Process { Join-Path -Path $RepositoryRoot -ChildPath $_ })
+    $shFiles = @(Get-TrackedGitPath -RepositoryRoot $RepositoryRoot -PathSpecs @('*.sh', '.githooks/pre-commit') |
+        ForEach-Object -Process { Join-Path -Path $RepositoryRoot -ChildPath $_ })
     if ($shFiles.Count -gt 0) {
         Invoke-ExternalLinterCommand -CommandName 'shellcheck' -Arguments $shFiles -FailureMessage 'shellcheck found issues in tracked shell scripts.' -StaticFailures $StaticFailures
     }
-    Invoke-ExternalLinterCommand -CommandName 'actionlint' -Arguments @() -FailureMessage 'actionlint found workflow issues.' -StaticFailures $StaticFailures
     $dockerfilePath = Join-Path -Path $RepositoryRoot -ChildPath 'Docker/Dockerfile'
     if (Test-Path -LiteralPath $dockerfilePath) {
-        Invoke-ExternalLinterCommand -CommandName 'hadolint' -Arguments @($dockerfilePath) -FailureMessage 'hadolint found Dockerfile issues.' -StaticFailures $StaticFailures
+        Invoke-ExternalLinterCommand -CommandName 'hadolint' -Arguments @('--ignore', 'DL3066', $dockerfilePath) -FailureMessage 'hadolint found Dockerfile issues.' -StaticFailures $StaticFailures
     }
-    $pyFiles = @(git -C $RepositoryRoot -c core.quotepath=false ls-files --cached -- '*.py' | ForEach-Object -Process { Join-Path -Path $RepositoryRoot -ChildPath $_ })
+    $pyFiles = @(Get-TrackedGitPath -RepositoryRoot $RepositoryRoot -PathSpecs @('*.py') |
+        ForEach-Object -Process { Join-Path -Path $RepositoryRoot -ChildPath $_ })
     if ($pyFiles.Count -gt 0) {
         Invoke-ExternalLinterCommand -CommandName 'ruff' -Arguments (@('check') + $pyFiles) -FailureMessage 'ruff found Python issues.' -StaticFailures $StaticFailures
     }

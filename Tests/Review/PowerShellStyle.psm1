@@ -481,6 +481,47 @@ function Get-PowerShellStyleFinding {
 
 <#
 .SYNOPSIS
+Lists exact tracked Git paths using NUL-delimited UTF-8 output without C-quoting.
+.DESCRIPTION
+Invokes git ls-files -z --cached via ProcessStartInfo with UTF-8 stdout decoding and optional pathspecs so filenames with special characters are preserved verbatim.
+.PARAMETER RepositoryRoot
+Directory at the root of the Git checkout.
+.PARAMETER PathSpecs
+Optional pathspec filters appended after --.
+#>
+function Get-TrackedGitPath {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory)][string]$RepositoryRoot,
+        [Parameter()][AllowEmptyCollection()][string[]]$PathSpecs = @()
+    )
+
+    $start = [System.Diagnostics.ProcessStartInfo]::new('git')
+    $start.WorkingDirectory = $RepositoryRoot
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false, $true)
+    foreach ($arg in 'ls-files', '-z', '--cached') { $start.ArgumentList.Add($arg) }
+    if ($PathSpecs.Count -gt 0) {
+        $start.ArgumentList.Add('--')
+        foreach ($spec in $PathSpecs) { $start.ArgumentList.Add($spec) }
+    }
+    $proc = [System.Diagnostics.Process]::Start($start)
+    try {
+        $raw = $proc.StandardOutput.ReadToEnd()
+        $proc.WaitForExit()
+        if ($proc.ExitCode -ne 0) {
+            throw 'Could not list tracked Git files.'
+        }
+    } finally {
+        $proc.Dispose()
+    }
+    return [string[]]@($raw.Split([char]0, [System.StringSplitOptions]::RemoveEmptyEntries))
+}
+
+<#
+.SYNOPSIS
 Lists the PowerShell files in the repository index.
 .DESCRIPTION
 Uses the index as the inventory, without reading ignored or untracked paths. Callers read the contents from the supplied checkout.
@@ -492,8 +533,8 @@ function Get-TrackedPowerShellPath {
     [OutputType([string])]
     param([Parameter(Mandatory)][string]$RepositoryRoot)
 
-    $paths = @(git -C $RepositoryRoot -c core.quotepath=false ls-files --cached -- '*.ps1' '*.psm1' '*.psd1')
-    if ($LASTEXITCODE -ne 0 -or $paths.Count -eq 0) {
+    $paths = @(Get-TrackedGitPath -RepositoryRoot $RepositoryRoot -PathSpecs @('*.ps1', '*.psm1', '*.psd1'))
+    if ($paths.Count -eq 0) {
         throw 'Could not list tracked PowerShell files.'
     }
     foreach ($path in $paths) {
@@ -526,4 +567,4 @@ function Invoke-PowerShellPolicyLint {
     }
 }
 
-Export-ModuleMember -Function Get-TrackedPowerShellPath, Get-PowerShellStyleFinding, Invoke-PowerShellPolicyLint
+Export-ModuleMember -Function Get-TrackedGitPath, Get-TrackedPowerShellPath, Get-PowerShellStyleFinding, Invoke-PowerShellPolicyLint

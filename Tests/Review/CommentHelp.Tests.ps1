@@ -130,7 +130,7 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
                 $header, $rest = $sec -split '\r?\n', 2
                 if ($header.Trim() -ne 'EXAMPLE') { continue }
                 $trimmed = if ($null -ne $rest) { $rest.Trim() } else { '' }
-                $splitParts = $trimmed -split '(?:\r?\n){2,}', 2
+                $splitParts = $trimmed -split '\r?\n[\t ]*\r?\n', 2
                 $code = ($splitParts[0] -replace '(?m)^[\t ]*PS[^>]*>\s*', '').Trim()
                 $remarks = if ($splitParts.Count -gt 1) { $splitParts[1].Trim() } else { '' }
                 $results.Add([PSCustomObject]@{
@@ -140,6 +140,29 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
                 })
             }
             return $results.ToArray()
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether a single ParameterAst declares a Mandatory parameter attribute.
+        .DESCRIPTION
+        Checks positional and named Mandatory arguments on Parameter attributes attached to ParameterAst.
+        .PARAMETER ParameterAst
+        Parameter AST node from a function param block.
+        #>
+        function Test-ParameterAstIsMandatory {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][System.Management.Automation.Language.ParameterAst]$ParameterAst
+            )
+            foreach ($attr in $ParameterAst.Attributes) {
+                if ($attr -isnot [System.Management.Automation.Language.AttributeAst] -or $attr.TypeName.Name -ne 'Parameter') { continue }
+                $hasPos = @($attr.PositionalArguments | Where-Object -FilterScript { $_.Extent.Text -eq 'Mandatory' }).Count -gt 0
+                $hasNamed = @($attr.NamedArguments | Where-Object -FilterScript { $_.ArgumentName -eq 'Mandatory' -and $_.Extent.Text -notmatch '\$false' }).Count -gt 0
+                if ($hasPos -or $hasNamed) { return $true }
+            }
+            return $false
         }
 
         <#
@@ -159,18 +182,7 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             $names = [System.Collections.Generic.List[string]]::new()
             if ($null -eq $FunctionAst.Body.ParamBlock) { return [string[]]@() }
             foreach ($paramAst in $FunctionAst.Body.ParamBlock.Parameters) {
-                $isMandatory = $false
-                foreach ($attr in $paramAst.Attributes) {
-                    if ($attr -isnot [System.Management.Automation.Language.AttributeAst]) { continue }
-                    if ($attr.TypeName.Name -ne 'Parameter') { continue }
-                    $hasPosMandatory = @($attr.PositionalArguments | Where-Object -FilterScript { $_.Extent.Text -eq 'Mandatory' }).Count -gt 0
-                    $hasNamedMandatory = @($attr.NamedArguments | Where-Object -FilterScript { $_.ArgumentName -eq 'Mandatory' -and $_.Extent.Text -notmatch '\$false' }).Count -gt 0
-                    if ($hasPosMandatory -or $hasNamedMandatory) {
-                        $isMandatory = $true
-                        break
-                    }
-                }
-                if ($isMandatory) {
+                if (Test-ParameterAstIsMandatory -ParameterAst $paramAst) {
                     $names.Add($paramAst.Name.VariablePath.UserPath)
                 }
             }
@@ -179,9 +191,141 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
 
         <#
         .SYNOPSIS
+        Returns the nearest enclosing FunctionDefinitionAst for a node, or RootAst when at top level.
+        .DESCRIPTION
+        Used to isolate variable initialization records inside nested functions from outer example scopes.
+        .PARAMETER Node
+        AST node to inspect.
+        .PARAMETER RootAst
+        Root AST of the parsed example code.
+        #>
+        function Get-ExampleEnclosingFunctionScope {
+            [CmdletBinding()]
+            [OutputType([System.Management.Automation.Language.Ast])]
+            param (
+                [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$Node,
+                [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$RootAst
+            )
+            $cursor = $Node.Parent
+            while ($null -ne $cursor -and $cursor -ne $RootAst) {
+                if ($cursor -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
+                    return $cursor
+                }
+                $cursor = $cursor.Parent
+            }
+            return $RootAst
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether CandidateScope is the same as or an ancestor of TargetScope.
+        .DESCRIPTION
+        Returns true only when assignments in CandidateScope are visible to calls inside TargetScope without leaking from unrelated nested functions.
+        .PARAMETER CandidateScope
+        Scope AST containing an assignment.
+        .PARAMETER TargetScope
+        Scope AST containing the command invocation.
+        #>
+        function Test-IsScopeVisibleToTarget {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$CandidateScope,
+                [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$TargetScope
+            )
+            $cursor = $TargetScope
+            while ($null -ne $cursor) {
+                if ($cursor -eq $CandidateScope) { return $true }
+                $cursor = $cursor.Parent
+            }
+            return $false
+        }
+
+        <#
+        .SYNOPSIS
+        Collects earliest completion offsets of variable assignments visible to a specific call scope.
+        .DESCRIPTION
+        Excludes assignments inside uncalled nested functions and records AssignmentStatementAst.Extent.EndOffset so self-referential assignments do not satisfy mandatory argument checks.
+        .PARAMETER RootAst
+        Root AST of the parsed example code.
+        .PARAMETER CallScope
+        Enclosing function scope (or root AST) of the command call being validated.
+        #>
+        function Get-VisibleCompletedAssignmentEndMap {
+            [CmdletBinding()]
+            [OutputType([hashtable])]
+            param (
+                [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$RootAst,
+                [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$CallScope
+            )
+            $completedByVar = @{}
+            foreach ($assign in $RootAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
+                if ($assign.Left -isnot [System.Management.Automation.Language.VariableExpressionAst]) { continue }
+                $assignScope = Get-ExampleEnclosingFunctionScope -Node $assign -RootAst $RootAst
+                if (-not (Test-IsScopeVisibleToTarget -CandidateScope $assignScope -TargetScope $CallScope)) { continue }
+                $varName = $assign.Left.VariablePath.UserPath.ToLowerInvariant()
+                $endOffset = $assign.Extent.EndOffset
+                if (-not $completedByVar.ContainsKey($varName) -or $endOffset -lt $completedByVar[$varName]) {
+                    $completedByVar[$varName] = $endOffset
+                }
+            }
+            return $completedByVar
+        }
+
+        <#
+        .SYNOPSIS
+        Checks one cmdlet invocation inside an .EXAMPLE block for undefined mandatory parameter variables and undisclosed custom -Action blocks.
+        .DESCRIPTION
+        Verifies that every variable passed to a mandatory parameter has a completed same-or-ancestor-scope assignment preceding the call, and enforces logging-only disclosure for Get-BridgeStatusMonitor -Action blocks.
+        .PARAMETER Call
+        The CommandAst invoking FunctionName.
+        .PARAMETER RootAst
+        Root AST of the parsed example code.
+        .PARAMETER FunctionName
+        Name of the exported function documented by the example.
+        .PARAMETER Example
+        Structured example object with Raw, Code, and Remarks properties.
+        .PARAMETER MandatoryParams
+        Names of mandatory parameters on FunctionName.
+        #>
+        function Get-ExampleCallViolation {
+            [CmdletBinding()]
+            [OutputType([string[]])]
+            param (
+                [Parameter(Mandatory)][System.Management.Automation.Language.CommandAst]$Call,
+                [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$RootAst,
+                [Parameter(Mandatory)][string]$FunctionName,
+                [Parameter(Mandatory)][PSCustomObject]$Example,
+                [Parameter()][AllowEmptyCollection()][string[]]$MandatoryParams = @()
+            )
+            $violations = [System.Collections.Generic.List[string]]::new()
+            $callScope = Get-ExampleEnclosingFunctionScope -Node $Call -RootAst $RootAst
+            $completedBefore = Get-VisibleCompletedAssignmentEndMap -RootAst $RootAst -CallScope $callScope
+            for ($i = 1; $i -lt $Call.CommandElements.Count; $i++) {
+                $el = $Call.CommandElements[$i]
+                if ($el -isnot [System.Management.Automation.Language.CommandParameterAst] -or $el.ParameterName -notin $MandatoryParams) { continue }
+                $arg = if ($null -ne $el.Argument) { $el.Argument } elseif (($i + 1) -lt $Call.CommandElements.Count) { $Call.CommandElements[$i + 1] } else { $null }
+                if ($arg -isnot [System.Management.Automation.Language.VariableExpressionAst]) { continue }
+                $refName = $arg.VariablePath.UserPath.ToLowerInvariant()
+                if (-not $completedBefore.ContainsKey($refName) -or $completedBefore[$refName] -gt $Call.Extent.StartOffset) {
+                    $violations.Add("${FunctionName} [M5b] .EXAMPLE passes undefined variable `$$($arg.VariablePath.UserPath) to mandatory -$($el.ParameterName).")
+                }
+            }
+            $isUndisclosedAction = ($FunctionName -eq 'Get-BridgeStatusMonitor') -and
+                ($Call.Extent.Text -match '-Action\b') -and
+                ($Call.Extent.Text -notmatch 'Update-BridgeStatus') -and
+                ($Example.Remarks -notmatch '(?i)(illustrative|logging-only|does not call Update-BridgeStatus|no-op)')
+            if ($isUndisclosedAction) {
+                $violations.Add("${FunctionName} [M5c] Custom -Action .EXAMPLE omits Update-BridgeStatus without disclosing it is logging-only/illustrative.")
+            }
+            return $violations.ToArray()
+        }
+
+        <#
+        .SYNOPSIS
         Checks one .EXAMPLE entry for PlatyPS placeholders, undefined mandatory parameter variables, and undisclosed custom -Action blocks.
         .DESCRIPTION
-        Parses example PowerShell code and verifies zero {{...}} placeholders, prior assignment of variables passed to mandatory parameters, and illustrative disclosure for logging-only Get-BridgeStatusMonitor -Action blocks.
+        Parses example PowerShell code and verifies zero {{...}} placeholders, completed prior same-or-ancestor-scope assignment of variables passed to mandatory parameters, and illustrative disclosure for logging-only Get-BridgeStatusMonitor -Action blocks.
         .PARAMETER FunctionName
         Name of the exported function documented by the example.
         .PARAMETER Example
@@ -207,36 +351,13 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
                 $violations.Add("${FunctionName} [M5b] .EXAMPLE code has a syntax error: $($parseErrors[0].Message)")
                 return $violations.ToArray()
             }
-            $assignedBefore = @{}
-            foreach ($assign in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
-                if ($assign.Left -is [System.Management.Automation.Language.VariableExpressionAst]) {
-                    $varName = $assign.Left.VariablePath.UserPath.ToLowerInvariant()
-                    if (-not $assignedBefore.ContainsKey($varName) -or $assign.Extent.StartOffset -lt $assignedBefore[$varName]) {
-                        $assignedBefore[$varName] = $assign.Extent.StartOffset
-                    }
-                }
-            }
             $calls = @($ast.FindAll({
                 param($n)
                 $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq $FunctionName
             }, $true))
             foreach ($call in $calls) {
-                for ($i = 1; $i -lt $call.CommandElements.Count; $i++) {
-                    $el = $call.CommandElements[$i]
-                    if ($el -isnot [System.Management.Automation.Language.CommandParameterAst]) { continue }
-                    if ($el.ParameterName -notin $MandatoryParams) { continue }
-                    $arg = if ($null -ne $el.Argument) { $el.Argument } elseif (($i + 1) -lt $call.CommandElements.Count) { $call.CommandElements[$i + 1] } else { $null }
-                    if ($arg -is [System.Management.Automation.Language.VariableExpressionAst]) {
-                        $refName = $arg.VariablePath.UserPath.ToLowerInvariant()
-                        if (-not $assignedBefore.ContainsKey($refName) -or $assignedBefore[$refName] -ge $call.Extent.StartOffset) {
-                            $violations.Add("${FunctionName} [M5b] .EXAMPLE passes undefined variable `$$($arg.VariablePath.UserPath) to mandatory -$($el.ParameterName).")
-                        }
-                    }
-                }
-                if ($FunctionName -eq 'Get-BridgeStatusMonitor' -and $call.Extent.Text -match '-Action\b' -and $call.Extent.Text -notmatch 'Update-BridgeStatus') {
-                    if ($Example.Remarks -notmatch '(?i)(illustrative|logging-only|does not call Update-BridgeStatus|no-op)') {
-                        $violations.Add("${FunctionName} [M5c] Custom -Action .EXAMPLE omits Update-BridgeStatus without disclosing it is logging-only/illustrative.")
-                    }
+                foreach ($v in @(Get-ExampleCallViolation -Call $call -RootAst $ast -FunctionName $FunctionName -Example $Example -MandatoryParams $MandatoryParams)) {
+                    $violations.Add($v)
                 }
             }
             return $violations.ToArray()
@@ -327,12 +448,20 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
     }
 
     Context -Name 'Rule Checker Adversarial Verification' -Fixture {
-        It -Name 'Flags PlatyPS placeholders, undefined mandatory parameter variables, and undisclosed logging-only -Action examples' -Test {
+        It -Name 'Flags PlatyPS placeholders, undefined, nested-function, or self-referential mandatory variables, and undisclosed custom -Action examples' -Test {
             $placeholderEx = [PSCustomObject]@{ Raw = '{{ Add example code here }}'; Code = ''; Remarks = '' }
             @(Get-SingleExampleViolation -FunctionName 'New-BridgeConfiguration' -Example $placeholderEx) | Should -Match -RegularExpression '\[M5a\]'
 
             $undefVarEx = [PSCustomObject]@{ Raw = "Get-BridgePreviousStatus -InputFile 'a.json' -Configuration `$Config"; Code = "Get-BridgePreviousStatus -InputFile 'a.json' -Configuration `$Config"; Remarks = '' }
             @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $undefVarEx -MandatoryParams @('InputFile', 'Configuration')) | Should -Match -RegularExpression '\[M5b\]'
+
+            $nestedFnCode = "function Initialize-Config { `$config = [pscustomobject]@{} }`nGet-BridgePreviousStatus -InputFile 'a.json' -Configuration `$config"
+            $nestedFnEx = [PSCustomObject]@{ Raw = $nestedFnCode; Code = $nestedFnCode; Remarks = '' }
+            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $nestedFnEx -MandatoryParams @('InputFile', 'Configuration')) | Should -Match -RegularExpression '\[M5b\]'
+
+            $selfRefCode = "`$config = Get-BridgePreviousStatus -InputFile 'a.json' -Configuration `$config"
+            $selfRefEx = [PSCustomObject]@{ Raw = $selfRefCode; Code = $selfRefCode; Remarks = '' }
+            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $selfRefEx -MandatoryParams @('InputFile', 'Configuration')) | Should -Match -RegularExpression '\[M5b\]'
 
             $undisclosedAction = [PSCustomObject]@{
                 Raw     = "`$config = New-BridgeConfiguration`nGet-BridgeStatusMonitor -Configuration `$config -OutputFile 'a.json' -Action { Write-Verbose 'hi' }"
@@ -345,7 +474,14 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             @(Get-CmdletDocExampleViolation -MarkdownContent $docWithPlaceholder -FileName 'Sample.md') | Should -Match -RegularExpression '\[M5a\]'
         }
 
-        It -Name 'Accepts self-contained examples with initialized mandatory variables and disclosed custom actions' -Test {
+        It -Name 'Splits whitespace-only blank lines and accepts self-contained examples with prior initialized mandatory variables and disclosed custom actions' -Test {
+            $blockWithWhitespaceBlank = "<#`n.EXAMPLE`n`$config = New-BridgeConfiguration`nGet-BridgePreviousStatus -InputFile 'a.json' -Configuration `$config`n   `t  `nReads the previous status snapshot.`n#>"
+            $parsed = @(Get-HelpExampleBlock -BlockText $blockWithWhitespaceBlank)
+            $parsed.Count | Should -Be -ExpectedValue 1
+            $parsed[0].Code | Should -BeExactly -ExpectedValue "`$config = New-BridgeConfiguration`nGet-BridgePreviousStatus -InputFile 'a.json' -Configuration `$config"
+            $parsed[0].Remarks | Should -BeExactly -ExpectedValue 'Reads the previous status snapshot.'
+            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $parsed[0] -MandatoryParams @('InputFile', 'Configuration')) | Should -BeNullOrEmpty
+
             $validAction = [PSCustomObject]@{
                 Raw     = "`$config = New-BridgeConfiguration`nGet-BridgeStatusMonitor -Configuration `$config -OutputFile 'a.json' -Action { Write-Verbose 'hi' }`n`nIllustrative logging-only example."
                 Code    = "`$config = New-BridgeConfiguration`nGet-BridgeStatusMonitor -Configuration `$config -OutputFile 'a.json' -Action { Write-Verbose 'hi' }"

@@ -1,7 +1,13 @@
+using namespace System.Management.Automation.Language
+
 Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
     BeforeAll -ScriptBlock {
+        Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath 'PowerShellStyle.psm1') -Force
         $script:RepoRoot = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../..')).ProviderPath
         $script:LocalOnlyPattern = '^(\.agents/|docs/adr/|AGENTS\.md$|LESSONS_LEARNT\.md$|HANDOFF\.md$|prompts/|scratch/)'
+        $script:DiagnosticOnlyCommands = @(
+            'Write-Output', 'Write-Host', 'Write-Verbose', 'Write-Debug', 'Write-Information', 'Write-Warning'
+        )
 
         <#
         .SYNOPSIS
@@ -74,6 +80,43 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
         <#
         .SYNOPSIS
+        Applies one YAML line to the active workflow step parser state.
+        .DESCRIPTION
+        Updates step Shell, Uses, RunLines, and block-scalar continuation state while supporting YAML block-scalar modifiers such as |, |-, |+, >, and >-.
+        .PARAMETER Line
+        Current YAML line text.
+        .PARAMETER State
+        Mutable hashtable holding Current step, InRun flag, and RunIndent column.
+        #>
+        function Step-WorkflowLineParser {
+            [CmdletBinding()]
+            [OutputType([void])]
+            param (
+                [Parameter(Mandatory)][AllowEmptyString()][string]$Line,
+                [Parameter(Mandatory)][hashtable]$State
+            )
+            $step = $State.Current
+            $step.RawLines.Add($Line)
+            if ($Line -match '^\s+shell:\s*([^\s#]+)') { $step.Shell = $Matches[1].Trim("'", '"') }
+            if ($Line -match '^\s*(?:-\s+)?uses:\s*([^\s#]+)') { $step.Uses = $Matches[1].Trim("'", '"') }
+            if ($Line -match '^(\s*)(?:-\s+)?run:\s*[|>][+-]?\d*[+-]?\s*(?:#.*)?$') {
+                $State.InRun = $true
+                $State.RunIndent = $Matches[1].Length
+                return
+            }
+            if ($Line -match '^\s*(?:-\s+)?run:\s*([^|>#\s].*)$') {
+                $step.RunLines.Add($Matches[1])
+                $State.InRun = $false
+                return
+            }
+            if ($State.InRun) {
+                $isBody = ($Line -match '^\s*$') -or (($Line -match '^(\s+)') -and $Matches[1].Length -gt $State.RunIndent)
+                if ($isBody) { $step.RunLines.Add($Line) } else { $State.InRun = $false }
+            }
+        }
+
+        <#
+        .SYNOPSIS
         Extracts workflow step run blocks along with their effective shell and step metadata.
         .DESCRIPTION
         Parses GitHub Actions workflow YAML lines into step entries with StartLine, Shell, Uses, RunLines, and RawLines.
@@ -88,39 +131,223 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             )
             $lines = $Content -split '\r?\n'
             $steps = [System.Collections.Generic.List[PSCustomObject]]::new()
-            $current = $null
-            $inRun = $false
-            $runIndent = -1
+            $state = @{ Current = $null; InRun = $false; RunIndent = -1 }
             for ($i = 0; $i -lt $lines.Count; $i++) {
                 $line = $lines[$i]
                 if ($line -match '^(\s*)-\s+(name|id|uses|run|if):\s*(.*)$') {
-                    if ($null -ne $current) { $steps.Add($current) }
-                    $current = [PSCustomObject]@{
+                    if ($null -ne $state.Current) { $steps.Add($state.Current) }
+                    $state.Current = [PSCustomObject]@{
                         StartLine = $i + 1
                         Shell     = 'bash'
                         Uses      = ''
                         RunLines  = [System.Collections.Generic.List[string]]::new()
                         RawLines  = [System.Collections.Generic.List[string]]::new()
                     }
-                    $inRun = $false
+                    $state.InRun = $false
                 }
-                if ($null -eq $current) { continue }
-                $current.RawLines.Add($line)
-                if ($line -match '^\s+shell:\s*([^\s#]+)') { $current.Shell = $Matches[1].Trim("'", '"') }
-                if ($line -match '^\s+(?:-\s+)?uses:\s*([^\s#]+)') { $current.Uses = $Matches[1].Trim("'", '"') }
-                if ($line -match '^(\s+)(?:-\s+)?run:\s*\|\s*$') {
-                    $inRun = $true
-                    $runIndent = $Matches[1].Length
-                } elseif ($line -match '^\s+(?:-\s+)?run:\s*([^|].*)$') {
-                    $current.RunLines.Add($Matches[1])
-                    $inRun = $false
-                } elseif ($inRun) {
-                    $isRunBody = ($line -match '^\s*$') -or (($line -match '^(\s+)') -and $Matches[1].Length -gt $runIndent)
-                    if ($isRunBody) { $current.RunLines.Add($line) } else { $inRun = $false }
+                if ($null -ne $state.Current) {
+                    Step-WorkflowLineParser -Line $line -State $state
                 }
             }
-            if ($null -ne $current) { $steps.Add($current) }
+            if ($null -ne $state.Current) { $steps.Add($state.Current) }
             return $steps.ToArray()
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether a CommandAst invokes git rev-parse or git diff --quiet.
+        .DESCRIPTION
+        Extracts command element literal tokens to recognize git rev-parse and git diff --quiet queries.
+        .PARAMETER Command
+        Parsed CommandAst inside a pwsh step.
+        #>
+        function Test-IsPwshGitQueryCommand {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][CommandAst]$Command
+            )
+            if ($Command.GetCommandName() -ne 'git') { return $false }
+            $argTexts = @($Command.CommandElements | Select-Object -Skip 1 | ForEach-Object -Process { $_.Extent.Text.Trim("'", '"') })
+            if ($argTexts -contains 'rev-parse') { return $true }
+            return (($argTexts -contains 'diff') -and ($argTexts -contains '--quiet'))
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether a single LASTEXITCODE variable AST node participates in active control flow or assignment rather than diagnostic output.
+        .DESCRIPTION
+        Walks ancestors from ExitVar up to Statement and confirms an enclosing assignment, comparison, conditional, or exit statement without an enclosing Write-* diagnostic command.
+        .PARAMETER ExitVar
+        VariableExpressionAst referencing LASTEXITCODE.
+        .PARAMETER Statement
+        Enclosing StatementAst boundary.
+        #>
+        function Test-ExitVarIsActiveGuard {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][VariableExpressionAst]$ExitVar,
+                [Parameter(Mandatory)][StatementAst]$Statement
+            )
+            $cursor = $ExitVar.Parent
+            $inControlOrAssign = $false
+            while ($null -ne $cursor) {
+                if ($cursor -is [CommandAst] -and $cursor.GetCommandName() -in $script:DiagnosticOnlyCommands) {
+                    return $false
+                }
+                if ($cursor -is [AssignmentStatementAst] -or
+                    $cursor -is [BinaryExpressionAst] -or
+                    $cursor -is [IfStatementAst] -or
+                    $cursor -is [SwitchStatementAst] -or
+                    $cursor -is [ExitStatementAst]) {
+                    $inControlOrAssign = $true
+                }
+                if ($cursor -eq $Statement) { break }
+                $cursor = $cursor.Parent
+            }
+            return $inControlOrAssign
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether a PowerShell statement actively handles or resets LASTEXITCODE rather than printing it diagnostically.
+        .DESCRIPTION
+        Returns true when Statement contains an ExitStatementAst or a non-diagnostic executable reference to $LASTEXITCODE.
+        .PARAMETER Statement
+        StatementAst following a git query command.
+        #>
+        function Test-StatementHandlesLastExitCode {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][StatementAst]$Statement
+            )
+            if ($Statement -is [ExitStatementAst]) { return $true }
+            $exitVars = @($Statement.FindAll({
+                param($n)
+                $n -is [VariableExpressionAst] -and $n.VariablePath.UserPath -match '^(?:global:)?LASTEXITCODE$'
+            }, $true))
+            foreach ($ev in $exitVars) {
+                if (Test-ExitVarIsActiveGuard -ExitVar $ev -Statement $Statement) { return $true }
+            }
+            return $false
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether a statement executes an external native command that could overwrite LASTEXITCODE.
+        .DESCRIPTION
+        Detects CommandAst invocations whose command name has no PowerShell verb-noun hyphen (excluding built-in aliases).
+        .PARAMETER Statement
+        StatementAst to inspect.
+        #>
+        function Test-StatementRunsNativeCommand {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][StatementAst]$Statement
+            )
+            $cmds = @($Statement.FindAll({ param($n) $n -is [CommandAst] }, $true))
+            foreach ($cmd in $cmds) {
+                $name = $cmd.GetCommandName()
+                if (-not [string]::IsNullOrWhiteSpace($name) -and $name -notmatch '-' -and $name -notin @('echo', 'cd', 'pwd', 'exit', 'return', 'throw')) {
+                    return $true
+                }
+            }
+            return $false
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether one git query CommandAst is followed by an associated LASTEXITCODE guard before any subsequent native command.
+        .DESCRIPTION
+        Locates the statement containing QueryCmd within its parent block and scans subsequent sibling statements until either LASTEXITCODE is handled or another native command runs.
+        .PARAMETER QueryCmd
+        Git query CommandAst to verify.
+        #>
+        function Test-SingleGitQueryHandled {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][CommandAst]$QueryCmd
+            )
+            $stmt = $QueryCmd
+            while ($null -ne $stmt -and $stmt.Parent -isnot [StatementBlockAst] -and $stmt.Parent -isnot [NamedBlockAst]) {
+                $stmt = $stmt.Parent
+            }
+            if ($null -eq $stmt -or $null -eq $stmt.Parent) { return $false }
+            $siblings = @($stmt.Parent.Statements)
+            $idx = [Array]::IndexOf($siblings, $stmt)
+            for ($j = $idx + 1; $j -lt $siblings.Count; $j++) {
+                if (Test-StatementHandlesLastExitCode -Statement $siblings[$j]) { return $true }
+                if (Test-StatementRunsNativeCommand -Statement $siblings[$j]) { return $false }
+            }
+            return $false
+        }
+
+        <#
+        .SYNOPSIS
+        Checks whether every git rev-parse or git diff --quiet invocation in a pwsh run block handles its own LASTEXITCODE.
+        .DESCRIPTION
+        Parses the pwsh step AST and ensures each git query command is followed in the same statement list by active LASTEXITCODE handling before any subsequent native command.
+        .PARAMETER RunText
+        Raw PowerShell script body from a shell: pwsh workflow step.
+        #>
+        function Test-PwshStepHandlesGitQuery {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][AllowEmptyString()][string]$RunText
+            )
+            $sanitized = $RunText -replace '\$\{\{.*?\}\}', "'__GHA_EXPR__'"
+            $parseErrors = $null
+            $ast = [Parser]::ParseInput($sanitized, [ref]$null, [ref]$parseErrors)
+            if ($parseErrors -and $parseErrors.Count -gt 0) { return $true }
+            $gitQueries = @($ast.FindAll({
+                param($n)
+                $n -is [CommandAst] -and (Test-IsPwshGitQueryCommand -Command $n)
+            }, $true))
+            foreach ($q in $gitQueries) {
+                if (-not (Test-SingleGitQueryHandled -QueryCmd $q)) { return $false }
+            }
+            return $true
+        }
+
+        <#
+        .SYNOPSIS
+        Checks softprops/action-gh-release workflow step inputs against M6.5 contracts.
+        .DESCRIPTION
+        Enforces explicit token when secrets.RELEASE_TOKEN is in scope, generate_release_notes: false when body is provided, and explicit target_commitish pinning.
+        .PARAMETER Step
+        Parsed workflow step object.
+        .PARAMETER RawText
+        Joined raw YAML lines of the step.
+        .PARAMETER WorkflowContent
+        Full workflow YAML text.
+        .PARAMETER Path
+        Display path for violation messages.
+        #>
+        function Get-GhReleaseStepViolation {
+            [CmdletBinding()]
+            [OutputType([string[]])]
+            param (
+                [Parameter(Mandatory)][PSCustomObject]$Step,
+                [Parameter(Mandatory)][string]$RawText,
+                [Parameter(Mandatory)][string]$WorkflowContent,
+                [Parameter(Mandatory)][string]$Path
+            )
+            $violations = [System.Collections.Generic.List[string]]::new()
+            if ($WorkflowContent -match 'secrets\.RELEASE_TOKEN' -and $RawText -notmatch '(?m)^\s+token:\s*') {
+                $violations.Add("${Path}:$($Step.StartLine) [M6.5] softprops/action-gh-release must pass explicit with.token when secrets.RELEASE_TOKEN is in scope.")
+            }
+            if ($RawText -match '(?m)^\s+body:\s*' -and $RawText -notmatch '(?m)^\s+generate_release_notes:\s*false\b') {
+                $violations.Add("${Path}:$($Step.StartLine) [M6.5] softprops/action-gh-release with body must set generate_release_notes: false.")
+            }
+            if ($RawText -notmatch '(?m)^\s+target_commitish:\s*') {
+                $violations.Add("${Path}:$($Step.StartLine) [M6.5] softprops/action-gh-release must pin target_commitish.")
+            }
+            return $violations.ToArray()
         }
 
         <#
@@ -154,19 +381,12 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                     }
                 }
             }
-            if ($Step.Shell -eq 'pwsh' -and $runText -match '\bgit\s+(rev-parse|diff\b[^\r\n]*--quiet)' -and
-                $runText -notmatch '\$LASTEXITCODE|exit\s+0') {
-                $violations.Add("${Path}:$($Step.StartLine) [M6.4] shell: pwsh step runs git query without handling `$LASTEXITCODE or exiting cleanly.")
+            if ($Step.Shell -eq 'pwsh' -and -not (Test-PwshStepHandlesGitQuery -RunText $runText)) {
+                $violations.Add("${Path}:$($Step.StartLine) [M6.4] shell: pwsh step runs git query without handling `$LASTEXITCODE for that invocation.")
             }
             if ($Step.Uses -like 'softprops/action-gh-release*') {
-                if ($WorkflowContent -match 'secrets\.RELEASE_TOKEN' -and $rawText -notmatch '(?m)^\s+token:\s*') {
-                    $violations.Add("${Path}:$($Step.StartLine) [M6.5] softprops/action-gh-release must pass explicit with.token when secrets.RELEASE_TOKEN is in scope.")
-                }
-                if ($rawText -match '(?m)^\s+body:\s*' -and $rawText -notmatch '(?m)^\s+generate_release_notes:\s*false\b') {
-                    $violations.Add("${Path}:$($Step.StartLine) [M6.5] softprops/action-gh-release with body must set generate_release_notes: false.")
-                }
-                if ($rawText -notmatch '(?m)^\s+target_commitish:\s*') {
-                    $violations.Add("${Path}:$($Step.StartLine) [M6.5] softprops/action-gh-release must pin target_commitish.")
+                foreach ($v in @(Get-GhReleaseStepViolation -Step $Step -RawText $rawText -WorkflowContent $WorkflowContent -Path $Path)) {
+                    $violations.Add($v)
                 }
             }
             return $violations.ToArray()
@@ -174,9 +394,87 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
         <#
         .SYNOPSIS
+        Tests whether a single normalized git add token covers NormLintPattern.
+        .DESCRIPTION
+        Accepts repository-wide tokens, exact equality, wildcard-free parent directories, and recursive glob prefixes.
+        .PARAMETER Token
+        Normalized git add pathspec token.
+        .PARAMETER NormLintPattern
+        Normalized markdownlint-cli2 target pattern.
+        #>
+        function Test-SingleStagedArgCoversPattern {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][string]$Token,
+                [Parameter(Mandatory)][string]$NormLintPattern
+            )
+            if ($Token -in @('.', '-A', '--all') -or $Token -eq $NormLintPattern) { return $true }
+            if ($Token -notmatch '[\*\?\[]') {
+                return $NormLintPattern.StartsWith("$($Token.TrimEnd('/'))/", [System.StringComparison]::Ordinal)
+            }
+            if ($Token -match '^(.*?)/\*\*(?:/\*\.[A-Za-z0-9]+)?$') {
+                $prefix = $Matches[1].TrimEnd('/')
+                return ([string]::IsNullOrEmpty($prefix) -or $NormLintPattern.StartsWith("$prefix/", [System.StringComparison]::Ordinal))
+            }
+            return $false
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether any git add pathspec in StagedArgs covers LintPattern completely.
+        .DESCRIPTION
+        Accepts repository-wide staging (., -A, --all), exact glob equality, recursive globs, and wildcard-free parent directories (such as docs/ covering docs/cmdlets/*.md), while rejecting narrower globs such as docs/*.md for docs/cmdlets/*.md.
+        .PARAMETER LintPattern
+        Glob or file path passed to markdownlint-cli2.
+        .PARAMETER StagedArgs
+        Normalized pathspec tokens collected from git add lines.
+        #>
+        function Test-GitAddCoversLintPattern {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][string]$LintPattern,
+                [Parameter()][AllowEmptyCollection()][string[]]$StagedArgs = @()
+            )
+            $normLint = ($LintPattern -replace '\\', '/') -replace '^\./', ''
+            foreach ($raw in $StagedArgs) {
+                $token = ($raw.Trim('"', "'") -replace '\\', '/') -replace '^\./', ''
+                if (-not [string]::IsNullOrWhiteSpace($token) -and (Test-SingleStagedArgCoversPattern -Token $token -NormLintPattern $normLint)) {
+                    return $true
+                }
+            }
+            return $false
+        }
+
+        <#
+        .SYNOPSIS
+        Collects all pathspec arguments passed to git add lines in a workflow document.
+        .DESCRIPTION
+        Extracts whitespace-separated tokens from every git add command line prior to shell operators or comments.
+        .PARAMETER Content
+        Raw workflow YAML text.
+        #>
+        function Get-WorkflowGitAddArg {
+            [CmdletBinding()]
+            [OutputType([string[]])]
+            param (
+                [Parameter(Mandatory)][AllowEmptyString()][string]$Content
+            )
+            $stagedArgs = [System.Collections.Generic.List[string]]::new()
+            foreach ($addMatch in [regex]::Matches($Content, '(?m)^\s*git\s+add\s+([^\r\n|&;#]+)')) {
+                foreach ($tok in ($addMatch.Groups[1].Value.Trim() -split '\s+')) {
+                    if (-not [string]::IsNullOrWhiteSpace($tok)) { $stagedArgs.Add($tok) }
+                }
+            }
+            return $stagedArgs.ToArray()
+        }
+
+        <#
+        .SYNOPSIS
         Checks workflow-wide markdownlint staging parity and ref-freshness rules.
         .DESCRIPTION
-        Ensures origin/$REF_NAME..HEAD comparisons run git fetch origin first and git add covers every directory linted by markdownlint-cli2.
+        Ensures origin/$REF_NAME..HEAD comparisons run git fetch origin first and git add covers every complete path or glob linted by markdownlint-cli2.
         .PARAMETER Content
         Raw workflow YAML text.
         .PARAMETER Path
@@ -194,14 +492,15 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                 $violations.Add("${Path}:1 [M6.5] Workflow compares origin/`$REF_NAME..HEAD without fetching origin first.")
             }
             $lintMatches = [regex]::Matches($Content, 'markdownlint-cli2\s+([^\r\n|&;]+)')
-            if ($lintMatches.Count -gt 0 -and $Content -match '\bgit\s+add\b') {
-                $gitAddLines = ([regex]::Matches($Content, '(?m)^\s*git\s+add\s+([^\r\n]+)') | ForEach-Object -Process { $_.Groups[1].Value }) -join ' '
-                foreach ($m in $lintMatches) {
-                    foreach ($g in ([regex]::Matches($m.Groups[1].Value, '"([^"]+)"') | ForEach-Object -Process { $_.Groups[1].Value })) {
-                        $dirPrefix = ($g -split '/')[0]
-                        if ($gitAddLines -notmatch [regex]::Escape($dirPrefix)) {
-                            $violations.Add("${Path}:1 [M6.6] markdownlint-cli2 lints '$g' but git add does not stage '$dirPrefix'.")
-                        }
+            if ($lintMatches.Count -eq 0 -or $Content -notmatch '\bgit\s+add\b') {
+                return $violations.ToArray()
+            }
+            $stagedArgs = @(Get-WorkflowGitAddArg -Content $Content)
+            foreach ($m in $lintMatches) {
+                $patterns = @([regex]::Matches($m.Groups[1].Value, '"([^"]+)"') | ForEach-Object -Process { $_.Groups[1].Value })
+                foreach ($g in $patterns) {
+                    if (-not (Test-GitAddCoversLintPattern -LintPattern $g -StagedArgs $stagedArgs)) {
+                        $violations.Add("${Path}:1 [M6.6] markdownlint-cli2 lints '$g' but git add does not stage full coverage for '$g'.")
                     }
                 }
             }
@@ -239,9 +538,45 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
         <#
         .SYNOPSIS
+        Extracts string constant token values from a PowerShell AST subtree.
+        .DESCRIPTION
+        Returns all StringConstantExpressionAst values inside Node for inspecting git command argument lists and ProcessStartInfo argument arrays.
+        .PARAMETER Node
+        AST node to inspect.
+        #>
+        function Get-AstStringConstantValue {
+            [CmdletBinding()]
+            [OutputType([string[]])]
+            param (
+                [Parameter(Mandatory)][Ast]$Node
+            )
+            return [string[]]@($Node.FindAll({ param($n) $n -is [StringConstantExpressionAst] }, $true) |
+                ForEach-Object -Process { $_.Value })
+        }
+
+        <#
+        .SYNOPSIS
+        Checks whether an extracted git argument token list invokes git log --name-only without both -z and --encoding=UTF-8.
+        .DESCRIPTION
+        Returns true when Values contains both 'log' and '--name-only' while omitting either '-z' or '--encoding=UTF-8'.
+        .PARAMETER Values
+        String constant token values extracted from a git CommandAst or ProcessStartInfo argument array.
+        #>
+        function Test-IsUnsafeGitLogNameOnlyArgList {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter()][AllowEmptyCollection()][string[]]$Values = @()
+            )
+            if (($Values -notcontains 'log') -or ($Values -notcontains '--name-only')) { return $false }
+            return (-not ($Values -contains '-z') -or -not ($Values -contains '--encoding=UTF-8'))
+        }
+
+        <#
+        .SYNOPSIS
         Checks PowerShell scripts for exact semver git-describe filtering and safe git-log NUL/UTF-8 framing.
         .DESCRIPTION
-        Enforces M6.7 rules on git describe --match and git log --name-only invocations inside scripts.
+        Enforces M6.7 rules on git describe --match and both direct git log --name-only commands and ProcessStartInfo/$gitArgs array argument builders inside scripts.
         .PARAMETER Content
         PowerShell script text.
         .PARAMETER Path
@@ -258,17 +593,64 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             if ($Content -match '\bgit\s+describe\b[^\r\n]*--match\b' -and $Content -notmatch '\^v\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+\$') {
                 $violations.Add("${Path}:1 [M6.7] git describe --match must validate matched tags with exact semver regex ^v[0-9]+\.[0-9]+\.[0-9]+$.")
             }
-            if ($Content -match '\bgit\s+log\b[^\r\n]*--name-only\b' -and ($Content -notmatch '-z' -or $Content -notmatch '--encoding=UTF-8')) {
-                $violations.Add("${Path}:1 [M6.7] git log --name-only must use -z and --encoding=UTF-8.")
+            $parseErrors = $null
+            $ast = [Parser]::ParseInput($Content, [ref]$null, [ref]$parseErrors)
+            if ($parseErrors -and $parseErrors.Count -gt 0) { return $violations.ToArray() }
+            $gitCmds = @($ast.FindAll({ param($n) $n -is [CommandAst] -and $n.GetCommandName() -eq 'git' }, $true))
+            foreach ($cmd in $gitCmds) {
+                if (Test-IsUnsafeGitLogNameOnlyArgList -Values @(Get-AstStringConstantValue -Node $cmd)) {
+                    $violations.Add("${Path}:$($cmd.Extent.StartLineNumber) [M6.7] git log --name-only must use -z and --encoding=UTF-8.")
+                }
+            }
+            foreach ($arr in @($ast.FindAll({ param($n) $n -is [ArrayLiteralAst] }, $true))) {
+                if (Test-IsUnsafeGitLogNameOnlyArgList -Values @(Get-AstStringConstantValue -Node $arr)) {
+                    $violations.Add("${Path}:$($arr.Extent.StartLineNumber) [M6.7] ProcessStartInfo git log --name-only argument array must include -z and --encoding=UTF-8.")
+                }
             }
             return $violations.ToArray()
         }
 
         <#
         .SYNOPSIS
-        Checks Dockerfile content for pipefail SHELL before piped RUN instructions and <= 120 char RUN/ENV/ARG/COPY lines.
+        Updates Dockerfile stage instruction and pipefail shell tracking state for one line.
         .DESCRIPTION
-        Enforces M6.8 container hygiene rules on Docker/Dockerfile.
+        Resets pipefail on FROM boundaries, updates pipefail on every SHELL instruction (including multi-line SHELL continuations), and tracks active instruction names.
+        .PARAMETER Line
+        Current Dockerfile line text.
+        .PARAMETER State
+        Mutable hashtable tracking HasPipefail, CurrentInstr, and InContinuation.
+        #>
+        function Step-DockerfileLineParser {
+            [CmdletBinding()]
+            [OutputType([void])]
+            param (
+                [Parameter(Mandatory)][AllowEmptyString()][string]$Line,
+                [Parameter(Mandatory)][hashtable]$State
+            )
+            if ($State.InContinuation) {
+                if ($State.CurrentInstr -eq 'SHELL' -and $Line -match 'pipefail') { $State.HasPipefail = $true }
+                return
+            }
+            if ($Line -match '^\s*$' -or $Line -match '^\s*#') {
+                $State.CurrentInstr = ''
+                return
+            }
+            if ($Line -match '^\s*FROM\s+') {
+                $State.HasPipefail = $false
+                $State.CurrentInstr = 'FROM'
+            } elseif ($Line -match '^\s*SHELL\s+') {
+                $State.HasPipefail = ($Line -match 'pipefail')
+                $State.CurrentInstr = 'SHELL'
+            } elseif ($Line -match '^\s*([A-Za-z]+)\s+') {
+                $State.CurrentInstr = $Matches[1].ToUpperInvariant()
+            }
+        }
+
+        <#
+        .SYNOPSIS
+        Checks Dockerfile content for effective pipefail SHELL before piped RUN instructions and <= 120 char RUN/ENV/ARG/COPY lines.
+        .DESCRIPTION
+        Enforces M6.8 container hygiene rules on Docker/Dockerfile, updating effective pipefail state on every SHELL instruction and resetting it on every FROM stage boundary.
         .PARAMETER Content
         Raw Dockerfile text.
         .PARAMETER Path
@@ -283,22 +665,17 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             )
             $violations = [System.Collections.Generic.List[string]]::new()
             $lines = $Content -split '\r?\n'
-            $hasPipefail = $false
-            $currentInstr = ''
+            $state = @{ HasPipefail = $false; CurrentInstr = ''; InContinuation = $false }
             for ($i = 0; $i -lt $lines.Count; $i++) {
                 $line = $lines[$i]
-                if ($line -match '^\s*SHELL\s+.*pipefail') {
-                    $hasPipefail = $true
+                Step-DockerfileLineParser -Line $line -State $state
+                if ($state.CurrentInstr -eq 'RUN' -and $line -match '(?<!\|)\|(?!\|)' -and -not $state.HasPipefail) {
+                    $violations.Add("${Path}:$($i + 1) [M6.8] Piped RUN instruction appears without an active pipefail SHELL.")
                 }
-                if ($line -match '^\s*([A-Z]+)\s+') {
-                    $currentInstr = $Matches[1]
+                if ($state.CurrentInstr -in @('RUN', 'ENV', 'ARG', 'COPY') -and $line.Length -gt 120) {
+                    $violations.Add("${Path}:$($i + 1) [M6.8] $($state.CurrentInstr) line length ($($line.Length)) exceeds 120 characters.")
                 }
-                if ($currentInstr -eq 'RUN' -and $line -match '(?<!\|)\|(?!\|)' -and -not $hasPipefail) {
-                    $violations.Add("${Path}:$($i + 1) [M6.8] Piped RUN instruction appears before SHELL with pipefail.")
-                }
-                if ($currentInstr -in @('RUN', 'ENV', 'ARG', 'COPY') -and $line.Length -gt 120) {
-                    $violations.Add("${Path}:$($i + 1) [M6.8] $currentInstr line length ($($line.Length)) exceeds 120 characters.")
-                }
+                $state.InContinuation = ($line -match '\\\s*$')
             }
             return $violations.ToArray()
         }
@@ -306,15 +683,13 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
     Context -Name 'Codebase Compliance' -Fixture {
         It -Name 'Tracks zero local-only files in Git (M6.1)' -Test {
-            $tracked = @(git -C $script:RepoRoot -c core.quotepath=false ls-files --cached)
-            $LASTEXITCODE | Should -Be -ExpectedValue 0
+            $tracked = @(Get-TrackedGitPath -RepositoryRoot $script:RepoRoot)
             $tracked.Count | Should -BeGreaterThan -ExpectedValue 0
             @(Get-LocalOnlyLeakViolation -TrackedPaths $tracked) | Should -BeNullOrEmpty
         }
 
         It -Name 'Contains zero legacy backticks in tracked shell scripts and hooks (M6.2)' -Test {
-            $shellFiles = @(git -C $script:RepoRoot -c core.quotepath=false ls-files --cached -- '*.sh' '.githooks/pre-commit')
-            $LASTEXITCODE | Should -Be -ExpectedValue 0
+            $shellFiles = @(Get-TrackedGitPath -RepositoryRoot $script:RepoRoot -PathSpecs @('*.sh', '.githooks/pre-commit'))
             $shellFiles.Count | Should -BeGreaterThan -ExpectedValue 0
             $violations = [System.Collections.Generic.List[string]]::new()
             foreach ($rel in $shellFiles) {
@@ -359,7 +734,7 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
     }
 
     Context -Name 'Rule Checker Adversarial Verification' -Fixture {
-        It -Name 'Detects local-only leaks and legacy shell backticks while allowing escaped Markdown backticks (M6.1, M6.2)' -Test {
+        It -Name 'Detects local-only leaks and legacy shell backticks across run: | and run: |- while allowing escaped Markdown backticks (M6.1, M6.2)' -Test {
             @(Get-LocalOnlyLeakViolation -TrackedPaths @('BridgeWatcher/BridgeWatcher.psd1', '.agents/skills/foo/SKILL.md', 'AGENTS.md')).Count | Should -Be -ExpectedValue 2
             $bt = [char]96
             $badSh = "TAG=v1`nOUT=${bt}echo hi${bt}"
@@ -367,9 +742,14 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
             $escapedMd = "echo `"- Event: \${bt}push\${bt}`""
             @(Get-ShellBacktickViolation -Content $escapedMd -Path 'test.sh') | Should -BeNullOrEmpty
+
+            $wfPipe = "jobs:`n  b:`n    steps:`n      - name: Pipe`n        run: |`n          OUT=${bt}echo hi${bt}"
+            $wfPipeStrip = "jobs:`n  b:`n    steps:`n      - name: PipeStrip`n        run: |-`n          OUT=${bt}echo hi${bt}"
+            @(Get-WorkflowHygieneViolation -Content $wfPipe -Path 'pipe.yml') | Should -Match -RegularExpression '\[M6\.2\]'
+            @(Get-WorkflowHygieneViolation -Content $wfPipeStrip -Path 'pipestrip.yml') | Should -Match -RegularExpression '\[M6\.2\]'
         }
 
-        It -Name 'Detects pwsh LASTEXITCODE leaks, misconfigured action-gh-release, and markdownlint staging mismatches (M6.4-M6.6)' -Test {
+        It -Name 'Detects pwsh LASTEXITCODE leaks including diagnostic-only mentions and unrelated guards, misconfigured releases, and partial staging (M6.4-M6.6)' -Test {
             $badWf = @'
 jobs:
   release:
@@ -388,10 +768,10 @@ jobs:
         with:
           tag_name: v1.0.0
           body: notes
-      - name: Lint
+      - name: Lint partial
         run: |
-          markdownlint-cli2 "docs/*.md" "README.md"
-          git add docs/
+          markdownlint-cli2 "docs/*.md" "docs/cmdlets/*.md"
+          git add docs/*.md
 '@
             $v = @(Get-WorkflowHygieneViolation -Content $badWf -Path 'bad.yml')
             ($v -join "`n") | Should -Match -RegularExpression '\[M6\.4\]'
@@ -399,17 +779,84 @@ jobs:
             ($v -join "`n") | Should -Match -RegularExpression '\[M6\.5\].*generate_release_notes'
             ($v -join "`n") | Should -Match -RegularExpression '\[M6\.5\].*target_commitish'
             ($v -join "`n") | Should -Match -RegularExpression '\[M6\.5\].*fetching origin'
-            ($v -join "`n") | Should -Match -RegularExpression '\[M6\.6\].*README\.md'
+            ($v -join "`n") | Should -Match -RegularExpression '\[M6\.6\].*docs/cmdlets/\*\.md'
+
+            $diagMentionWf = @'
+jobs:
+  check:
+    steps:
+      - name: Diagnostic mention only
+        shell: pwsh
+        run: |
+          git diff --quiet
+          Write-Output '$LASTEXITCODE'
+'@
+            @(Get-WorkflowHygieneViolation -Content $diagMentionWf -Path 'diag.yml') | Should -Match -RegularExpression '\[M6\.4\]'
+
+            $unrelatedGuardWf = @'
+jobs:
+  check:
+    steps:
+      - name: Guard belongs to second git command
+        shell: pwsh
+        run: |
+          git diff --quiet
+          git status --short
+          if ($LASTEXITCODE -ne 0) { throw 'status failed' }
+'@
+            @(Get-WorkflowHygieneViolation -Content $unrelatedGuardWf -Path 'unrelated.yml') | Should -Match -RegularExpression '\[M6\.4\]'
+
+            $parentDirStageWf = @'
+jobs:
+  docs:
+    steps:
+      - name: Lint and stage parent dir
+        run: |
+          markdownlint-cli2 "docs/*.md" "docs/cmdlets/*.md"
+          git add docs/
+      - name: Handled pwsh git query
+        shell: pwsh
+        run: |
+          git diff --quiet
+          if ($LASTEXITCODE -ne 0) { Write-Output 'changed' }
+          $global:LASTEXITCODE = 0
+'@
+            @(Get-WorkflowHygieneViolation -Content $parentDirStageWf -Path 'good.yml') | Should -BeNullOrEmpty
         }
 
-        It -Name 'Detects unsafe git CLI usage and Dockerfile pipefail or line-length violations (M6.7, M6.8)' -Test {
+        It -Name 'Detects missing -z or --encoding=UTF-8 in ProcessStartInfo argument arrays and Dockerfile shell replacements or stage resets (M6.7, M6.8)' -Test {
             @(Get-ScriptGitCliViolation -Content "git describe --tags --match 'v*'" -Path 's.ps1') | Should -Match -RegularExpression '\[M6\.7\]'
             @(Get-ScriptGitCliViolation -Content 'git log --name-only HEAD~1..HEAD' -Path 's.ps1') | Should -Match -RegularExpression '\[M6\.7\]'
 
-            $badDocker = "FROM alpine:3.20`nRUN echo a | grep a`nRUN " + ('x' * 125)
-            $dv = @(Get-DockerfileHygieneViolation -Content $badDocker -Path 'Dockerfile')
-            ($dv -join "`n") | Should -Match -RegularExpression 'pipefail'
-            ($dv -join "`n") | Should -Match -RegularExpression 'exceeds 120'
+            $missingZ = @'
+$startInfo = [System.Diagnostics.ProcessStartInfo]::new('git')
+$gitArgs = @('-C', $RepositoryPath, 'log', $RangeSpec, '--no-merges', '--encoding=UTF-8', '--name-only')
+'@
+            @(Get-ScriptGitCliViolation -Content $missingZ -Path 's.ps1') | Should -Match -RegularExpression '\[M6\.7\]'
+
+            $missingUtf8 = @'
+$startInfo = [System.Diagnostics.ProcessStartInfo]::new('git')
+$gitArgs = @('-C', $RepositoryPath, 'log', $RangeSpec, '--no-merges', '--name-only', '-z')
+'@
+            @(Get-ScriptGitCliViolation -Content $missingUtf8 -Path 's.ps1') | Should -Match -RegularExpression '\[M6\.7\]'
+
+            $validGitArgs = @'
+$startInfo = [System.Diagnostics.ProcessStartInfo]::new('git')
+$gitArgs = @('-C', $RepositoryPath, 'log', $RangeSpec, '--no-merges', '--encoding=UTF-8', '--name-only', '-z')
+'@
+            @(Get-ScriptGitCliViolation -Content $validGitArgs -Path 's.ps1') | Should -BeNullOrEmpty
+
+            $goodDocker = "FROM alpine:3.20`nSHELL [`"/bin/ash`", `"-eo`", `"pipefail`", `"-c`"]`nRUN false | true"
+            @(Get-DockerfileHygieneViolation -Content $goodDocker -Path 'Dockerfile') | Should -BeNullOrEmpty
+
+            $replacedShellDocker = "FROM alpine:3.20`nSHELL [`"/bin/ash`", `"-eo`", `"pipefail`", `"-c`"]`nSHELL [`"/bin/sh`", `"-c`"]`nRUN false | true"
+            @(Get-DockerfileHygieneViolation -Content $replacedShellDocker -Path 'Dockerfile') | Should -Match -RegularExpression '\[M6\.8\].*pipefail'
+
+            $newStageDocker = "FROM alpine:3.20 AS build`nSHELL [`"/bin/ash`", `"-eo`", `"pipefail`", `"-c`"]`nFROM alpine:3.20`nRUN false | true"
+            @(Get-DockerfileHygieneViolation -Content $newStageDocker -Path 'Dockerfile') | Should -Match -RegularExpression '\[M6\.8\].*pipefail'
+
+            $longLineDocker = "FROM alpine:3.20`nRUN " + ('x' * 125)
+            @(Get-DockerfileHygieneViolation -Content $longLineDocker -Path 'Dockerfile') | Should -Match -RegularExpression 'exceeds 120'
         }
     }
 }
