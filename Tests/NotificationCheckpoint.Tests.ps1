@@ -425,6 +425,90 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
         }
     }
 
+    It -Name 'Retains primary-valid memory checkpoint across J0 to UNREADABLE or corrupt journal transitions and reloads later readable changes' -Test {
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $TestDrive; Cfg = $script:Config } -ScriptBlock {
+            $snap = Join-Path -Path $Dir -ChildPath 'journal-transition-matrix.json'
+            $journal = Get-BridgePendingCheckpointPath -ResolvedSnapshot $snap -Configuration $Cfg
+            try {
+                $primaryRec = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = $Cfg.Statuses.ClosedForMaintenance; ImageHash = $null }
+                $deliveredRec = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = $Cfg.Statuses.Open; ImageHash = $null }
+                $newerRec = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = $Cfg.Statuses.ClosedWithSchedule; ImageHash = 'h2' }
+                Set-Content -LiteralPath $snap -Value (ConvertTo-Json -InputObject @($primaryRec) -Compress) -Encoding utf8BOM
+                $primaryStamp = Get-BridgeSnapshotFileStamp -Path $snap
+
+                Save-BridgePendingSnapshot -ResolvedSnapshot $snap -CheckpointState @($deliveredRec) -Configuration $Cfg
+                $savedKey = [System.IO.Path]::GetFullPath($snap)
+                $script:PendingCheckpointBySnapshot[$savedKey].JournalStamp | Should -Not -BeIn -ExpectedValue @('MISSING', 'UNREADABLE')
+
+                Mock -CommandName Write-Warning -MockWith {}
+                $script:failJournalStamp = $true
+                Mock -CommandName Get-BridgeSnapshotFileStamp -MockWith {
+                    param($Path)
+                    if ($script:failJournalStamp -and $Path -eq $journal) {
+                        throw [System.UnauthorizedAccessException]::new('Journal became unreadable')
+                    }
+                    $info = [System.IO.FileInfo]::new($Path)
+                    if (-not $info.Exists) {
+                        return 'MISSING'
+                    }
+                    $bytes = [System.IO.File]::ReadAllBytes($Path)
+                    $sha = [System.Security.Cryptography.SHA256]::Create()
+                    try {
+                        $digest = ([System.BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-')
+                        return "$($info.LastWriteTimeUtc.Ticks):$($info.Length):$digest"
+                    } finally {
+                        $sha.Dispose()
+                    }
+                }
+
+                $retainedOnUnreadable = @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg)
+                $retainedOnUnreadable.Count | Should -Be -ExpectedValue 1
+                $retainedOnUnreadable[0].GefyraStatus | Should -BeExactly -ExpectedValue $Cfg.Statuses.Open
+                $script:PendingCheckpointBySnapshot.ContainsKey($savedKey) | Should -BeTrue
+                Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Journal became unreadable*' }
+
+                $script:failJournalStamp = $false
+                Set-Content -LiteralPath $journal -Value '{corrupt json' -Encoding utf8BOM
+                $retainedOnCorrupt = @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg)
+                $retainedOnCorrupt.Count | Should -Be -ExpectedValue 1
+                $retainedOnCorrupt[0].GefyraStatus | Should -BeExactly -ExpectedValue $Cfg.Statuses.Open
+                Test-Path -LiteralPath $journal | Should -BeFalse
+
+                Write-BridgePendingCheckpointFile -JournalPath $journal -Stamp $primaryStamp -CheckpointState @($newerRec)
+                $reloadedNewer = @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg)
+                $reloadedNewer.Count | Should -Be -ExpectedValue 1
+                $reloadedNewer[0].GefyraStatus | Should -BeExactly -ExpectedValue $Cfg.Statuses.ClosedWithSchedule
+            } finally {
+                $script:failJournalStamp = $false
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $snap -Configuration $Cfg
+            }
+        }
+    }
+
+    It -Name 'Skips journal byte stamping when the pending checkpoint path or parent directory is untrusted' -Test {
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $TestDrive; Cfg = $script:Config } -ScriptBlock {
+            $snap = Join-Path -Path $Dir -ChildPath 'untrusted-journal-stamp.json'
+            $journal = Get-BridgePendingCheckpointPath -ResolvedSnapshot $snap -Configuration $Cfg
+            try {
+                $parentDir = [System.IO.Path]::GetDirectoryName($journal)
+                if (-not [System.IO.Directory]::Exists($parentDir)) {
+                    $null = [System.IO.Directory]::CreateDirectory($parentDir)
+                }
+                Set-Content -LiteralPath $journal -Value '{}' -Encoding utf8BOM
+
+                Mock -CommandName Write-Warning -MockWith {}
+                Mock -CommandName Test-BridgeOwnedPrivatePath -MockWith { return $false }
+                Mock -CommandName Get-BridgeSnapshotFileStamp -MockWith { throw 'Should not read untrusted journal bytes' }
+
+                Get-BridgeJournalFileStamp -Path $journal | Should -BeExactly -ExpectedValue 'UNREADABLE'
+                Should -Invoke -CommandName Get-BridgeSnapshotFileStamp -Times 0 -Exactly -Scope It
+                Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Skipping stamp inspection for untrusted pending checkpoint journal*' }
+            } finally {
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $snap -Configuration $Cfg
+            }
+        }
+    }
+
     It -Name 'Rejects world-writable or symlinked Unix pending checkpoint paths and still sends initial alerts' -Skip:($IsWindows -eq $true) -Test {
         $untrustedDir = Join-Path -Path $TestDrive -ChildPath 'untrusted-pending'
         $null = New-Item -ItemType Directory -Path $untrustedDir -Force

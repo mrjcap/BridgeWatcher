@@ -40,7 +40,7 @@ function Get-BridgeSnapshotFileStamp {
 Computes a content stamp for an optional pending checkpoint journal file without throwing on I/O failures.
 
 .DESCRIPTION
-Delegates to Get-BridgeSnapshotFileStamp and falls back to UNREADABLE with a warning when journal metadata or bytes cannot be read, preserving in-memory recovery and protected journal cleanup paths.
+Returns MISSING when absent, rejects untrusted journal paths before reading bytes, and delegates trusted files to Get-BridgeSnapshotFileStamp while falling back to UNREADABLE with a warning on I/O failures.
 
 .PARAMETER Path
 The filesystem path of the pending checkpoint journal file.
@@ -53,6 +53,14 @@ function Get-BridgeJournalFileStamp {
     )
     $stampError = $null
     try {
+        if (-not [System.IO.File]::Exists($Path)) {
+            return 'MISSING'
+        }
+        $parentDir = [System.IO.Path]::GetDirectoryName($Path)
+        if (-not (Test-BridgeOwnedPrivatePath -Path $parentDir) -or -not (Test-BridgeOwnedPrivatePath -Path $Path)) {
+            Write-Warning -Message "Skipping stamp inspection for untrusted pending checkpoint journal '$Path'."
+            return 'UNREADABLE'
+        }
         return (Get-BridgeSnapshotFileStamp -Path $Path)
     } catch {
         $stampError = $_
@@ -486,7 +494,7 @@ function Clear-BridgePendingSnapshot {
 Loads the previous bridge state from an intact pending checkpoint (memory or durable journal) or the on-disk snapshot file.
 
 .DESCRIPTION
-Returns copied records from the in-memory pending checkpoint when both the primary snapshot file and shared journal file are unchanged since the failed write; otherwise evicts the local memory entry and lets Read-BridgePendingCheckpointFile validate and load any newer shared journal against CurrentStamp.
+Returns copied records from a primary-valid in-memory pending checkpoint when the shared journal is unchanged, missing, unreadable, or cannot be recovered; reloads newer readable trusted journals when changed; and evicts local memory when the primary snapshot changes on disk.
 
 .PARAMETER OutputFile
 The caller-supplied snapshot path passed to Test-Path and Get-BridgePreviousStatus.
@@ -510,11 +518,16 @@ function Resolve-BridgePreviousSnapshot {
     $currentStamp = Get-BridgeSnapshotFileStamp -Path $key
     $currentJournalStamp = Get-BridgeJournalFileStamp -Path $journalPath
     $pending = $null
+    $hasPrimaryValidPending = $false
     if ($script:PendingCheckpointBySnapshot.TryGetValue($key, [ref]$pending)) {
-        if ($currentStamp -eq $pending.Stamp -and $currentJournalStamp -eq $pending.JournalStamp) {
-            return @($pending.Data | ForEach-Object -Process { $_.PSObject.Copy() })
+        if ($currentStamp -eq $pending.Stamp) {
+            $hasPrimaryValidPending = $true
+            if ($currentJournalStamp -eq $pending.JournalStamp -or $currentJournalStamp -in @('MISSING', 'UNREADABLE')) {
+                return @($pending.Data | ForEach-Object -Process { $_.PSObject.Copy() })
+            }
+        } else {
+            $null = $script:PendingCheckpointBySnapshot.Remove($key)
         }
-        $null = $script:PendingCheckpointBySnapshot.Remove($key)
     }
     $durable = Read-BridgePendingCheckpointFile -JournalPath $journalPath -CurrentStamp $currentStamp
     if ($null -ne $durable) {
@@ -525,6 +538,9 @@ function Resolve-BridgePreviousSnapshot {
             Data         = $copied
         }
         return @($copied | ForEach-Object -Process { $_.PSObject.Copy() })
+    }
+    if ($hasPrimaryValidPending) {
+        return @($pending.Data | ForEach-Object -Process { $_.PSObject.Copy() })
     }
     if (Test-Path -LiteralPath $OutputFile) {
         $getDiorigaPreviousStatusSplat = @{
