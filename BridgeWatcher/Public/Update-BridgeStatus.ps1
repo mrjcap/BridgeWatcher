@@ -672,6 +672,16 @@ function Resolve-BridgeAlertSnapshot {
     foreach ($entry in $CurrentState) {
         if ($entry.GefyraName -notin $pendingBridgeNames) {
             $persistedByBridge[$entry.GefyraName] = $entry
+        } elseif ($persistedByBridge.Contains($entry.GefyraName)) {
+            $prevRecord = $persistedByBridge[$entry.GefyraName]
+            $prevObs = Get-BridgeOptionalProperty -InputObject $prevRecord -PropertyName 'Observation'
+            $currObs = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'Observation'
+            if ($null -ne $prevObs -and $null -eq $currObs -and
+                $entry.GefyraStatus -ne (Get-BridgeOptionalProperty -InputObject $prevObs -PropertyName 'Status')) {
+                $resetRecord = $prevRecord.PSObject.Copy()
+                $resetRecord.PSObject.Properties.Remove('Observation')
+                $persistedByBridge[$entry.GefyraName] = $resetRecord
+            }
         }
     }
     return @($persistedByBridge.Values)

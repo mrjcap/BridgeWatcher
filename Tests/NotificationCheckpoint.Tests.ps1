@@ -706,4 +706,71 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
             Clear-BridgePendingSnapshot -ResolvedSnapshot $Snap -Configuration $Cfg
         }
     }
+
+    It -Name 'Resets a broken open-observation streak when a new Closed notification fails while preserving Observation when an Opened retry fails' -Test {
+        $caseSnap = Join-Path -Path $TestDrive -ChildPath 'failed-closed-resets-obs.json'
+        $cfgBreak = New-BridgeConfiguration -LogDirectory $TestDrive
+        $cfgBreak.Defaults.TimezoneIds = @('Europe/Athens')
+        $base = $cfgBreak.Urls.BaseImage.TrimEnd('/')
+        $pastTo = '01/01/2020 12:00'
+
+        $seed = @(
+            [pscustomobject]@{
+                GefyraName   = $cfgBreak.BridgeNames.poseidonia
+                GefyraStatus = $cfgBreak.Statuses.ClosedWithSchedule
+                ImageUrl     = "$base/image-bridge-open-with-schedule-posidonia.php?1"
+                ImageHash    = 'h1'
+                To           = $pastTo
+                Observation  = [pscustomobject]@{ Status = $cfgBreak.Statuses.Open; ReopeningConfirmed = $false; ConsecutiveOpenCount = 1 }
+            },
+            [pscustomobject]@{
+                GefyraName   = $cfgBreak.BridgeNames.isthmia
+                GefyraStatus = $cfgBreak.Statuses.Open
+                ImageUrl     = "$base/image-bridge-open-no-schedule.php?1"
+                ImageHash    = $null
+            }
+        )
+        ConvertTo-Json -InputObject $seed -Depth 6 | Set-Content -LiteralPath $caseSnap -Encoding utf8BOM
+
+        $script:streakPoll = @{ Phase = 'changed-schedule-fail' }
+        Mock -ModuleName BridgeWatcher -CommandName Get-BridgeStatus -MockWith {
+            if ($script:streakPoll.Phase -eq 'changed-schedule-fail') {
+                return @(
+                    [pscustomobject]@{ GefyraName = $cfgBreak.BridgeNames.poseidonia; GefyraStatus = $cfgBreak.Statuses.ClosedWithSchedule; ImageUrl = "$base/image-bridge-open-with-schedule-posidonia.php?2"; ImageHash = 'h2'; HasScheduleImage = $true; Timestamp = (Get-Date -Format o) },
+                    [pscustomobject]@{ GefyraName = $cfgBreak.BridgeNames.isthmia; GefyraStatus = $cfgBreak.Statuses.Open; ImageUrl = "$base/image-bridge-open-no-schedule.php?1"; ImageHash = $null; HasScheduleImage = $false; Timestamp = (Get-Date -Format o) }
+                )
+            }
+            return @(
+                [pscustomobject]@{ GefyraName = $cfgBreak.BridgeNames.poseidonia; GefyraStatus = $cfgBreak.Statuses.Open; ImageUrl = "$base/image-bridge-open-no-schedule.php?3"; ImageHash = $null; HasScheduleImage = $false; Timestamp = (Get-Date -Format o) },
+                [pscustomobject]@{ GefyraName = $cfgBreak.BridgeNames.isthmia; GefyraStatus = $cfgBreak.Statuses.Open; ImageUrl = "$base/image-bridge-open-no-schedule.php?1"; ImageHash = $null; HasScheduleImage = $false; Timestamp = (Get-Date -Format o) }
+            )
+        }
+        Mock -ModuleName BridgeWatcher -CommandName Invoke-BridgeClosedNotification -MockWith {
+            throw 'Closed alert delivery failure'
+        }
+
+        $updateBreak = @{ OutputFile = $caseSnap; ApiKey = 'a'; PoUserKey = 'u'; PoApiKey = 'k'; Configuration = $cfgBreak }
+        { Update-BridgeStatus @updateBreak } | Should -Throw -ExpectedMessage '*Closed alert delivery failure*'
+
+        $afterFailedClosed = @(Get-BridgePreviousStatus -InputFile $caseSnap -Configuration $cfgBreak) | Where-Object -Property GefyraName -EQ -Value $cfgBreak.BridgeNames.poseidonia
+        $afterFailedClosed.ImageHash | Should -BeExactly -ExpectedValue 'h1'
+        $afterFailedClosed.PSObject.Properties['Observation'] | Should -BeNullOrEmpty
+
+        $script:streakPoll.Phase = 'single-open'
+        $null = Update-BridgeStatus @updateBreak
+        Assert-OpenedAlertCount -BridgeName $cfgBreak.BridgeNames.poseidonia -Times 0
+        $afterSingleOpen = @(Get-BridgePreviousStatus -InputFile $caseSnap -Configuration $cfgBreak) | Where-Object -Property GefyraName -EQ -Value $cfgBreak.BridgeNames.poseidonia
+        $afterSingleOpen.Observation.ConsecutiveOpenCount | Should -Be -ExpectedValue 1
+
+        $failOnce = @{ Armed = $true }
+        Mock -ModuleName BridgeWatcher -CommandName Invoke-BridgeOpenedNotification -MockWith {
+            if ($failOnce.Armed) {
+                $failOnce.Armed = $false
+                throw 'Opened retry delivery failure'
+            }
+        }
+        { Update-BridgeStatus @updateBreak } | Should -Throw -ExpectedMessage '*Opened retry delivery failure*'
+        $afterFailedOpen = @(Get-BridgePreviousStatus -InputFile $caseSnap -Configuration $cfgBreak) | Where-Object -Property GefyraName -EQ -Value $cfgBreak.BridgeNames.poseidonia
+        $afterFailedOpen.Observation.ConsecutiveOpenCount | Should -Be -ExpectedValue 1
+    }
 }
