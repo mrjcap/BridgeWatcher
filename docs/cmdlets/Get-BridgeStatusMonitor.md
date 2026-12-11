@@ -65,6 +65,8 @@ Get-BridgeStatusMonitor -Configuration $config -OutputFile 'C:\Logs\bridge.json'
 }
 ```
 
+Illustrative logging-only custom action example; does not call Update-BridgeStatus or send notifications.
+
 ## PARAMETERS
 
 ### -Configuration

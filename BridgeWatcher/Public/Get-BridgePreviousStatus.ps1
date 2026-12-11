@@ -16,6 +16,7 @@
     The configuration object containing logging settings.
 
 .EXAMPLE
+    $Config = New-BridgeConfiguration
     Get-BridgePreviousStatus -InputFile 'C:\temp\status.json' -Configuration $Config
 
 .OUTPUTS
