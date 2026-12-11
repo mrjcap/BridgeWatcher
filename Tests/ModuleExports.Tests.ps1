@@ -26,4 +26,12 @@
         $LASTEXITCODE | Should -Be -ExpectedValue 0
         [int]$exportedCount | Should -Be -ExpectedValue 7
     }
+
+    It -Name 'Declares PowerShell 7.0+ and Core edition compatibility in BridgeWatcher.psd1' -Test {
+        $manifestPath = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../BridgeWatcher/BridgeWatcher.psd1')).ProviderPath
+        $manifest = Test-ModuleManifest -Path $manifestPath -ErrorAction Stop
+        $manifest.PowerShellVersion | Should -BeGreaterOrEqual -ExpectedValue ([version]'7.0')
+        @($manifest.CompatiblePSEditions) | Should -Contain -ExpectedValue 'Core'
+        @($manifest.CompatiblePSEditions) | Should -Not -Contain -ExpectedValue 'Desktop'
+    }
 }

@@ -6,8 +6,9 @@
     CompanyName        = 'Open Source Community'
     Copyright          = '(c) 2025 Γιάννης Καπλατζής. MIT License.'
     Description        = 'Παρακολούθηση κατάστασης γεφυρών Ισθμίας & Ποσειδωνίας, με υποστήριξη OCR και ειδοποιήσεις Pushover.'
-    PowerShellVersion  = '5.1'
-    RequiredModules    = @()
+    PowerShellVersion    = '7.0'
+    CompatiblePSEditions = @('Core')
+    RequiredModules      = @()
     RequiredAssemblies = @()
     CmdletsToExport    = @()
     VariablesToExport  = @()
