@@ -104,6 +104,9 @@ function Get-BridgeUnixPathMeta {
     }
     $fullPath = [System.IO.Path]::GetFullPath($Path)
     $statOutput = (& $statCmd.Source -c '%u:%a' $fullPath 2>$null) -join ''
+    if ([string]::IsNullOrWhiteSpace($statOutput)) {
+        $statOutput = (& $statCmd.Source -f '%u:%Lp' $fullPath 2>$null) -join ''
+    }
     $uidOutput = (& $idCmd.Source -u 2>$null) -join ''
     $parts = $statOutput.Trim() -split ':'
     $ownerUid = 0
@@ -757,6 +760,50 @@ function Save-BridgeFailureObservationSnapshot {
 }
 
 <#
+.SYNOPSIS
+Finalizes a snapshot export by saving or clearing its pending checkpoint before asserting export success.
+
+.DESCRIPTION
+Persists CheckpointState to the pending checkpoint cache and durable journal when ExportResult.Success is false, clears pending checkpoints when export succeeds, and delegates failure reporting to Assert-BridgeSnapshotExport.
+
+.PARAMETER ExportResult
+The result object returned by Export-BridgeStatusJson.
+
+.PARAMETER OutputFile
+The target JSON snapshot file path.
+
+.PARAMETER ResolvedSnapshot
+The canonical filesystem path of the snapshot file.
+
+.PARAMETER CheckpointState
+The snapshot records attempted in the export.
+
+.PARAMETER Configuration
+The BridgeWatcher configuration object.
+
+.PARAMETER Cmdlet
+The active PSCmdlet instance used to emit terminating errors.
+#>
+function Confirm-BridgeSnapshotExport {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$ExportResult,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$OutputFile,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ResolvedSnapshot,
+        [Parameter(Mandatory)][ValidateNotNull()][object[]]$CheckpointState,
+        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration,
+        [Parameter(Mandatory)][System.Management.Automation.PSCmdlet]$Cmdlet
+    )
+    if (-not $ExportResult.Success) {
+        Save-BridgePendingSnapshot -ResolvedSnapshot $ResolvedSnapshot -CheckpointState $CheckpointState -Configuration $Configuration
+    } else {
+        Clear-BridgePendingSnapshot -ResolvedSnapshot $ResolvedSnapshot -Configuration $Configuration
+    }
+    Assert-BridgeSnapshotExport -ExportResult $ExportResult -OutputFile $OutputFile -Cmdlet $Cmdlet
+}
+
+<#
     .SYNOPSIS
     Συγκρίνει προηγούμενη και τρέχουσα κατάσταση γεφυρών.
 
@@ -869,12 +916,15 @@ function Update-BridgeStatus {
                 }
                 $checkpointState = @(Resolve-BridgeAlertSnapshot @snapshotSplat)
                 $checkpointResult = Export-BridgeStatusJson -Data $checkpointState -Path $OutputFile -Configuration $Configuration
-                if (-not $checkpointResult.Success) {
-                    Save-BridgePendingSnapshot -ResolvedSnapshot $resolvedSnapshot -CheckpointState $checkpointState -Configuration $Configuration
-                } else {
-                    Clear-BridgePendingSnapshot -ResolvedSnapshot $resolvedSnapshot -Configuration $Configuration
+                $confirmCheckpointSplat = @{
+                    ExportResult     = $checkpointResult
+                    OutputFile       = $OutputFile
+                    ResolvedSnapshot = $resolvedSnapshot
+                    CheckpointState  = $checkpointState
+                    Configuration    = $Configuration
+                    Cmdlet           = $PSCmdlet
                 }
-                Assert-BridgeSnapshotExport -ExportResult $checkpointResult -OutputFile $OutputFile -Cmdlet $PSCmdlet
+                Confirm-BridgeSnapshotExport @confirmCheckpointSplat
             }
             if ($notificationFailures.Count -gt 0) {
                 $failureSnapshotSplat = @{
@@ -897,8 +947,15 @@ function Update-BridgeStatus {
                     Configuration = $Configuration
                 }
                 $exportResult = Export-BridgeStatusJson @exportBridgeStatusJsonSplat
-                Assert-BridgeSnapshotExport -ExportResult $exportResult -OutputFile $OutputFile -Cmdlet $PSCmdlet
-                Clear-BridgePendingSnapshot -ResolvedSnapshot $resolvedSnapshot -Configuration $Configuration
+                $confirmFinalSplat = @{
+                    ExportResult     = $exportResult
+                    OutputFile       = $OutputFile
+                    ResolvedSnapshot = $resolvedSnapshot
+                    CheckpointState  = @($snapshotCurrent)
+                    Configuration    = $Configuration
+                    Cmdlet           = $PSCmdlet
+                }
+                Confirm-BridgeSnapshotExport @confirmFinalSplat
             }
             $writeBridgeLogSplat.Message = 'Finished comparison and saved snapshot.'
             Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Update completion log write failed'
