@@ -389,6 +389,42 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
         }
     }
 
+    It -Name 'Handles journal-stamping I/O failures without aborting polling and preserves in-memory and primary-snapshot recovery' -Test {
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $TestDrive; Cfg = $script:Config } -ScriptBlock {
+            $snap = Join-Path -Path $Dir -ChildPath 'unreadable-journal-stamp.json'
+            $journal = Get-BridgePendingCheckpointPath -ResolvedSnapshot $snap -Configuration $Cfg
+            try {
+                $primaryRec = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = $Cfg.Statuses.ClosedForMaintenance; ImageHash = $null }
+                $deliveredRec = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = $Cfg.Statuses.Open; ImageHash = $null }
+                Set-Content -LiteralPath $snap -Value (ConvertTo-Json -InputObject @($primaryRec) -Compress) -Encoding utf8BOM
+
+                Mock -CommandName Write-Warning -MockWith {}
+                Mock -CommandName Get-BridgeSnapshotFileStamp -MockWith {
+                    param($Path)
+                    if ($Path -eq $journal) {
+                        throw [System.IO.IOException]::new('Journal I/O read failure')
+                    }
+                    return 'PRIMARY_STAMP'
+                }
+
+                Save-BridgePendingSnapshot -ResolvedSnapshot $snap -CheckpointState @($deliveredRec) -Configuration $Cfg
+                $fromMemory = @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg)
+                $fromMemory.Count | Should -Be -ExpectedValue 1
+                $fromMemory[0].GefyraStatus | Should -BeExactly -ExpectedValue $Cfg.Statuses.Open
+
+                $script:PendingCheckpointBySnapshot.Clear()
+                Mock -CommandName Read-BridgePendingCheckpointFile -MockWith { return $null }
+                $fromPrimary = @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg)
+                $fromPrimary.Count | Should -Be -ExpectedValue 1
+                $fromPrimary[0].GefyraStatus | Should -BeExactly -ExpectedValue $Cfg.Statuses.ClosedForMaintenance
+                Should -Invoke -CommandName Read-BridgePendingCheckpointFile -Times 1 -Exactly -Scope It
+                Should -Invoke -CommandName Write-Warning -Times 3 -Exactly -Scope It -ParameterFilter { $Message -like '*Journal I/O read failure*' }
+            } finally {
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $snap -Configuration $Cfg
+            }
+        }
+    }
+
     It -Name 'Rejects world-writable or symlinked Unix pending checkpoint paths and still sends initial alerts' -Skip:($IsWindows -eq $true) -Test {
         $untrustedDir = Join-Path -Path $TestDrive -ChildPath 'untrusted-pending'
         $null = New-Item -ItemType Directory -Path $untrustedDir -Force

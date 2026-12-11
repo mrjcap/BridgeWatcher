@@ -37,6 +37,32 @@ function Get-BridgeSnapshotFileStamp {
 
 <#
 .SYNOPSIS
+Computes a content stamp for an optional pending checkpoint journal file without throwing on I/O failures.
+
+.DESCRIPTION
+Delegates to Get-BridgeSnapshotFileStamp and falls back to UNREADABLE with a warning when journal metadata or bytes cannot be read, preserving in-memory recovery and protected journal cleanup paths.
+
+.PARAMETER Path
+The filesystem path of the pending checkpoint journal file.
+#>
+function Get-BridgeJournalFileStamp {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Path
+    )
+    $stampError = $null
+    try {
+        return (Get-BridgeSnapshotFileStamp -Path $Path)
+    } catch {
+        $stampError = $_
+    }
+    Write-Warning -Message "Failed to inspect pending checkpoint journal '$Path': $($stampError.Exception.Message)"
+    return 'UNREADABLE'
+}
+
+<#
+.SYNOPSIS
 Selects the PowerShell 5.1 and 7.x compatible UTF-8 file encoding name for pending checkpoint journals.
 
 .DESCRIPTION
@@ -421,7 +447,7 @@ function Save-BridgePendingSnapshot {
     $copied = @($CheckpointState | ForEach-Object -Process { $_.PSObject.Copy() })
     $journalPath = Get-BridgePendingCheckpointPath -ResolvedSnapshot $key -Configuration $Configuration
     Write-BridgePendingCheckpointFile -JournalPath $journalPath -Stamp $stamp -CheckpointState $copied
-    $journalStamp = Get-BridgeSnapshotFileStamp -Path $journalPath
+    $journalStamp = Get-BridgeJournalFileStamp -Path $journalPath
     $script:PendingCheckpointBySnapshot[$key] = @{
         Stamp        = $stamp
         JournalStamp = $journalStamp
@@ -482,7 +508,7 @@ function Resolve-BridgePreviousSnapshot {
     $key = [System.IO.Path]::GetFullPath($ResolvedSnapshot)
     $journalPath = Get-BridgePendingCheckpointPath -ResolvedSnapshot $key -Configuration $Configuration
     $currentStamp = Get-BridgeSnapshotFileStamp -Path $key
-    $currentJournalStamp = Get-BridgeSnapshotFileStamp -Path $journalPath
+    $currentJournalStamp = Get-BridgeJournalFileStamp -Path $journalPath
     $pending = $null
     if ($script:PendingCheckpointBySnapshot.TryGetValue($key, [ref]$pending)) {
         if ($currentStamp -eq $pending.Stamp -and $currentJournalStamp -eq $pending.JournalStamp) {
