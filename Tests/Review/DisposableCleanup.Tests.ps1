@@ -173,7 +173,7 @@ Describe -Name "Disposable Resource Cleanup Review" -Fixture {
                         }
                     }
                 }
-                if ($typeName -and $typeName -match '\b(HttpWebRequest|HttpWebResponse|WebClient|StreamReader|StreamWriter)\b') {
+                if ($typeName -and $typeName -match '\b(HttpWebRequest|HttpWebResponse|WebClient|StreamReader|StreamWriter|Mutex|FileStream)\b') {
                     $targetNodes += $node
                 }
             }
@@ -183,7 +183,7 @@ Describe -Name "Disposable Resource Cleanup Review" -Fixture {
                 $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
                 $node.Member.Name -eq 'new' -and
                 $node.Expression -is [System.Management.Automation.Language.TypeExpressionAst] -and
-                $node.Expression.TypeName.FullName -match '\b(HttpWebRequest|HttpWebResponse|WebClient|StreamReader|StreamWriter)\b'
+                $node.Expression.TypeName.FullName -match '\b(HttpWebRequest|HttpWebResponse|WebClient|StreamReader|StreamWriter|Mutex|FileStream)\b'
             }, $true)
             $targetNodes += $constructorNodes
 
