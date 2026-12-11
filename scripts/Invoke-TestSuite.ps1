@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 Runs the BridgeWatcher Pester test suite with process-isolated sharding, inventory verification, deterministic shuffling, and exact command-level coverage aggregation.
 
@@ -262,7 +262,7 @@ function Get-TrackedTestInventory {
 
     $testsDir = Join-Path -Path $Root -ChildPath 'Tests'
     $all = @(
-        Get-ChildItem -Path $testsDir -Recurse -File -Filter '*.Tests.ps1' |
+        Get-ChildItem -LiteralPath $testsDir -Recurse -File -Filter '*.Tests.ps1' |
             Sort-Object -Property FullName
     )
 

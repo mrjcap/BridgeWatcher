@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 Selects affected Pester test files for a set of changed repository paths using an AST reverse-dependency graph and a conservative full-suite force list.
 
@@ -174,7 +174,7 @@ function Get-SourceDependencyGraph {
     )
 
     $sourceFiles = @(
-        Get-ChildItem -Path (Join-Path -Path $Root -ChildPath 'BridgeWatcher/Public'), (Join-Path -Path $Root -ChildPath 'BridgeWatcher/Private') -Filter '*.ps1' -File -ErrorAction Stop |
+        Get-ChildItem -LiteralPath @((Join-Path -Path $Root -ChildPath 'BridgeWatcher/Public'), (Join-Path -Path $Root -ChildPath 'BridgeWatcher/Private')) -Filter '*.ps1' -File -ErrorAction Stop |
             Sort-Object -Property FullName
     )
 
@@ -407,7 +407,7 @@ function Select-AffectedTestFile {
     )
 
     $allTests = @(
-        Get-ChildItem -Path (Join-Path -Path $Root -ChildPath 'Tests') -Recurse -File -Filter '*.Tests.ps1' |
+        Get-ChildItem -LiteralPath (Join-Path -Path $Root -ChildPath 'Tests') -Recurse -File -Filter '*.Tests.ps1' |
             Sort-Object -Property FullName |
             ForEach-Object -Process { ConvertTo-NormalizedRelativePath -Path $_.FullName -Root $Root }
     )
