@@ -4,6 +4,8 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
     BeforeAll -ScriptBlock {
         Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath 'PowerShellStyle.psm1') -Force
         $script:RepoRoot = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../..')).ProviderPath
+        $script:SelectObjectParameters = (Get-Command -Name 'Select-Object').Parameters
+        $script:RemoveItemParameters = (Get-Command -Name 'Remove-Item').Parameters
 
         <#
         .SYNOPSIS
@@ -133,9 +135,112 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
 
         <#
         .SYNOPSIS
-        Returns the last value AST assigned to KeyName inside top-level merged hashtables, or $null when absent.
+        Returns the argument AST attached inline or immediately following a CommandParameterAst at Index.
         .DESCRIPTION
-        Matches hashtable keys case-insensitively using statically known key constants.
+        Extracts either CommandParameterAst.Argument or the next element in Command.CommandElements when present.
+        .PARAMETER Command
+        CommandAst containing the parameter.
+        .PARAMETER Index
+        Index of the CommandParameterAst inside Command.CommandElements.
+        #>
+        function Get-CommandParameterValueAst {
+            [CmdletBinding()]
+            [OutputType([System.Management.Automation.Language.Ast])]
+            param (
+                [Parameter(Mandatory)][CommandAst]$Command,
+                [Parameter(Mandatory)][int]$Index
+            )
+            $el = $Command.CommandElements[$Index]
+            if ($null -ne $el.Argument) { return $el.Argument }
+            if (($Index + 1) -lt $Command.CommandElements.Count) { return $Command.CommandElements[$Index + 1] }
+            return $null
+        }
+
+        <#
+        .SYNOPSIS
+        Resolves an exact, aliased, or unambiguously abbreviated parameter name against a cmdlet parameter metadata dictionary.
+        .DESCRIPTION
+        Returns the canonical parameter name when ParameterName matches an exact name, exact alias, or unique prefix, and returns $null when unknown or ambiguous.
+        .PARAMETER ParameterMap
+        Dictionary returned by (Get-Command ...).Parameters.
+        .PARAMETER ParameterName
+        Raw parameter name token from a CommandParameterAst.
+        #>
+        function Resolve-CmdletParameterName {
+            [CmdletBinding()]
+            [OutputType([string])]
+            param (
+                [Parameter(Mandatory)][System.Collections.IDictionary]$ParameterMap,
+                [Parameter(Mandatory)][string]$ParameterName
+            )
+            $prefixMatches = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($entry in $ParameterMap.GetEnumerator()) {
+                $canonical = [string]$entry.Key
+                $candidates = @($canonical) + @($entry.Value.Aliases)
+                foreach ($cand in $candidates) {
+                    if ($cand -eq $ParameterName) { return $canonical }
+                    if ($cand.StartsWith($ParameterName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $null = $prefixMatches.Add($canonical)
+                    }
+                }
+            }
+            if ($prefixMatches.Count -eq 1) { return ([string[]]@($prefixMatches))[0] }
+            return $null
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether an AST expression is composed solely of HashtableAst literals merged with +.
+        .DESCRIPTION
+        Returns true only when the full expression consists of static HashtableAst nodes and + merges without opaque calls or variables.
+        .PARAMETER Node
+        Right-hand AST expression to inspect.
+        #>
+        function Test-AstIsPureHashtableExpr {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter()][AllowNull()][Ast]$Node
+            )
+            $u = Get-UnwrappedAstExpression -Node $Node
+            if ($u -is [HashtableAst]) { return $true }
+            if ($u -is [BinaryExpressionAst] -and $u.Operator -eq [TokenKind]::Plus) {
+                return ((Test-AstIsPureHashtableExpr -Node $u.Left) -and (Test-AstIsPureHashtableExpr -Node $u.Right))
+            }
+            return $false
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether any top-level merged HashtableAst in RightAst declares KeyName.
+        .DESCRIPTION
+        Checks statically known keys case-insensitively across HashtableAst nodes extracted by Get-TopLevelHashtableNode.
+        .PARAMETER RightAst
+        Right-hand AST of a splat variable assignment.
+        .PARAMETER KeyName
+        Target hashtable key name to look up.
+        #>
+        function Test-HashtableHasKey {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][Ast]$RightAst,
+                [Parameter(Mandatory)][string]$KeyName
+            )
+            foreach ($table in @(Get-TopLevelHashtableNode -Node $RightAst)) {
+                foreach ($pair in $table.KeyValuePairs) {
+                    $k = Get-ConstantKeyString -KeyAst $pair.Item1
+                    if ($null -ne $k -and $k -eq $KeyName) { return $true }
+                }
+            }
+            return $false
+        }
+
+        <#
+        .SYNOPSIS
+        Returns the unique value AST assigned to KeyName inside top-level merged hashtables, or $null when absent or duplicated across merged tables.
+        .DESCRIPTION
+        Matches hashtable keys case-insensitively using statically known key constants and returns $null if a + merge defines KeyName more than once.
         .PARAMETER RightAst
         Right-hand AST of a splat variable assignment.
         .PARAMETER KeyName
@@ -149,14 +254,17 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 [Parameter(Mandatory)][string]$KeyName
             )
             $valueAst = $null
+            $matchesFound = 0
             foreach ($table in @(Get-TopLevelHashtableNode -Node $RightAst)) {
                 foreach ($pair in $table.KeyValuePairs) {
                     $k = Get-ConstantKeyString -KeyAst $pair.Item1
                     if ($null -ne $k -and $k -eq $KeyName) {
                         $valueAst = $pair.Item2
+                        $matchesFound++
                     }
                 }
             }
+            if ($matchesFound -ne 1) { return $null }
             return $valueAst
         }
 
@@ -492,13 +600,285 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
 
         <#
         .SYNOPSIS
-        Tests whether a splat variable effectively sets NoEnumerate = $true before CallOffset in ScopeAst.
+        Extracts the statically known target command name from a Get-Command CommandAst.
         .DESCRIPTION
-        Reads top-level hashtable entries and later indexed or member writes from the AST, requiring an explicit true value rather than NoEnumerate = $false.
+        Reads explicit -Name arguments (inline or following element) or the first positional argument.
+        .PARAMETER Command
+        Get-Command CommandAst to inspect.
+        #>
+        function Get-GetCommandTargetName {
+            [CmdletBinding()]
+            [OutputType([string])]
+            param (
+                [Parameter(Mandatory)][CommandAst]$Command
+            )
+            $expectVal = $false
+            $firstPos = $null
+            for ($i = 1; $i -lt $Command.CommandElements.Count; $i++) {
+                $el = $Command.CommandElements[$i]
+                if ($el -is [CommandParameterAst]) {
+                    if ($el.ParameterName -eq 'Name') {
+                        $arg = Get-CommandParameterValueAst -Command $Command -Index $i
+                        return (Get-ConstantKeyString -KeyAst $arg)
+                    }
+                    $expectVal = ($null -eq $el.Argument)
+                    continue
+                }
+                if ($expectVal) { $expectVal = $false; continue }
+                if ($null -eq $firstPos) { $firstPos = $el }
+            }
+            return (Get-ConstantKeyString -KeyAst $firstPos)
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether an AST expression invokes Get-Command targeting ConvertFrom-Json.
+        .DESCRIPTION
+        Unwraps parenthesized and single-expression pipelines and verifies the leading Get-Command (or gcm) call specifies ConvertFrom-Json.
+        .PARAMETER Node
+        AST expression to inspect.
+        #>
+        function Test-AstIsGetCommandConvertFromJson {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter()][AllowNull()][Ast]$Node
+            )
+            $u = Get-UnwrappedAstExpression -Node $Node
+            if ($u -is [PipelineAst] -and $u.PipelineElements.Count -ge 1) {
+                $u = $u.PipelineElements[0]
+            }
+            if ($u -isnot [CommandAst] -or $u.GetCommandName() -notin @('Get-Command', 'gcm')) {
+                return $false
+            }
+            return ((Get-GetCommandTargetName -Command $u) -eq 'ConvertFrom-Json')
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether an AST node is a ConvertFrom-Json Parameters.ContainsKey('NoEnumerate') capability probe call.
+        .DESCRIPTION
+        Matches InvokeMemberExpressionAst calling ContainsKey('NoEnumerate') on a .Parameters member whose receiver originates from Get-Command ConvertFrom-Json or a tracked local command variable.
+        .PARAMETER Node
+        Unwrapped AST expression node.
+        .PARAMETER CommandVars
+        Local variable names provably holding Get-Command ConvertFrom-Json at the evaluation point.
+        #>
+        function Test-IsNoEnumerateProbeNode {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][Ast]$Node,
+                [Parameter()][AllowEmptyCollection()][string[]]$CommandVars = @()
+            )
+            if ($Node -isnot [InvokeMemberExpressionAst]) { return $false }
+            if ($Node.Member -isnot [StringConstantExpressionAst] -or $Node.Member.Value -ne 'ContainsKey') { return $false }
+            if ($null -eq $Node.Arguments -or $Node.Arguments.Count -ne 1) { return $false }
+            if ((Get-ConstantKeyString -KeyAst $Node.Arguments[0]) -ne 'NoEnumerate') { return $false }
+            if ($Node.Expression -isnot [MemberExpressionAst] -or
+                $Node.Expression.Member -isnot [StringConstantExpressionAst] -or
+                $Node.Expression.Member.Value -ne 'Parameters') { return $false }
+            $receiver = Get-UnwrappedAstExpression -Node $Node.Expression.Expression
+            if (Test-AstIsGetCommandConvertFromJson -Node $receiver) { return $true }
+            return ($receiver -is [VariableExpressionAst] -and ($receiver.VariablePath.UserPath -in $CommandVars))
+        }
+
+        <#
+        .SYNOPSIS
+        Adds or removes Name in a HashSet based on Include.
+        .DESCRIPTION
+        Small state-update helper keeping variable-tracking loops below the cognitive complexity budget.
+        .PARAMETER Set
+        Target HashSet of variable names.
+        .PARAMETER Name
+        Variable name to add or remove.
+        .PARAMETER Include
+        When true, adds Name; otherwise removes Name.
+        #>
+        function Sync-TrackedVarMembership {
+            [CmdletBinding()]
+            [OutputType([void])]
+            param (
+                [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.HashSet[string]]$Set,
+                [Parameter(Mandatory)][string]$Name,
+                [Parameter(Mandatory)][bool]$Include
+            )
+            if ($Include) { $null = $Set.Add($Name) } else { $null = $Set.Remove($Name) }
+        }
+
+        <#
+        .SYNOPSIS
+        Resolves ConvertFrom-Json command variables and NoEnumerate probe variables valid at TargetNode in ScopeAst.
+        .DESCRIPTION
+        Tracks dominating assignments preceding TargetNode so later writes inside a branch cannot retroactively validate an earlier if condition.
+        .PARAMETER TargetNode
+        AST node at which active variables are resolved (such as an if condition).
+        .PARAMETER ScopeAst
+        The enclosing function or root AST.
+        #>
+        function Get-NoEnumerateProbeContextAtNode {
+            [CmdletBinding()]
+            [OutputType([hashtable])]
+            param (
+                [Parameter(Mandatory)][Ast]$TargetNode,
+                [Parameter(Mandatory)][Ast]$ScopeAst
+            )
+            $cmdVars = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $probeVars = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $probePredicate = {
+                param($n)
+                (Test-IsNoEnumerateProbeNode -Node $n -CommandVars ([string[]]@($cmdVars))) -or
+                ($n -is [VariableExpressionAst] -and $probeVars.Contains($n.VariablePath.UserPath))
+            }
+            foreach ($assign in @(Get-LocalScopeAssignment -ScopeAst $ScopeAst)) {
+                if ($assign.Extent.StartOffset -ge $TargetNode.Extent.StartOffset) { break }
+                if ($assign.Left -isnot [VariableExpressionAst]) { continue }
+                $vName = $assign.Left.VariablePath.UserPath
+                $dominates = ($assign.Operator -eq [TokenKind]::Equals) -and
+                    (Test-StatementDominatesTarget -StatementNode $assign -TargetNode $TargetNode -ScopeAst $ScopeAst)
+                $isCmd = $dominates -and (Test-AstIsGetCommandConvertFromJson -Node $assign.Right)
+                $isProbe = $dominates -and (Test-ExprImpliesPositive -Node $assign.Right -PredicateCheck $probePredicate)
+                Sync-TrackedVarMembership -Set $cmdVars -Name $vName -Include $isCmd
+                Sync-TrackedVarMembership -Set $probeVars -Name $vName -Include $isProbe
+            }
+            return @{
+                CommandVars = [string[]]@($cmdVars)
+                ProbeVars   = [string[]]@($probeVars)
+            }
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether an IfStatementAst clause encloses TargetNode and positively establishes ConvertFrom-Json NoEnumerate support at branch entry.
+        .DESCRIPTION
+        Resolves command and probe variables immediately before Clause.Item1 and evaluates Test-ExprImpliesPositive on the condition.
+        .PARAMETER Clause
+        Tuple of condition AST and body StatementBlockAst from IfStatementAst.Clauses.
+        .PARAMETER TargetNode
+        AST node that must sit inside Clause.Item2.
+        .PARAMETER ScopeAst
+        The enclosing function or root AST.
+        #>
+        function Test-IfClauseMatchesNoEnumerateProbe {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][object]$Clause,
+                [Parameter(Mandatory)][Ast]$TargetNode,
+                [Parameter(Mandatory)][Ast]$ScopeAst
+            )
+            $body = $Clause.Item2
+            if ($body.Extent.StartOffset -gt $TargetNode.Extent.StartOffset -or $TargetNode.Extent.EndOffset -gt $body.Extent.EndOffset) {
+                return $false
+            }
+            $ctx = Get-NoEnumerateProbeContextAtNode -TargetNode $Clause.Item1 -ScopeAst $ScopeAst
+            $cmdList = $ctx.CommandVars
+            $probeList = $ctx.ProbeVars
+            $probePredicate = {
+                param($n)
+                (Test-IsNoEnumerateProbeNode -Node $n -CommandVars $cmdList) -or
+                ($n -is [VariableExpressionAst] -and ($n.VariablePath.UserPath -in $probeList))
+            }
+            return (Test-ExprImpliesPositive -Node $Clause.Item1 -PredicateCheck $probePredicate)
+        }
+
+        <#
+        .SYNOPSIS
+        Returns the innermost enclosing IfStatementAst clause in ScopeAst whose condition positively establishes ConvertFrom-Json NoEnumerate support at branch entry.
+        .DESCRIPTION
+        Walks enclosing IfStatementAst nodes up to ScopeAst and returns the first matching IfStatementAst and ClauseBody, or $null when none protects TargetNode.
+        .PARAMETER TargetNode
+        AST node that must sit inside a positive capability-probe branch.
+        .PARAMETER ScopeAst
+        The enclosing function or root AST.
+        #>
+        function Get-EnclosingNoEnumerateProbeIf {
+            [CmdletBinding()]
+            [OutputType([PSCustomObject])]
+            param (
+                [Parameter(Mandatory)][Ast]$TargetNode,
+                [Parameter(Mandatory)][Ast]$ScopeAst
+            )
+            $cursor = $TargetNode.Parent
+            while ($null -ne $cursor -and $cursor -ne $ScopeAst) {
+                $current = $cursor
+                $cursor = $cursor.Parent
+                if ($current -is [FunctionDefinitionAst]) { return $null }
+                if ($current -is [ScriptBlockExpressionAst] -and -not (Test-IsImmediateScriptBlock -ScriptBlockExpr $current)) { return $null }
+                if ($current -isnot [IfStatementAst]) { continue }
+                foreach ($clause in $current.Clauses) {
+                    if (Test-IfClauseMatchesNoEnumerateProbe -Clause $clause -TargetNode $TargetNode -ScopeAst $ScopeAst) {
+                        return [PSCustomObject]@{ IfStatement = $current; ClauseBody = $clause.Item2 }
+                    }
+                }
+            }
+            return $null
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether a splat NoEnumerate = $true assignment provably executes whenever Call runs or whenever ConvertFrom-Json supports NoEnumerate.
+        .DESCRIPTION
+        Accepts dominating assignments and capability-probe-gated assignments whose probe if statement dominates Call without inner optional branches.
+        .PARAMETER Assignment
+        Preceding splat AssignmentStatementAst.
+        .PARAMETER Call
+        The ConvertFrom-Json CommandAst.
+        .PARAMETER ScopeAst
+        Enclosing function or root AST.
+        #>
+        function Test-SplatNoEnumerateWriteValidForCall {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][AssignmentStatementAst]$Assignment,
+                [Parameter(Mandatory)][CommandAst]$Call,
+                [Parameter(Mandatory)][Ast]$ScopeAst
+            )
+            if (Test-StatementDominatesTarget -StatementNode $Assignment -TargetNode $Call -ScopeAst $ScopeAst) {
+                return $true
+            }
+            $probeGuard = Get-EnclosingNoEnumerateProbeIf -TargetNode $Assignment -ScopeAst $ScopeAst
+            if ($null -eq $probeGuard) { return $false }
+            $unconditionalInGuard = Test-StatementDominatesTarget -StatementNode $Assignment -TargetNode $probeGuard.ClauseBody -ScopeAst $probeGuard.ClauseBody
+            if (-not $unconditionalInGuard) { return $false }
+            return (Test-StatementDominatesTarget -StatementNode $probeGuard.IfStatement -TargetNode $Call -ScopeAst $ScopeAst)
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether a splat variable or key assignment sets NoEnumerate to literal $true with =.
+        .DESCRIPTION
+        Evaluates whole-hashtable = assignments via Get-HashtableEntryValueAst and key writes via Test-IsBoolLiteralAst.
+        .PARAMETER Assignment
+        AssignmentStatementAst targeting the splat variable or its NoEnumerate key.
+        .PARAMETER IsWhole
+        True when Assignment writes the splat variable itself rather than a single key.
+        #>
+        function Test-AssignmentSetsNoEnumerateTrue {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][AssignmentStatementAst]$Assignment,
+                [Parameter(Mandatory)][bool]$IsWhole
+            )
+            if ($Assignment.Operator -ne [TokenKind]::Equals) { return $false }
+            if ($IsWhole) {
+                $valAst = Get-HashtableEntryValueAst -RightAst $Assignment.Right -KeyName 'NoEnumerate'
+                return (($null -ne $valAst) -and (Test-IsBoolLiteralAst -Node $valAst -Expected $true))
+            }
+            return (Test-IsBoolLiteralAst -Node $Assignment.Right -Expected $true)
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether a splat variable effectively sets NoEnumerate = $true for Call in ScopeAst.
+        .DESCRIPTION
+        Reads top-level hashtable entries and later indexed or member writes from the AST, requiring dominating or capability-probe-gated true writes rather than optional unrelated conditions.
         .PARAMETER SplatName
         Splatted variable user path.
-        .PARAMETER CallOffset
-        Start offset of the ConvertFrom-Json call.
+        .PARAMETER Call
+        The ConvertFrom-Json CommandAst.
         .PARAMETER ScopeAst
         Enclosing function or root AST.
         #>
@@ -507,17 +887,21 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
             [OutputType([bool])]
             param (
                 [Parameter(Mandatory)][string]$SplatName,
-                [Parameter(Mandatory)][int]$CallOffset,
+                [Parameter(Mandatory)][CommandAst]$Call,
                 [Parameter(Mandatory)][Ast]$ScopeAst
             )
             $effective = $false
             foreach ($a in @(Get-LocalScopeAssignment -ScopeAst $ScopeAst)) {
-                if ($a.Extent.StartOffset -ge $CallOffset) { break }
-                if ($a.Left -is [VariableExpressionAst] -and $a.Left.VariablePath.UserPath -eq $SplatName) {
-                    $valAst = Get-HashtableEntryValueAst -RightAst $a.Right -KeyName 'NoEnumerate'
-                    $effective = ($null -ne $valAst) -and (Test-IsBoolLiteralAst -Node $valAst -Expected $true)
-                } elseif (Test-IsSplatKeyTarget -LeftAst $a.Left -SplatName $SplatName -KeyName 'NoEnumerate') {
-                    $effective = ($a.Operator -eq [TokenKind]::Equals) -and (Test-IsBoolLiteralAst -Node $a.Right -Expected $true)
+                if ($a.Extent.StartOffset -ge $Call.Extent.StartOffset) { break }
+                $isWhole = ($a.Left -is [VariableExpressionAst]) -and ($a.Left.VariablePath.UserPath -eq $SplatName)
+                $isKey = (-not $isWhole) -and (Test-IsSplatKeyTarget -LeftAst $a.Left -SplatName $SplatName -KeyName 'NoEnumerate')
+                if (-not $isWhole -and -not $isKey) { continue }
+                if (-not (Test-AssignmentSetsNoEnumerateTrue -Assignment $a -IsWhole $isWhole)) {
+                    $effective = $false
+                    continue
+                }
+                if (Test-SplatNoEnumerateWriteValidForCall -Assignment $a -Call $Call -ScopeAst $ScopeAst) {
+                    $effective = $true
                 }
             }
             return $effective
@@ -527,7 +911,7 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
         .SYNOPSIS
         Tests whether a ConvertFrom-Json call enables NoEnumerate directly or via an effective splat hashtable.
         .DESCRIPTION
-        Accepts bare -NoEnumerate, -NoEnumerate:$true, and splatted NoEnumerate = $true while rejecting -NoEnumerate:$false and splatted NoEnumerate = $false.
+        Resolves explicit -NoEnumerate arguments with precedence over splats, accepting bare -NoEnumerate, -NoEnumerate:$true, and valid splatted NoEnumerate = $true while rejecting -NoEnumerate:$false overrides.
         .PARAMETER Call
         The ConvertFrom-Json CommandAst.
         .PARAMETER ScopeAst
@@ -540,82 +924,25 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 [Parameter(Mandatory)][CommandAst]$Call,
                 [Parameter(Mandatory)][Ast]$ScopeAst
             )
+            $splatEnabled = $false
             foreach ($el in $Call.CommandElements) {
                 if ($el -is [CommandParameterAst] -and $el.ParameterName -eq 'NoEnumerate') {
                     return (($null -eq $el.Argument) -or (Test-IsBoolLiteralAst -Node $el.Argument -Expected $true))
                 }
                 if ($el -is [VariableExpressionAst] -and $el.Splatted) {
-                    if (Test-SplatEnablesNoEnumerate -SplatName $el.VariablePath.UserPath -CallOffset $Call.Extent.StartOffset -ScopeAst $ScopeAst) {
-                        return $true
+                    if (Test-SplatEnablesNoEnumerate -SplatName $el.VariablePath.UserPath -Call $Call -ScopeAst $ScopeAst) {
+                        $splatEnabled = $true
                     }
                 }
             }
-            return $false
-        }
-
-        <#
-        .SYNOPSIS
-        Tests whether an AST node is a direct Parameters.ContainsKey('NoEnumerate') capability probe call.
-        .DESCRIPTION
-        Matches InvokeMemberExpressionAst calling ContainsKey('NoEnumerate') on a .Parameters member expression.
-        .PARAMETER Node
-        Unwrapped AST expression node.
-        #>
-        function Test-IsNoEnumerateProbeNode {
-            [CmdletBinding()]
-            [OutputType([bool])]
-            param (
-                [Parameter(Mandatory)][Ast]$Node
-            )
-            if ($Node -isnot [InvokeMemberExpressionAst]) { return $false }
-            if ($Node.Member -isnot [StringConstantExpressionAst] -or $Node.Member.Value -ne 'ContainsKey') { return $false }
-            if ($null -eq $Node.Arguments -or $Node.Arguments.Count -ne 1) { return $false }
-            if ((Get-ConstantKeyString -KeyAst $Node.Arguments[0]) -ne 'NoEnumerate') { return $false }
-            return ($Node.Expression -is [MemberExpressionAst] -and
-                $Node.Expression.Member -is [StringConstantExpressionAst] -and
-                $Node.Expression.Member.Value -eq 'Parameters')
-        }
-
-        <#
-        .SYNOPSIS
-        Collects local variable names whose current value at Call provably derives from a NoEnumerate capability probe.
-        .DESCRIPTION
-        Adds variables on dominating positive probe assignments and removes them if later overwritten with any non-probe expression.
-        .PARAMETER Call
-        The ConvertFrom-Json CommandAst.
-        .PARAMETER ScopeAst
-        The enclosing function or root AST.
-        #>
-        function Get-ValidNoEnumerateProbeVarSet {
-            [CmdletBinding()]
-            [OutputType([string[]])]
-            param (
-                [Parameter(Mandatory)][CommandAst]$Call,
-                [Parameter(Mandatory)][Ast]$ScopeAst
-            )
-            $probeVars = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-            $probePredicate = {
-                param($n)
-                (Test-IsNoEnumerateProbeNode -Node $n) -or
-                ($n -is [VariableExpressionAst] -and $probeVars.Contains($n.VariablePath.UserPath))
-            }
-            foreach ($assign in @(Get-LocalScopeAssignment -ScopeAst $ScopeAst)) {
-                if ($assign.Extent.StartOffset -ge $Call.Extent.StartOffset) { break }
-                if ($assign.Left -isnot [VariableExpressionAst]) { continue }
-                $vName = $assign.Left.VariablePath.UserPath
-                $isProbeAssign = ($assign.Operator -eq [TokenKind]::Equals) -and
-                    (Test-StatementDominatesTarget -StatementNode $assign -TargetNode $Call -ScopeAst $ScopeAst) -and
-                    (Test-ExprImpliesPositive -Node $assign.Right -PredicateCheck $probePredicate)
-                if ($isProbeAssign) { $null = $probeVars.Add($vName) } else { $null = $probeVars.Remove($vName) }
-            }
-            return [string[]]@($probeVars)
+            return $splatEnabled
         }
 
         <#
         .SYNOPSIS
         Tests whether a ConvertFrom-Json -NoEnumerate call is protected by an enclosing positive capability probe.
         .DESCRIPTION
-        Resolves active probe-derived variables at Call and verifies an enclosing IfStatementAst clause positively implies Parameters.ContainsKey('NoEnumerate').
+        Resolves active command and probe-derived variables at each enclosing if-clause condition and verifies it positively implies ConvertFrom-Json Parameters.ContainsKey('NoEnumerate').
         .PARAMETER Call
         The ConvertFrom-Json CommandAst.
         .PARAMETER ScopeAst
@@ -628,13 +955,7 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 [Parameter(Mandatory)][CommandAst]$Call,
                 [Parameter(Mandatory)][Ast]$ScopeAst
             )
-            $probeVars = @(Get-ValidNoEnumerateProbeVarSet -Call $Call -ScopeAst $ScopeAst)
-            $probePredicate = {
-                param($n)
-                (Test-IsNoEnumerateProbeNode -Node $n) -or
-                ($n -is [VariableExpressionAst] -and ($n.VariablePath.UserPath -in $probeVars))
-            }
-            return (Test-TargetInsidePositiveIfBranch -TargetNode $Call -BoundaryAst $ScopeAst -PredicateCheck $probePredicate)
+            return ($null -ne (Get-EnclosingNoEnumerateProbeIf -TargetNode $Call -ScopeAst $ScopeAst))
         }
 
         <#
@@ -683,9 +1004,28 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
 
         <#
         .SYNOPSIS
+        Tests whether an AST expression is the constant integer literal 1.
+        .DESCRIPTION
+        Unwraps transparent expression containers and verifies the literal value is an int or long equal to 1.
+        .PARAMETER Node
+        AST expression to inspect.
+        #>
+        function Test-IsOneIntegerAst {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter()][AllowNull()][Ast]$Node
+            )
+            $u = Get-UnwrappedAstExpression -Node $Node
+            if ($u -isnot [ConstantExpressionAst]) { return $false }
+            return (($u.Value -is [int] -or $u.Value -is [long]) -and $u.Value -eq 1)
+        }
+
+        <#
+        .SYNOPSIS
         Tests whether a single Select-Object CommandAst limits pipeline output to at most one item.
         .DESCRIPTION
-        Verifies -First is the integer literal 1 and that multi-item selectors (-Last, -Index) are absent.
+        Resolves abbreviated Select-Object parameters against real cmdlet metadata, verifies -First is the integer literal 1, and rejects splats, unresolved parameters, or multi-item selectors (-Last, -Index, -ExpandProperty).
         .PARAMETER SelectCmd
         Select-Object CommandAst to inspect.
         #>
@@ -698,36 +1038,70 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
             $hasFirstOne = $false
             for ($i = 1; $i -lt $SelectCmd.CommandElements.Count; $i++) {
                 $el = $SelectCmd.CommandElements[$i]
+                if ($el -is [VariableExpressionAst] -and $el.Splatted) { return $false }
                 if ($el -isnot [CommandParameterAst]) { continue }
-                if ($el.ParameterName -in @('Last', 'Index')) { return $false }
-                if ($el.ParameterName -ne 'First') { continue }
-                $arg = if ($null -ne $el.Argument) { $el.Argument } elseif (($i + 1) -lt $SelectCmd.CommandElements.Count) { $SelectCmd.CommandElements[$i + 1] } else { $null }
-                if ($arg -is [ConstantExpressionAst] -and "$($arg.Value)" -eq '1') { $hasFirstOne = $true }
+                $resolved = Resolve-CmdletParameterName -ParameterMap $script:SelectObjectParameters -ParameterName $el.ParameterName
+                if ([string]::IsNullOrEmpty($resolved) -or $resolved -in @('Last', 'Index', 'ExpandProperty')) { return $false }
+                if ($resolved -ne 'First') { continue }
+                if (-not (Test-IsOneIntegerAst -Node (Get-CommandParameterValueAst -Command $SelectCmd -Index $i))) { return $false }
+                $hasFirstOne = $true
             }
             return $hasFirstOne
         }
 
         <#
         .SYNOPSIS
-        Checks whether a pipeline expression collapses results to at most one item using Select-Object -First 1 without multi-item selectors.
+        Tests whether a PipelineAst limits its own output stream to at most one item via Select-Object -First 1.
         .DESCRIPTION
-        Inspects Select-Object CommandAst elements to confirm -First is the integer literal 1 and rejects combined selectors such as -Last or -Index that can emit more than one object.
+        Confirms a qualifying Select-Object -First 1 stage appears in the pipeline and that no later stage can emit additional items.
+        .PARAMETER Pipeline
+        PipelineAst producing the member-access receiver value.
+        #>
+        function Test-PipelineLimitsOutputToOne {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][PipelineAst]$Pipeline
+            )
+            $limited = $false
+            foreach ($elem in $Pipeline.PipelineElements) {
+                if ($elem -is [CommandAst] -and $elem.GetCommandName() -in @('Select-Object', 'select')) {
+                    $limited = Test-SelectCommandLimitsToOne -SelectCmd $elem
+                    continue
+                }
+                if ($limited) {
+                    $isCardinalitySafe = ($elem -is [CommandAst]) -and ($elem.GetCommandName() -in @('Where-Object', 'where', '?', 'Sort-Object', 'sort'))
+                    if (-not $isCardinalitySafe) { $limited = $false }
+                }
+            }
+            return $limited
+        }
+
+        <#
+        .SYNOPSIS
+        Checks whether the receiver expression itself limits output to at most one item via scalar indexing or a limiting Select-Object -First 1 pipeline.
+        .DESCRIPTION
+        Unwraps parentheses and single-statement subexpressions/arrays without accepting multi-statement arrays or uncollapsed sibling pipelines.
         .PARAMETER Expression
         The receiver expression AST of a member access.
         #>
-        function Test-ExpressionHasSelectFirstOne {
+        function Test-ExpressionLimitsToSingleResult {
             [CmdletBinding()]
             [OutputType([bool])]
             param (
                 [Parameter(Mandatory)][Ast]$Expression
             )
-            $selects = @($Expression.FindAll({
-                param($n)
-                $n -is [CommandAst] -and $n.GetCommandName() -in @('Select-Object', 'select')
-            }, $false))
-            foreach ($sel in $selects) {
-                if (Test-SelectCommandLimitsToOne -SelectCmd $sel) { return $true }
+            $u = $Expression
+            while ($null -ne $u) {
+                $u = Get-UnwrappedAstExpression -Node $u
+                if (($u -is [SubExpressionAst] -or $u -is [ArrayExpressionAst]) -and $u.SubExpression.Statements.Count -eq 1) {
+                    $u = $u.SubExpression.Statements[0]
+                    continue
+                }
+                break
             }
+            if ($u -is [IndexExpressionAst]) { return (Test-IsScalarIndexExpression -IndexExpr $u) }
+            if ($u -is [PipelineAst]) { return (Test-PipelineLimitsOutputToOne -Pipeline $u) }
             return $false
         }
 
@@ -783,8 +1157,7 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                     $n -is [CommandAst] -and $n.GetCommandName() -eq 'Get-Command'
                 }, $false))
                 if ($getCmds.Count -eq 0) { continue }
-                $hasScalarIndex = ($expr -is [IndexExpressionAst]) -and (Test-IsScalarIndexExpression -IndexExpr $expr)
-                $hasCollapse = $hasScalarIndex -or (Test-ExpressionHasSelectFirstOne -Expression $expr)
+                $hasCollapse = Test-ExpressionLimitsToSingleResult -Expression $expr
                 if (-not $hasCollapse) {
                     $violations.Add("${Path}:$($member.Extent.StartLineNumber) [M3b] Direct .$($member.Member.Value) access on Get-Command without Select-Object -First 1 or scalar indexing.")
                 }
@@ -828,9 +1201,73 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
 
         <#
         .SYNOPSIS
-        Evaluates one assignment's effect on whether SplatName provably holds MaximumRedirection = 0 at CommandNode.
+        Computes the updated MaximumRedirection state for a whole-variable = hashtable assignment.
         .DESCRIPTION
-        Returns the updated boolean state, setting true only on dominating literal-zero writes and false on any non-zero or missing-key overwrite.
+        Returns Zero for dominating literal-zero tables, Absent for dominating pure hashtable literals without MaximumRedirection, or NonZero/Unknown otherwise.
+        .PARAMETER RightAst
+        Right-hand AST of the assignment.
+        .PARAMETER Dominates
+        True when the assignment dominates the HTTP call.
+        .PARAMETER CurrentState
+        Prior MaximumRedirection key state.
+        #>
+        function Resolve-WholeRedirectAssignmentState {
+            [CmdletBinding()]
+            [OutputType([string])]
+            param (
+                [Parameter(Mandatory)][Ast]$RightAst,
+                [Parameter(Mandatory)][bool]$Dominates,
+                [Parameter(Mandatory)][string]$CurrentState
+            )
+            $valAst = Get-HashtableEntryValueAst -RightAst $RightAst -KeyName 'MaximumRedirection'
+            if ($null -ne $valAst -and (Test-IsZeroIntegerAst -Node $valAst)) {
+                if ($Dominates -or $CurrentState -eq 'Zero') { return 'Zero' }
+                return 'Unknown'
+            }
+            $isPure = Test-AstIsPureHashtableExpr -Node $RightAst
+            $hasKey = Test-HashtableHasKey -RightAst $RightAst -KeyName 'MaximumRedirection'
+            if ($isPure -and -not $hasKey) {
+                if ($Dominates -or $CurrentState -eq 'Absent') { return 'Absent' }
+                return 'Unknown'
+            }
+            return 'NonZero'
+        }
+
+        <#
+        .SYNOPSIS
+        Computes the updated MaximumRedirection state for a += hashtable merge assignment.
+        .DESCRIPTION
+        Requires proof that MaximumRedirection was absent before merging a dominating MaximumRedirection = 0 hashtable so duplicate-key merge failures cannot certify the call.
+        .PARAMETER RightAst
+        Right-hand AST of the += assignment.
+        .PARAMETER Dominates
+        True when the assignment dominates the HTTP call.
+        .PARAMETER CurrentState
+        Prior MaximumRedirection key state.
+        #>
+        function Resolve-MergeRedirectAssignmentState {
+            [CmdletBinding()]
+            [OutputType([string])]
+            param (
+                [Parameter(Mandatory)][Ast]$RightAst,
+                [Parameter(Mandatory)][bool]$Dominates,
+                [Parameter(Mandatory)][string]$CurrentState
+            )
+            if (-not (Test-AstIsPureHashtableExpr -Node $RightAst)) { return 'Unknown' }
+            if (-not (Test-HashtableHasKey -RightAst $RightAst -KeyName 'MaximumRedirection')) { return $CurrentState }
+            $valAst = Get-HashtableEntryValueAst -RightAst $RightAst -KeyName 'MaximumRedirection'
+            if ($null -ne $valAst -and (Test-IsZeroIntegerAst -Node $valAst)) {
+                if ($CurrentState -eq 'Absent' -and $Dominates) { return 'Zero' }
+                return 'Unknown'
+            }
+            return 'NonZero'
+        }
+
+        <#
+        .SYNOPSIS
+        Evaluates one assignment's effect on the MaximumRedirection state of SplatName reaching CommandNode.
+        .DESCRIPTION
+        Tracks Unknown, Absent, Zero, and NonZero states across whole = replacements, += merges, and single-key writes.
         .PARAMETER Assignment
         Preceding AssignmentStatementAst in ScopeAst.
         .PARAMETER SplatName
@@ -839,40 +1276,43 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
         HTTP CommandAst being checked.
         .PARAMETER ScopeAst
         Enclosing function or root AST.
-        .PARAMETER CurrentZero
-        Prior effective zero-redirect boolean state.
+        .PARAMETER CurrentState
+        Prior MaximumRedirection key state.
         #>
         function Step-RedirectZeroState {
             [CmdletBinding()]
-            [OutputType([bool])]
+            [OutputType([string])]
             param (
                 [Parameter(Mandatory)][AssignmentStatementAst]$Assignment,
                 [Parameter(Mandatory)][string]$SplatName,
                 [Parameter(Mandatory)][CommandAst]$CommandNode,
                 [Parameter(Mandatory)][Ast]$ScopeAst,
-                [Parameter(Mandatory)][bool]$CurrentZero
+                [Parameter(Mandatory)][string]$CurrentState
             )
             $isWhole = ($Assignment.Left -is [VariableExpressionAst]) -and ($Assignment.Left.VariablePath.UserPath -eq $SplatName)
             $isKey = (-not $isWhole) -and (Test-IsSplatKeyTarget -LeftAst $Assignment.Left -SplatName $SplatName -KeyName 'MaximumRedirection')
-            if (-not $isWhole -and -not $isKey) { return $CurrentZero }
-            $isZero = if ($isWhole) {
-                $valAst = Get-HashtableEntryValueAst -RightAst $Assignment.Right -KeyName 'MaximumRedirection'
-                ($null -ne $valAst) -and (Test-IsZeroIntegerAst -Node $valAst)
-            } else {
-                ($Assignment.Operator -eq [TokenKind]::Equals) -and (Test-IsZeroIntegerAst -Node $Assignment.Right)
+            if (-not $isWhole -and -not $isKey) { return $CurrentState }
+            $dominates = Test-StatementDominatesTarget -StatementNode $Assignment -TargetNode $CommandNode -ScopeAst $ScopeAst
+            if ($isKey) {
+                $isKeyZero = ($Assignment.Operator -eq [TokenKind]::Equals) -and (Test-IsZeroIntegerAst -Node $Assignment.Right)
+                if (-not $isKeyZero) { return 'NonZero' }
+                if ($dominates -or $CurrentState -eq 'Zero') { return 'Zero' }
+                return 'Unknown'
             }
-            if (-not $isZero) { return $false }
-            if (Test-StatementDominatesTarget -StatementNode $Assignment -TargetNode $CommandNode -ScopeAst $ScopeAst) {
-                return $true
+            if ($Assignment.Operator -eq [TokenKind]::Equals) {
+                return (Resolve-WholeRedirectAssignmentState -RightAst $Assignment.Right -Dominates $dominates -CurrentState $CurrentState)
             }
-            return $CurrentZero
+            if ($Assignment.Operator -eq [TokenKind]::PlusEquals) {
+                return (Resolve-MergeRedirectAssignmentState -RightAst $Assignment.Right -Dominates $dominates -CurrentState $CurrentState)
+            }
+            return 'Unknown'
         }
 
         <#
         .SYNOPSIS
         Resolves whether a splatted hashtable provably sets MaximumRedirection = 0 on every path reaching CommandNode.
         .DESCRIPTION
-        Inspects AST hashtable entries and member/index mutations for literal zero values while requiring any zero-setting assignment to dominate CommandNode within ScopeAst.
+        Inspects AST hashtable entries, merges, and member/index mutations for literal zero values while requiring any zero-setting assignment to dominate CommandNode within ScopeAst.
         .PARAMETER SplatName
         Name of the splatted variable without leading prefix.
         .PARAMETER CommandNode
@@ -888,12 +1328,12 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 [Parameter(Mandatory)][CommandAst]$CommandNode,
                 [Parameter(Mandatory)][Ast]$ScopeAst
             )
-            $effectiveZero = $false
+            $state = 'Unknown'
             foreach ($a in @(Get-LocalScopeAssignment -ScopeAst $ScopeAst)) {
                 if ($a.Extent.StartOffset -ge $CommandNode.Extent.StartOffset) { break }
-                $effectiveZero = Step-RedirectZeroState -Assignment $a -SplatName $SplatName -CommandNode $CommandNode -ScopeAst $ScopeAst -CurrentZero $effectiveZero
+                $state = Step-RedirectZeroState -Assignment $a -SplatName $SplatName -CommandNode $CommandNode -ScopeAst $ScopeAst -CurrentState $state
             }
-            return $effectiveZero
+            return ($state -eq 'Zero')
         }
 
         <#
@@ -1003,13 +1443,16 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 [Parameter(Mandatory)][Ast]$ScopeAst
             )
             $vars = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $params = @()
             if ($ScopeAst -is [FunctionDefinitionAst]) {
                 $params = @($ScopeAst.Parameters)
                 if ($null -ne $ScopeAst.Body.ParamBlock) { $params += @($ScopeAst.Body.ParamBlock.Parameters) }
-                foreach ($p in $params) {
-                    if ($null -ne $p -and (Test-AstRepresentsMutexType -Node $p)) {
-                        $null = $vars.Add($p.Name.VariablePath.UserPath)
-                    }
+            } elseif ($ScopeAst -is [ScriptBlockAst] -and $null -ne $ScopeAst.ParamBlock) {
+                $params = @($ScopeAst.ParamBlock.Parameters)
+            }
+            foreach ($p in $params) {
+                if ($null -ne $p -and (Test-AstRepresentsMutexType -Node $p)) {
+                    $null = $vars.Add($p.Name.VariablePath.UserPath)
                 }
             }
             foreach ($assign in @(Get-LocalScopeAssignment -ScopeAst $ScopeAst)) {
@@ -1024,9 +1467,36 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
 
         <#
         .SYNOPSIS
-        Tests whether TryStatement has a CatchClause targeting AbandonedMutexException and its Body encloses WaitCall.
+        Classifies how a single CatchClauseAst interacts with System.Threading.AbandonedMutexException.
         .DESCRIPTION
-        Helper isolating AbandonedMutexException catch clause inspection from parent-chain traversal.
+        Returns Handled for an explicit AbandonedMutexException catch, Intercepted for untyped or base-type catches that swallow abandonment, and None for unrelated exception types.
+        .PARAMETER CatchClause
+        CatchClauseAst to inspect.
+        #>
+        function Get-CatchClauseAbandonedOutcome {
+            [CmdletBinding()]
+            [OutputType([string])]
+            param (
+                [Parameter(Mandatory)][CatchClauseAst]$CatchClause
+            )
+            if ($CatchClause.CatchTypes.Count -eq 0) { return 'Intercepted' }
+            foreach ($ct in $CatchClause.CatchTypes) {
+                $name = $ct.TypeName.FullName
+                if ($name -match '^(System\.Threading\.)?AbandonedMutexException$') { return 'Handled' }
+                if ($name -match '^(System\.)?(SystemException|Exception|Object)$') { return 'Intercepted' }
+                $resolvedType = $ct.TypeName.GetReflectionType()
+                if ($null -ne $resolvedType -and $resolvedType.IsAssignableFrom([System.Threading.AbandonedMutexException])) {
+                    return 'Intercepted'
+                }
+            }
+            return 'None'
+        }
+
+        <#
+        .SYNOPSIS
+        Classifies whether TryStatement handles, intercepts, or propagates AbandonedMutexException for WaitCall.
+        .DESCRIPTION
+        Inspects TryStatement.CatchClauses in order when WaitCall lies inside TryStatement.Body, returning Handled, Intercepted, or Propagates.
         .PARAMETER TryStatement
         Candidate enclosing TryStatementAst.
         .PARAMETER WaitCall
@@ -1034,24 +1504,26 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
         #>
         function Test-TryCatchesAbandonedMutex {
             [CmdletBinding()]
-            [OutputType([bool])]
+            [OutputType([string])]
             param (
                 [Parameter(Mandatory)][TryStatementAst]$TryStatement,
                 [Parameter(Mandatory)][InvokeMemberExpressionAst]$WaitCall
             )
             $inTryBody = ($TryStatement.Body.Extent.StartOffset -le $WaitCall.Extent.StartOffset) -and
                 ($WaitCall.Extent.EndOffset -le $TryStatement.Body.Extent.EndOffset)
-            if (-not $inTryBody) { return $false }
-            return (@($TryStatement.CatchClauses | Where-Object -FilterScript {
-                $_.CatchTypes | Where-Object -FilterScript { $_.TypeName.FullName -match 'AbandonedMutexException$' }
-            }).Count -gt 0)
+            if (-not $inTryBody) { return 'Propagates' }
+            foreach ($clause in $TryStatement.CatchClauses) {
+                $match = Get-CatchClauseAbandonedOutcome -CatchClause $clause
+                if ($match -ne 'None') { return $match }
+            }
+            return 'Propagates'
         }
 
         <#
         .SYNOPSIS
-        Tests whether a WaitOne invocation executes directly inside a try body catching AbandonedMutexException.
+        Tests whether a WaitOne invocation executes directly inside a try body catching AbandonedMutexException without interception by an inner catch.
         .DESCRIPTION
-        Stops ancestor traversal at function definitions and deferred script blocks so callback creation inside a try block is not treated as protected execution.
+        Stops ancestor traversal at function definitions, deferred script blocks, or any intervening catch clause that intercepts AbandonedMutexException before an outer typed handler can run.
         .PARAMETER WaitCall
         The InvokeMemberExpressionAst calling WaitOne.
         #>
@@ -1067,8 +1539,10 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 if ($parent -is [ScriptBlockExpressionAst] -and -not (Test-IsImmediateScriptBlock -ScriptBlockExpr $parent -AllowCallOperator $true)) {
                     return $false
                 }
-                if ($parent -is [TryStatementAst] -and (Test-TryCatchesAbandonedMutex -TryStatement $parent -WaitCall $WaitCall)) {
-                    return $true
+                if ($parent -is [TryStatementAst]) {
+                    $outcome = Test-TryCatchesAbandonedMutex -TryStatement $parent -WaitCall $WaitCall
+                    if ($outcome -eq 'Handled') { return $true }
+                    if ($outcome -eq 'Intercepted') { return $false }
                 }
                 $parent = $parent.Parent
             }
@@ -1115,29 +1589,6 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
 
         <#
         .SYNOPSIS
-        Returns the argument AST attached inline or immediately following a CommandParameterAst at Index.
-        .DESCRIPTION
-        Extracts either CommandParameterAst.Argument or the next element in Command.CommandElements when present.
-        .PARAMETER Command
-        CommandAst containing the parameter.
-        .PARAMETER Index
-        Index of the CommandParameterAst inside Command.CommandElements.
-        #>
-        function Get-CommandParameterValueAst {
-            [CmdletBinding()]
-            [OutputType([System.Management.Automation.Language.Ast])]
-            param (
-                [Parameter(Mandatory)][CommandAst]$Command,
-                [Parameter(Mandatory)][int]$Index
-            )
-            $el = $Command.CommandElements[$Index]
-            if ($null -ne $el.Argument) { return $el.Argument }
-            if (($Index + 1) -lt $Command.CommandElements.Count) { return $Command.CommandElements[$Index + 1] }
-            return $null
-        }
-
-        <#
-        .SYNOPSIS
         Extracts the backup path variable name from an Invoke-BridgeFileReplace CommandAst.
         .DESCRIPTION
         Reads named -BackupPath arguments or the third positional argument when supplied as a variable expression.
@@ -1156,7 +1607,7 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 $el = $Command.CommandElements[$i]
                 if ($el -is [CommandParameterAst]) {
                     if ($el.ParameterName -eq 'BackupPath') {
-                        $arg = Get-CommandParameterValueAst -Command $Command -Index $i
+                        $arg = Get-UnwrappedAstExpression -Node (Get-CommandParameterValueAst -Command $Command -Index $i)
                         if ($arg -is [VariableExpressionAst]) { return $arg.VariablePath.UserPath }
                     }
                     $expectVal = ($null -eq $el.Argument)
@@ -1165,8 +1616,9 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 if ($expectVal) { $expectVal = $false; continue }
                 $posArgs.Add($el)
             }
-            if ($posArgs.Count -ge 3 -and $posArgs[2] -is [VariableExpressionAst]) {
-                return $posArgs[2].VariablePath.UserPath
+            if ($posArgs.Count -ge 3) {
+                $third = Get-UnwrappedAstExpression -Node $posArgs[2]
+                if ($third -is [VariableExpressionAst]) { return $third.VariablePath.UserPath }
             }
             return $null
         }
@@ -1186,8 +1638,9 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 [Parameter(Mandatory)][Ast]$Node
             )
             if ($Node -is [InvokeMemberExpressionAst]) {
-                if ($Node.Arguments.Count -ge 3 -and $Node.Arguments[2] -is [VariableExpressionAst]) {
-                    return $Node.Arguments[2].VariablePath.UserPath
+                if ($Node.Arguments.Count -ge 3) {
+                    $arg = Get-UnwrappedAstExpression -Node $Node.Arguments[2]
+                    if ($arg -is [VariableExpressionAst]) { return $arg.VariablePath.UserPath }
                 }
                 return $null
             }
@@ -1230,15 +1683,75 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
 
         <#
         .SYNOPSIS
-        Checks whether a backup-deletion AST node inside a finally block is positively guarded by a valid post-replace success flag.
+        Tests whether an assignment inside FinallyBlock can execute before ReadNode via source order or an enclosing loop.
         .DESCRIPTION
-        Delegates to Test-TargetInsidePositiveIfBranch so negated guards like -not $replaced are rejected while positive conjunctions pass.
+        Returns true when Assignment precedes ReadNode in source order or shares an enclosing LoopStatementAst within FinallyBlock.
+        .PARAMETER Assignment
+        Local assignment inside FinallyBlock.
+        .PARAMETER ReadNode
+        VariableExpressionAst read inside a cleanup guard condition.
+        .PARAMETER FinallyBlock
+        Enclosing Finally StatementBlockAst.
+        #>
+        function Test-FinallyWriteCanReachRead {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][AssignmentStatementAst]$Assignment,
+                [Parameter(Mandatory)][Ast]$ReadNode,
+                [Parameter(Mandatory)][StatementBlockAst]$FinallyBlock
+            )
+            if ($Assignment.Extent.StartOffset -lt $ReadNode.Extent.StartOffset) { return $true }
+            $cursor = $ReadNode.Parent
+            while ($null -ne $cursor -and $cursor -ne $FinallyBlock) {
+                if ($cursor -is [LoopStatementAst] -and (Test-AstNodeDescendantOf -Candidate $Assignment -Ancestor $cursor)) {
+                    return $true
+                }
+                $cursor = $cursor.Parent
+            }
+            return $false
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether FlagName remains unclobbered in FinallyBlock before ReadNode evaluates.
+        .DESCRIPTION
+        Rejects any local assignment in FinallyBlock reaching ReadNode that writes anything other than literal $false to FlagName.
+        .PARAMETER FlagName
+        Success flag variable name.
+        .PARAMETER ReadNode
+        VariableExpressionAst read inside the cleanup condition.
+        .PARAMETER FinallyBlock
+        Enclosing Finally StatementBlockAst.
+        #>
+        function Test-FlagUnclobberedInFinally {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][string]$FlagName,
+                [Parameter(Mandatory)][Ast]$ReadNode,
+                [Parameter(Mandatory)][StatementBlockAst]$FinallyBlock
+            )
+            foreach ($a in @(Get-LocalScopeAssignment -ScopeAst $FinallyBlock)) {
+                if ($a.Left -isnot [VariableExpressionAst] -or $a.Left.VariablePath.UserPath -ne $FlagName) { continue }
+                if (-not (Test-FinallyWriteCanReachRead -Assignment $a -ReadNode $ReadNode -FinallyBlock $FinallyBlock)) { continue }
+                $setsFalse = ($a.Operator -eq [TokenKind]::Equals) -and (Test-IsBoolLiteralAst -Node $a.Right -Expected $false)
+                if (-not $setsFalse) { return $false }
+            }
+            return $true
+        }
+
+        <#
+        .SYNOPSIS
+        Checks whether a backup-deletion AST node inside a finally block is positively guarded by an unclobbered post-replace success flag.
+        .DESCRIPTION
+        Delegates to Test-TargetInsidePositiveIfBranch while verifying the flag read in the guard condition is not clobbered by an intervening assignment in FinallyBlock.
         .PARAMETER DeleteNode
         The Remove-Item or File.Delete AST node inside the finally block.
         .PARAMETER FinallyBlock
         The enclosing Finally StatementBlockAst.
         .PARAMETER SuccessFlags
-        Validated success flag variable names initialized to $false before replace and set to $true after replace.
+        Validated success flag variable names initialized to $false before replace and set to $true only after replace succeeds.
         #>
         function Test-BackupDeleteGuardedByFlag {
             [CmdletBinding()]
@@ -1251,16 +1764,76 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
             if ($SuccessFlags.Count -eq 0) { return $false }
             $flagPredicate = {
                 param($n)
-                $n -is [VariableExpressionAst] -and ($n.VariablePath.UserPath -in $SuccessFlags)
+                $n -is [VariableExpressionAst] -and
+                ($n.VariablePath.UserPath -in $SuccessFlags) -and
+                (Test-FlagUnclobberedInFinally -FlagName $n.VariablePath.UserPath -ReadNode $n -FinallyBlock $FinallyBlock)
             }
             return (Test-TargetInsidePositiveIfBranch -TargetNode $DeleteNode -BoundaryAst $FinallyBlock -PredicateCheck $flagPredicate)
         }
 
         <#
         .SYNOPSIS
+        Tests whether an inner try/catch enclosing ReplaceNode can swallow replacement failure before AssignNode executes.
+        .DESCRIPTION
+        Walks ancestors from ReplaceNode up to OuterTry and returns true if any intervening TryStatementAst with catch clauses does not also enclose AssignNode.
+        .PARAMETER ReplaceNode
+        File.Replace or Invoke-BridgeFileReplace AST node.
+        .PARAMETER AssignNode
+        Candidate success-flag assignment node.
+        .PARAMETER OuterTry
+        Enclosing TryStatementAst owning the finally block under audit.
+        #>
+        function Test-InnerCatchSeparatesReplaceFromAssign {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][Ast]$ReplaceNode,
+                [Parameter(Mandatory)][Ast]$AssignNode,
+                [Parameter(Mandatory)][TryStatementAst]$OuterTry
+            )
+            $cursor = $ReplaceNode.Parent
+            while ($null -ne $cursor -and $cursor -ne $OuterTry) {
+                if ($cursor -is [TryStatementAst] -and $cursor.CatchClauses.Count -gt 0 -and
+                    -not (Test-AstNodeDescendantOf -Candidate $AssignNode -Ancestor $cursor.Body)) {
+                    return $true
+                }
+                $cursor = $cursor.Parent
+            }
+            return $false
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether any catch clause of TryStatement writes a non-false value to FlagName.
+        .DESCRIPTION
+        Rejects success flags that a catch clause sets to $true or an unknown value after replacement throws.
+        .PARAMETER FlagName
+        Success flag variable name.
+        .PARAMETER TryStatement
+        Enclosing TryStatementAst.
+        #>
+        function Test-FlagClobberedByCatch {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][string]$FlagName,
+                [Parameter(Mandatory)][TryStatementAst]$TryStatement
+            )
+            foreach ($clause in $TryStatement.CatchClauses) {
+                foreach ($a in @(Get-LocalScopeAssignment -ScopeAst $clause.Body)) {
+                    if ($a.Left -isnot [VariableExpressionAst] -or $a.Left.VariablePath.UserPath -ne $FlagName) { continue }
+                    $setsFalse = ($a.Operator -eq [TokenKind]::Equals) -and (Test-IsBoolLiteralAst -Node $a.Right -Expected $false)
+                    if (-not $setsFalse) { return $true }
+                }
+            }
+            return $false
+        }
+
+        <#
+        .SYNOPSIS
         Collects validated post-replace success flag variable names for ReplaceNode inside TryStatement.
         .DESCRIPTION
-        Finds variables assigned $true inside TryStatement.Body after ReplaceNode that were also provably initialized to $false before ReplaceNode in ScopeAst.
+        Finds variables assigned $true inside TryStatement.Body after ReplaceNode (without an intervening swallowing catch), initialized to $false before ReplaceNode, and unclobbered in TryStatement.CatchClauses.
         .PARAMETER ReplaceNode
         File.Replace or Invoke-BridgeFileReplace AST node.
         .PARAMETER TryStatement
@@ -1282,18 +1855,98 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 $n.Operator -eq [TokenKind]::Equals -and
                 $n.Left -is [VariableExpressionAst] -and
                 $n.Extent.StartOffset -gt $ReplaceNode.Extent.EndOffset -and
-                (Test-IsBoolLiteralAst -Node $n.Right -Expected $true)
+                (Test-IsBoolLiteralAst -Node $n.Right -Expected $true) -and
+                (-not (Test-InnerCatchSeparatesReplaceFromAssign -ReplaceNode $ReplaceNode -AssignNode $n -OuterTry $TryStatement))
             }, $false) | ForEach-Object -Process { $_.Left.VariablePath.UserPath } | Select-Object -Unique)
             return [string[]]@($candidates | Where-Object -FilterScript {
-                Test-FlagInitializedFalseBeforeReplace -FlagName $_ -ReplaceNode $ReplaceNode -ScopeAst $ScopeAst
+                (Test-FlagInitializedFalseBeforeReplace -FlagName $_ -ReplaceNode $ReplaceNode -ScopeAst $ScopeAst) -and
+                (-not (Test-FlagClobberedByCatch -FlagName $_ -TryStatement $TryStatement))
             })
         }
 
         <#
         .SYNOPSIS
-        Finds Remove-Item or File.Delete nodes referencing BackupVar inside FinallyBlock.
+        Tests whether an argument AST references VariableName by AST VariablePath.UserPath identity.
         .DESCRIPTION
-        Locates backup deletion sites in a try/finally cleanup block so each site can be checked for a positive success-flag guard.
+        Matches unbraced ($backup) and braced (${backup}) variable expressions inside path arguments without relying on source text regexes.
+        .PARAMETER Node
+        Argument AST node to inspect.
+        .PARAMETER VariableName
+        Expected variable UserPath.
+        #>
+        function Test-AstReferencesVariable {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter()][AllowNull()][Ast]$Node,
+                [Parameter(Mandatory)][string]$VariableName
+            )
+            if ($null -eq $Node) { return $false }
+            $targetName = $VariableName
+            return (@($Node.FindAll({
+                param($v)
+                $v -is [VariableExpressionAst] -and $v.VariablePath.UserPath -eq $targetName
+            }, $false)).Count -gt 0)
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether a resolved Remove-Item parameter name is a SwitchParameter.
+        .DESCRIPTION
+        Looks up ResolvedName in the cached Remove-Item parameter metadata to avoid treating switch flags as value-consuming parameters.
+        .PARAMETER ResolvedName
+        Canonical Remove-Item parameter name or $null when unresolved.
+        #>
+        function Test-RemoveItemParameterIsSwitch {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter()][AllowNull()][AllowEmptyString()][string]$ResolvedName
+            )
+            if ([string]::IsNullOrEmpty($ResolvedName)) { return $false }
+            return ($script:RemoveItemParameters[$ResolvedName].ParameterType -eq [System.Management.Automation.SwitchParameter])
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether a Remove-Item CommandAst targets VariableName through named or positional path arguments.
+        .DESCRIPTION
+        Resolves Remove-Item parameters using real cmdlet metadata so switch parameters do not consume positional paths and both $var and ${var} path references are detected.
+        .PARAMETER Command
+        Remove-Item CommandAst to inspect.
+        .PARAMETER VariableName
+        Backup path variable UserPath.
+        #>
+        function Test-RemoveItemTargetsVariable {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][CommandAst]$Command,
+                [Parameter(Mandatory)][string]$VariableName
+            )
+            $expectVal = $false
+            for ($i = 1; $i -lt $Command.CommandElements.Count; $i++) {
+                $el = $Command.CommandElements[$i]
+                if ($el -is [CommandParameterAst]) {
+                    $resolved = Resolve-CmdletParameterName -ParameterMap $script:RemoveItemParameters -ParameterName $el.ParameterName
+                    if ($resolved -in @('LiteralPath', 'Path') -and
+                        (Test-AstReferencesVariable -Node (Get-CommandParameterValueAst -Command $Command -Index $i) -VariableName $VariableName)) {
+                        return $true
+                    }
+                    $expectVal = ($null -eq $el.Argument) -and (-not (Test-RemoveItemParameterIsSwitch -ResolvedName $resolved))
+                    continue
+                }
+                if ($expectVal) { $expectVal = $false; continue }
+                if (Test-AstReferencesVariable -Node $el -VariableName $VariableName) { return $true }
+            }
+            return $false
+        }
+
+        <#
+        .SYNOPSIS
+        Finds Remove-Item or File.Delete nodes referencing BackupVar by AST variable identity inside FinallyBlock.
+        .DESCRIPTION
+        Inspects path arguments of Remove-Item and Delete() calls using VariablePath.UserPath so braced and unbraced backup variable spellings are both audited.
         .PARAMETER FinallyBlock
         Finally StatementBlockAst to inspect.
         .PARAMETER BackupVar
@@ -1306,41 +1959,47 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 [Parameter(Mandatory)][StatementBlockAst]$FinallyBlock,
                 [Parameter(Mandatory)][string]$BackupVar
             )
-            $escapedBackup = [regex]::Escape($BackupVar)
+            $targetBackup = $BackupVar
             return [Ast[]]@($FinallyBlock.FindAll({
                 param($n)
-                ($n -is [CommandAst] -and $n.GetCommandName() -eq 'Remove-Item' -and $n.Extent.Text -match "\`$$escapedBackup\b") -or
-                ($n -is [InvokeMemberExpressionAst] -and $n.Member -is [StringConstantExpressionAst] -and $n.Member.Value -eq 'Delete' -and $n.Extent.Text -match "\`$$escapedBackup\b")
+                ($n -is [CommandAst] -and $n.GetCommandName() -eq 'Remove-Item' -and (Test-RemoveItemTargetsVariable -Command $n -VariableName $targetBackup)) -or
+                ($n -is [InvokeMemberExpressionAst] -and $n.Member -is [StringConstantExpressionAst] -and $n.Member.Value -eq 'Delete' -and $n.Arguments.Count -ge 1 -and (Test-AstReferencesVariable -Node $n.Arguments[0] -VariableName $targetBackup))
             }, $true))
         }
 
         <#
         .SYNOPSIS
-        Returns the nearest enclosing TryStatementAst that defines a Finally block, or $null when absent.
+        Returns all enclosing TryStatementAst nodes in the same execution scope that define a Finally block protecting Node.
         .DESCRIPTION
-        Walks Parent pointers from Node to locate an enclosing try/finally statement.
+        Continues past inner TryStatementAst nodes without a Finally block while stopping at function definitions and deferred script blocks, and excludes any TryStatementAst whose own Finally block contains Node.
         .PARAMETER Node
         AST node inside a potential try statement.
         #>
         function Get-EnclosingTryWithFinally {
             [CmdletBinding()]
-            [OutputType([System.Management.Automation.Language.TryStatementAst])]
+            [OutputType([System.Management.Automation.Language.TryStatementAst[]])]
             param (
                 [Parameter(Mandatory)][Ast]$Node
             )
+            $enclosingTries = [System.Collections.Generic.List[TryStatementAst]]::new()
             $parent = $Node.Parent
-            while ($null -ne $parent -and $parent -isnot [TryStatementAst]) {
+            while ($null -ne $parent) {
+                if ($parent -is [FunctionDefinitionAst]) { break }
+                if ($parent -is [ScriptBlockExpressionAst] -and -not (Test-IsImmediateScriptBlock -ScriptBlockExpr $parent -AllowCallOperator $true)) { break }
+                if ($parent -is [TryStatementAst] -and $null -ne $parent.Finally) {
+                    $inOwnFinally = ($parent.Finally.Extent.StartOffset -le $Node.Extent.StartOffset) -and ($Node.Extent.EndOffset -le $parent.Finally.Extent.EndOffset)
+                    if (-not $inOwnFinally) { $enclosingTries.Add($parent) }
+                }
                 $parent = $parent.Parent
             }
-            if ($null -ne $parent -and $null -ne $parent.Finally) { return $parent }
-            return $null
+            return $enclosingTries.ToArray()
         }
 
         <#
         .SYNOPSIS
         Finds File.Replace and Invoke-BridgeFileReplace call sites whose finally block deletes the backup without a valid positive post-replace success flag.
         .DESCRIPTION
-        Collects direct File.Replace and Invoke-BridgeFileReplace calls inside try/finally blocks, validates that success flags start false before the attempt and flip true only after success, and verifies backup deletions are positively guarded by those flags.
+        Collects direct File.Replace and Invoke-BridgeFileReplace calls inside enclosing try/finally blocks, validates that success flags start false before the attempt and remain unclobbered into the cleanup guard, and verifies backup deletions are positively guarded by those flags.
         .PARAMETER Ast
         Parsed AST of the file under inspection.
         .PARAMETER Path
@@ -1367,13 +2026,13 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
             foreach ($replace in $replaces) {
                 $backupVar = Get-ReplaceBackupVariableName -Node $replace
                 if ([string]::IsNullOrEmpty($backupVar)) { continue }
-                $tryStmt = Get-EnclosingTryWithFinally -Node $replace
-                if ($null -eq $tryStmt) { continue }
                 $scope = Get-EnclosingFunctionOrRoot -Node $replace -RootAst $Ast
-                $successFlags = @(Get-ReplaceValidSuccessFlag -ReplaceNode $replace -TryStatement $tryStmt -ScopeAst $scope)
-                foreach ($del in @(Get-FinallyBackupDeleteNode -FinallyBlock $tryStmt.Finally -BackupVar $backupVar)) {
-                    if (-not (Test-BackupDeleteGuardedByFlag -DeleteNode $del -FinallyBlock $tryStmt.Finally -SuccessFlags $successFlags)) {
-                        $violations.Add("${Path}:$($del.Extent.StartLineNumber) [M3f] File.Replace finally block deletes backup `$$backupVar without a positive post-replace success flag initialized false before replace.")
+                foreach ($tryStmt in @(Get-EnclosingTryWithFinally -Node $replace)) {
+                    $successFlags = @(Get-ReplaceValidSuccessFlag -ReplaceNode $replace -TryStatement $tryStmt -ScopeAst $scope)
+                    foreach ($del in @(Get-FinallyBackupDeleteNode -FinallyBlock $tryStmt.Finally -BackupVar $backupVar)) {
+                        if (-not (Test-BackupDeleteGuardedByFlag -DeleteNode $del -FinallyBlock $tryStmt.Finally -SuccessFlags $successFlags)) {
+                            $violations.Add("${Path}:$($del.Extent.StartLineNumber) [M3f] File.Replace finally block deletes backup `$$backupVar without a positive post-replace success flag initialized false before replace.")
+                        }
                     }
                 }
             }
@@ -1493,6 +2152,41 @@ if ($supported) {
 }
 '@
             @(Get-RuntimeSafetyViolation -Source $withProbe -Path 'BridgeWatcher/Private/New-BridgeConfiguration.ps1' -RequireLegacyJsonProbe $true) | Should -BeNullOrEmpty
+
+            $m3aFailCases = @(
+                @{
+                    Path = 'BridgeWatcher/Private/New-BridgeConfiguration.ps1'
+                    Legacy = $false
+                    Source = "`$jsonArgs = @{ InputObject = `$raw }`nif (`$preserveRoot) { `$jsonArgs.NoEnumerate = `$true }`nConvertFrom-Json @jsonArgs"
+                },
+                @{
+                    Path = 'BridgeWatcher/Private/New-BridgeConfiguration.ps1'
+                    Legacy = $false
+                    Source = "`$jsonArgs = @{ InputObject = `$raw; NoEnumerate = `$true }`nConvertFrom-Json @jsonArgs -NoEnumerate:`$false"
+                },
+                @{
+                    Path = 'BridgeWatcher/Private/Sample.ps1'
+                    Legacy = $true
+                    Source = "`$cmd = Get-Command -Name Write-Output`nif (`$cmd.Parameters.ContainsKey('NoEnumerate')) { ConvertFrom-Json -InputObject `$raw -NoEnumerate }"
+                },
+                @{
+                    Path = 'BridgeWatcher/Private/Sample.ps1'
+                    Legacy = $true
+                    Source = "`$supported = `$true`nif (`$supported) { `$supported = (Get-Command -Name ConvertFrom-Json).Parameters.ContainsKey('NoEnumerate'); ConvertFrom-Json -InputObject `$raw -NoEnumerate }"
+                }
+            )
+            foreach ($case in $m3aFailCases) {
+                @(Get-RuntimeSafetyViolation -Source $case.Source -Path $case.Path -RequireLegacyJsonProbe $case.Legacy) | Should -Match -RegularExpression '\[M3a\]'
+            }
+
+            $validSplat = @'
+$jsonArgs = @{ InputObject = $raw }
+if ((Get-Command -Name ConvertFrom-Json).Parameters.ContainsKey('NoEnumerate')) {
+    $jsonArgs['NoEnumerate'] = $true
+}
+ConvertFrom-Json @jsonArgs
+'@
+            @(Get-RuntimeSafetyViolation -Source $validSplat -Path 'BridgeWatcher/Private/New-BridgeConfiguration.ps1' -RequireLegacyJsonProbe $true) | Should -BeNullOrEmpty
         }
 
         It -Name 'Detects M3b unsafe Get-Command array property access including -First 1 -Last 1 and array slices while accepting -First 1 and scalar [0]' -Test {
@@ -1516,6 +2210,16 @@ if ($supported) {
 
             $safeIndex = '$bin = (Get-Command Get-*,Set-*)[0].Source'
             @(Get-RuntimeSafetyViolation -Source $safeIndex -Path 'scripts/Sample.ps1') | Should -BeNullOrEmpty
+
+            $m3bExtraFail = @(
+                '$bin = (Get-Command Get-*,Set-* | Select-Object -First 1 -Las 1).Source',
+                '$bin = (Get-Command Get-*,Set-* | Select-Object -First 1 -Ind 0).Source',
+                '$bin = (Get-Command Get-*,Set-* | Select-Object -First 1 -In 0).Source',
+                '$bin = @((Get-Command Get-*,Set-* | Select-Object -First 1); Get-Command Get-*,Set-*).Source'
+            )
+            foreach ($src in $m3bExtraFail) {
+                @(Get-RuntimeSafetyViolation -Source $src -Path 'scripts/Sample.ps1') | Should -Match -RegularExpression '\[M3b\]'
+            }
         }
 
         It -Name 'Detects M3c piped Write-Error without -ErrorRecord and accepts explicit -ErrorRecord' -Test {
@@ -1558,8 +2262,18 @@ Invoke-WebRequest @req
 $req2 = @{ Uri = $url }
 $req2.MaximumRedirection = 0
 Invoke-WebRequest @req2
+$req3 = @{ Uri = $url }
+$req3 += @{ MaximumRedirection = 0 }
+Invoke-WebRequest @req3
 '@
             @(Get-RuntimeSafetyViolation -Source $safeSplat -Path 'BridgeWatcher/Private/Sample.ps1' -IncludeHttpRedirectCheck $true) | Should -BeNullOrEmpty
+
+            $failedMerge = @'
+$req = @{ Uri = $url; MaximumRedirection = 5 }
+$req += @{ MaximumRedirection = 0 }
+Invoke-WebRequest @req
+'@
+            @(Get-RuntimeSafetyViolation -Source $failedMerge -Path 'BridgeWatcher/Private/Sample.ps1' -IncludeHttpRedirectCheck $true) | Should -Match -RegularExpression '\[M3d\]'
         }
 
         It -Name 'Detects M3e Mutex WaitOne on arbitrary variable names, sibling catch clauses, and deferred script blocks while accepting direct try-body WaitOne' -Test {
@@ -1601,6 +2315,29 @@ try {
 }
 '@
             @(Get-RuntimeSafetyViolation -Source $safe -Path 'BridgeWatcher/Private/Sample.ps1') | Should -BeNullOrEmpty
+
+            $m3eExtraFail = @(
+                "param([System.Threading.Mutex]`$m)`n`$locked = `$m.WaitOne(5000)",
+                "`$m = [System.Threading.Mutex]::new(`$false, 'Global\bw')`ntry { try { `$m.WaitOne(5000) } catch {} } catch [System.Threading.AbandonedMutexException] { `$locked = `$true }",
+                "`$m = [System.Threading.Mutex]::new(`$false, 'Global\bw')`ntry { try { `$m.WaitOne(5000) } catch [System.Exception] {} } catch [System.Threading.AbandonedMutexException] { `$locked = `$true }"
+            )
+            foreach ($src in $m3eExtraFail) {
+                @(Get-RuntimeSafetyViolation -Source $src -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M3e\]'
+            }
+
+            $outerAfterUnrelatedInner = @'
+$m = [System.Threading.Mutex]::new($false, 'Global\bw')
+try {
+    try {
+        $locked = $m.WaitOne(5000)
+    } catch [System.IO.IOException] {
+        $locked = $false
+    }
+} catch [System.Threading.AbandonedMutexException] {
+    $locked = $true
+}
+'@
+            @(Get-RuntimeSafetyViolation -Source $outerAfterUnrelatedInner -Path 'BridgeWatcher/Private/Sample.ps1') | Should -BeNullOrEmpty
         }
 
         It -Name 'Detects M3f constant-true, negated, pre-true, or unguarded Invoke-BridgeFileReplace backup deletions and accepts valid positive post-replace success flags' -Test {
@@ -1666,6 +2403,16 @@ try {
 }
 '@
             @(Get-RuntimeSafetyViolation -Source $safe -Path 'BridgeWatcher/Private/Sample.ps1') | Should -BeNullOrEmpty
+
+            $m3fExtraFail = @(
+                "`$replaced = `$false`ntry { [System.IO.File]::Replace(`$tmp, `$dest, `$backup, `$true); `$replaced = `$true } finally { `$replaced = `$true; if (`$replaced -and (Test-Path -LiteralPath `$backup)) { Remove-Item -LiteralPath `$backup -Force } }",
+                "try { [System.IO.File]::Replace(`$tmp, `$dest, `$backup, `$true) } finally { Remove-Item -LiteralPath `${backup} -Force }",
+                "try { [System.IO.File]::Replace(`$tmp, `$dest, `$backup, `$true) } finally { [System.IO.File]::Delete(`${backup}) }",
+                "try { try { [System.IO.File]::Replace(`$tmp, `$dest, `$backup, `$true) } catch { throw } } finally { Remove-Item -LiteralPath `$backup -Force }"
+            )
+            foreach ($src in $m3fExtraFail) {
+                @(Get-RuntimeSafetyViolation -Source $src -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M3f\]'
+            }
         }
     }
 }

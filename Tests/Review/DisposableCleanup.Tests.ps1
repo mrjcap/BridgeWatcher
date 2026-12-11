@@ -94,10 +94,54 @@ function global:Test-FinallyDisposesVariable($finallyBlock, $varName) {
 
 <#
 .SYNOPSIS
+    Tests whether an AST node marks a function or scriptblock scope boundary for local cleanup traversal.
+
+.DESCRIPTION
+Returns true for FunctionDefinitionAst, ScriptBlockAst, and ScriptBlockExpressionAst nodes so local finally-block searches never cross into an outer function or scriptblock.
+
+.PARAMETER node
+The AST node to inspect.
+#>
+function global:Test-IsCleanupScopeBoundary($node) {
+    return ($node -is [System.Management.Automation.Language.FunctionDefinitionAst]) -or
+        ($node -is [System.Management.Automation.Language.ScriptBlockAst]) -or
+        ($node -is [System.Management.Automation.Language.ScriptBlockExpressionAst])
+}
+
+<#
+.SYNOPSIS
+    Tests whether a TryStatementAst's body or catch clauses enclose node.
+
+.DESCRIPTION
+Returns true when node lies inside the try body or any of its catch clause bodies, while excluding acquisitions inside the try statement's own finally block.
+
+.PARAMETER tryAst
+The enclosing TryStatementAst to inspect.
+
+.PARAMETER node
+The acquisition AST node being checked.
+#>
+function global:Test-TryProtectsNode($tryAst, $node) {
+    $blocks = [System.Collections.Generic.List[System.Management.Automation.Language.StatementBlockAst]]::new()
+    if ($null -ne $tryAst.Body) { $blocks.Add($tryAst.Body) }
+    foreach ($catchClause in $tryAst.CatchClauses) {
+        if ($null -ne $catchClause.Body) { $blocks.Add($catchClause.Body) }
+    }
+    foreach ($block in $blocks) {
+        if (($block.Extent.StartOffset -le $node.Extent.StartOffset) -and
+            ($node.Extent.EndOffset -le $block.Extent.EndOffset)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+<#
+.SYNOPSIS
     Asserts a local variable is disposed in a finally block.
 
 .DESCRIPTION
-Searches enclosing TryStatementAst bodies containing node for a Finally block that disposes varName.
+Searches enclosing TryStatementAst bodies and catch clauses within the owning function or scriptblock boundary for a Finally block that disposes varName.
 
 .PARAMETER varName
 The name of the variable being checked.
@@ -109,20 +153,17 @@ function global:Assert-LocalVariableIsDisposed($varName, $node) {
     $parent = $node.Parent
     $sawTry = $false
     $sawFinally = $false
-    while ($parent) {
-        $isEnclosingTry = ($parent -is [System.Management.Automation.Language.TryStatementAst]) -and
-            ($parent.Body.Extent.StartOffset -le $node.Extent.StartOffset) -and
-            ($node.Extent.EndOffset -le $parent.Body.Extent.EndOffset)
-        if ($isEnclosingTry) {
-            $sawTry = $true
-            if ($null -ne $parent.Finally) {
-                $sawFinally = $true
-                if (Test-FinallyDisposesVariable -finallyBlock $parent.Finally -varName $varName) {
-                    return
-                }
-            }
-        }
+    while ($null -ne $parent -and -not (Test-IsCleanupScopeBoundary -node $parent)) {
+        $current = $parent
         $parent = $parent.Parent
+        if ($current -isnot [System.Management.Automation.Language.TryStatementAst]) { continue }
+        if (-not (Test-TryProtectsNode -tryAst $current -node $node)) { continue }
+        $sawTry = $true
+        if ($null -eq $current.Finally) { continue }
+        $sawFinally = $true
+        if (Test-FinallyDisposesVariable -finallyBlock $current.Finally -varName $varName) {
+            return
+        }
     }
 
     if (-not $sawTry) {
@@ -166,10 +207,26 @@ function global:Assert-VariableIsDisposed($varName, $node, $file) {
 
 <#
 .SYNOPSIS
+Extracts a string value from a CommandElement AST node.
+
+.DESCRIPTION
+Returns the static Value property when present on an AST node, falling back to its text representation, or $null when absent.
+
+.PARAMETER arg
+The argument AST node to read.
+#>
+function global:Get-AstTextValue($arg) {
+    if ($null -eq $arg) { return $null }
+    if ($arg.PSObject.Properties['Value'] -and $null -ne $arg.Value) { return $arg.Value }
+    return $arg.ToString()
+}
+
+<#
+.SYNOPSIS
 Extracts the type name argument from a New-Object CommandAst.
 
 .DESCRIPTION
-Reads an explicit -TypeName argument or the first positional argument from New-Object.
+Reads an explicit -TypeName argument (inline or following element) or the first positional argument from New-Object.
 
 .PARAMETER node
 The New-Object CommandAst to inspect.
@@ -177,17 +234,12 @@ The New-Object CommandAst to inspect.
 function global:Get-NewObjectTypeName($node) {
     for ($i = 1; $i -lt $node.CommandElements.Count; $i++) {
         $el = $node.CommandElements[$i]
-        if ($el -is [System.Management.Automation.Language.CommandParameterAst] -and
-            $el.ParameterName -eq 'TypeName' -and ($i + 1) -lt $node.CommandElements.Count) {
-            return $node.CommandElements[$i + 1].Value
-        }
+        if ($el -isnot [System.Management.Automation.Language.CommandParameterAst] -or $el.ParameterName -ne 'TypeName') { continue }
+        $arg = if ($null -ne $el.Argument) { $el.Argument } elseif (($i + 1) -lt $node.CommandElements.Count) { $node.CommandElements[$i + 1] } else { $null }
+        return (Get-AstTextValue -arg $arg)
     }
-    if ($node.CommandElements.Count -gt 1) {
-        $firstArg = $node.CommandElements[1]
-        if ($firstArg -isnot [System.Management.Automation.Language.CommandParameterAst]) {
-            if ($null -ne $firstArg.Value) { return $firstArg.Value }
-            return $firstArg.ToString()
-        }
+    if ($node.CommandElements.Count -gt 1 -and $node.CommandElements[1] -isnot [System.Management.Automation.Language.CommandParameterAst]) {
+        return (Get-AstTextValue -arg $node.CommandElements[1])
     }
     return $null
 }
@@ -307,6 +359,37 @@ function Test-LockCallerLeak {
 function Test-ResponseCallLeak {
     $resp = $req.GetResponse()
 }
+'@,
+                @'
+function Test-OuterFinallyDoesNotCoverInnerFunction {
+    $resp = $null
+    try {
+        function Invoke-InnerLeak {
+            try {
+                $resp = $req.GetResponse()
+            } finally {
+            }
+        }
+        Invoke-InnerLeak
+    } finally {
+        if ($null -ne $resp) { $resp.Dispose() }
+    }
+}
+'@,
+                @'
+function Test-FinallyOwnAcquisitionLeak {
+    try {
+        $null = 1
+    } finally {
+        $resp = $req.GetResponse()
+        $resp.Dispose()
+    }
+}
+'@,
+                @'
+function Test-InlineTypeNameLeak {
+    $m = New-Object -TypeName:System.Threading.Mutex
+}
 '@
             )
             foreach ($sample in $samples) {
@@ -315,8 +398,9 @@ function Test-ResponseCallLeak {
             }
         }
 
-        It -Name "Accepts properly disposed Mutex, FileStream, GetResponse(), Wait-BridgePathLock callers, and plain GetResponse property reads" -Test {
-            $valid = @'
+        It -Name "Accepts properly disposed Mutex, FileStream, GetResponse(), catch acquisitions, Wait-BridgePathLock callers, and plain GetResponse property reads" -Test {
+            $validSamples = @(
+                @'
 function Test-ProperCleanup {
     $m = $null
     $fs = $null
@@ -335,9 +419,24 @@ function Test-ProperCleanup {
         if ($null -ne $m) { $m.Dispose() }
     }
 }
+'@,
+                @'
+function Test-CatchAcquisitionCleanup {
+    $resp = $null
+    try {
+        throw 'retry'
+    } catch {
+        $resp = $req.GetResponse()
+    } finally {
+        if ($null -ne $resp) { $resp.Dispose() }
+    }
+}
 '@
-            $ast = [System.Management.Automation.Language.Parser]::ParseInput($valid, [ref]$null, [ref]$null)
-            { Invoke-DisposableCleanupAudit -ast $ast -file $null } | Should -Not -Throw
+            )
+            foreach ($valid in $validSamples) {
+                $ast = [System.Management.Automation.Language.Parser]::ParseInput($valid, [ref]$null, [ref]$null)
+                { Invoke-DisposableCleanupAudit -ast $ast -file $null } | Should -Not -Throw
+            }
         }
     }
 }
