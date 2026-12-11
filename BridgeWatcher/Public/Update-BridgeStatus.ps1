@@ -419,12 +419,14 @@ function Save-BridgePendingSnapshot {
         $script:PendingCheckpointBySnapshot.Clear()
     }
     $copied = @($CheckpointState | ForEach-Object -Process { $_.PSObject.Copy() })
-    $script:PendingCheckpointBySnapshot[$key] = @{
-        Stamp = $stamp
-        Data  = $copied
-    }
     $journalPath = Get-BridgePendingCheckpointPath -ResolvedSnapshot $key -Configuration $Configuration
     Write-BridgePendingCheckpointFile -JournalPath $journalPath -Stamp $stamp -CheckpointState $copied
+    $journalStamp = Get-BridgeSnapshotFileStamp -Path $journalPath
+    $script:PendingCheckpointBySnapshot[$key] = @{
+        Stamp        = $stamp
+        JournalStamp = $journalStamp
+        Data         = $copied
+    }
 }
 
 <#
@@ -458,7 +460,7 @@ function Clear-BridgePendingSnapshot {
 Loads the previous bridge state from an intact pending checkpoint (memory or durable journal) or the on-disk snapshot file.
 
 .DESCRIPTION
-Returns copied records from the in-memory pending checkpoint or durable journal file when the snapshot file on disk is unchanged since the failed write; stale local memory entries are evicted without deleting a newer shared journal before Read-BridgePendingCheckpointFile validates the journal against CurrentStamp.
+Returns copied records from the in-memory pending checkpoint when both the primary snapshot file and shared journal file are unchanged since the failed write; otherwise evicts the local memory entry and lets Read-BridgePendingCheckpointFile validate and load any newer shared journal against CurrentStamp.
 
 .PARAMETER OutputFile
 The caller-supplied snapshot path passed to Test-Path and Get-BridgePreviousStatus.
@@ -480,9 +482,10 @@ function Resolve-BridgePreviousSnapshot {
     $key = [System.IO.Path]::GetFullPath($ResolvedSnapshot)
     $journalPath = Get-BridgePendingCheckpointPath -ResolvedSnapshot $key -Configuration $Configuration
     $currentStamp = Get-BridgeSnapshotFileStamp -Path $key
+    $currentJournalStamp = Get-BridgeSnapshotFileStamp -Path $journalPath
     $pending = $null
     if ($script:PendingCheckpointBySnapshot.TryGetValue($key, [ref]$pending)) {
-        if ($currentStamp -eq $pending.Stamp) {
+        if ($currentStamp -eq $pending.Stamp -and $currentJournalStamp -eq $pending.JournalStamp) {
             return @($pending.Data | ForEach-Object -Process { $_.PSObject.Copy() })
         }
         $null = $script:PendingCheckpointBySnapshot.Remove($key)
@@ -491,8 +494,9 @@ function Resolve-BridgePreviousSnapshot {
     if ($null -ne $durable) {
         $copied = @($durable | ForEach-Object -Process { $_.PSObject.Copy() })
         $script:PendingCheckpointBySnapshot[$key] = @{
-            Stamp = $currentStamp
-            Data  = $copied
+            Stamp        = $currentStamp
+            JournalStamp = $currentJournalStamp
+            Data         = $copied
         }
         return @($copied | ForEach-Object -Process { $_.PSObject.Copy() })
     }

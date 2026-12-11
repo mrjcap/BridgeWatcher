@@ -234,19 +234,19 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
             $lower = Join-Path -Path $Dir -ChildPath 'case-checkpoint.json'
             $upper = Join-Path -Path $Dir -ChildPath 'Case-checkpoint.json'
             try {
-                Save-BridgePendingSnapshot -ResolvedSnapshot $lower -CheckpointState @([pscustomobject]@{ GefyraName = 'Lower' })
+                Save-BridgePendingSnapshot -ResolvedSnapshot $lower -CheckpointState @([pscustomobject]@{ GefyraName = 'Lower'; GefyraStatus = $Cfg.Statuses.Open }) -Configuration $Cfg
                 @(Resolve-BridgePreviousSnapshot -OutputFile $upper -ResolvedSnapshot $upper -Configuration $Cfg).Count | Should -Be -ExpectedValue 0
 
-                Save-BridgePendingSnapshot -ResolvedSnapshot $upper -CheckpointState @([pscustomobject]@{ GefyraName = 'Upper' })
+                Save-BridgePendingSnapshot -ResolvedSnapshot $upper -CheckpointState @([pscustomobject]@{ GefyraName = 'Upper'; GefyraStatus = $Cfg.Statuses.Open }) -Configuration $Cfg
                 (Resolve-BridgePreviousSnapshot -OutputFile $lower -ResolvedSnapshot $lower -Configuration $Cfg).GefyraName | Should -Be -ExpectedValue 'Lower'
                 (Resolve-BridgePreviousSnapshot -OutputFile $upper -ResolvedSnapshot $upper -Configuration $Cfg).GefyraName | Should -Be -ExpectedValue 'Upper'
 
-                Clear-BridgePendingSnapshot -ResolvedSnapshot $upper
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $upper -Configuration $Cfg
                 @(Resolve-BridgePreviousSnapshot -OutputFile $upper -ResolvedSnapshot $upper -Configuration $Cfg).Count | Should -Be -ExpectedValue 0
                 (Resolve-BridgePreviousSnapshot -OutputFile $lower -ResolvedSnapshot $lower -Configuration $Cfg).GefyraName | Should -Be -ExpectedValue 'Lower'
             } finally {
-                Clear-BridgePendingSnapshot -ResolvedSnapshot $lower
-                Clear-BridgePendingSnapshot -ResolvedSnapshot $upper
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $lower -Configuration $Cfg
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $upper -Configuration $Cfg
             }
         }
     }
@@ -344,16 +344,29 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
         }
     }
 
-    It -Name 'Preserves a newer shared journal written by another process when local memory cache is stale' -Test {
+    It -Name 'Reloads a newer shared journal when primary or journal stamp changes and preserves memory-only fallback on journal write failure' -Test {
         InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $TestDrive; Cfg = $script:Config } -ScriptBlock {
             $snap = Join-Path -Path $Dir -ChildPath 'shared-journal-test.json'
             $journal = Get-BridgePendingCheckpointPath -ResolvedSnapshot $snap -Configuration $Cfg
             try {
                 $recS0 = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = $Cfg.Statuses.ClosedForMaintenance; ImageHash = $null }
+                $recCount1 = [pscustomobject]@{
+                    GefyraName   = 'Ποσειδωνία'
+                    GefyraStatus = $Cfg.Statuses.ClosedWithSchedule
+                    ImageHash    = 'h1'
+                    Observation  = [pscustomobject]@{ Status = $Cfg.Statuses.Open; ReopeningConfirmed = $false; ConsecutiveOpenCount = 1 }
+                }
                 $recS1 = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = $Cfg.Statuses.Open; ImageHash = $null }
                 Set-Content -LiteralPath $snap -Value (ConvertTo-Json -InputObject @($recS0) -Compress) -Encoding utf8BOM
-                Save-BridgePendingSnapshot -ResolvedSnapshot $snap -CheckpointState @($recS0) -Configuration $Cfg
+                $stampS0 = Get-BridgeSnapshotFileStamp -Path $snap
+                Save-BridgePendingSnapshot -ResolvedSnapshot $snap -CheckpointState @($recCount1) -Configuration $Cfg
 
+                Write-BridgePendingCheckpointFile -JournalPath $journal -Stamp $stampS0 -CheckpointState @($recS1)
+                $reloadedSamePrimary = @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg)
+                $reloadedSamePrimary.Count | Should -Be -ExpectedValue 1
+                $reloadedSamePrimary[0].GefyraStatus | Should -BeExactly -ExpectedValue $Cfg.Statuses.Open
+
+                Save-BridgePendingSnapshot -ResolvedSnapshot $snap -CheckpointState @($recS0) -Configuration $Cfg
                 Set-Content -LiteralPath $snap -Value (ConvertTo-Json -InputObject @($recS0) -Depth 5) -Encoding utf8BOM
                 $stampS1 = Get-BridgeSnapshotFileStamp -Path $snap
                 Write-BridgePendingCheckpointFile -JournalPath $journal -Stamp $stampS1 -CheckpointState @($recS1)
@@ -362,6 +375,14 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
                 $resolved.Count | Should -Be -ExpectedValue 1
                 $resolved[0].GefyraStatus | Should -BeExactly -ExpectedValue $Cfg.Statuses.Open
                 Test-Path -LiteralPath $journal | Should -BeTrue
+
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $snap -Configuration $Cfg
+                Mock -CommandName Write-BridgePendingCheckpointFile -MockWith {}
+                Save-BridgePendingSnapshot -ResolvedSnapshot $snap -CheckpointState @($recS1) -Configuration $Cfg
+                Test-Path -LiteralPath $journal | Should -BeFalse
+                $memFallback = @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg)
+                $memFallback.Count | Should -Be -ExpectedValue 1
+                $memFallback[0].GefyraStatus | Should -BeExactly -ExpectedValue $Cfg.Statuses.Open
             } finally {
                 Clear-BridgePendingSnapshot -ResolvedSnapshot $snap -Configuration $Cfg
             }
