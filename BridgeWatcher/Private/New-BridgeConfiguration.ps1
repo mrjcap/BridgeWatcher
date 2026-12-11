@@ -3,7 +3,7 @@
 Validates numeric bounds and required string settings on configuration defaults loaded from overrides.
 
 .DESCRIPTION
-Ensures IntervalSeconds, MaxIterations, MaxConsecutiveFailures, HttpRequestTimeout, MaxWaitTimeMinutes, JsonDepth, and LogDirectory remain valid after merging external configuration overrides.
+Ensures IntervalSeconds, MaxIterations, MaxConsecutiveFailures, HttpRequestTimeout, MaxWaitTimeMinutes, JsonDepth, ScheduledReopenConfirmPolls, UnreadableScheduleReopenPolls, and LogDirectory remain valid after merging external configuration overrides.
 
 .PARAMETER Defaults
 The Defaults sub-object from the BridgeWatcher configuration.
@@ -17,12 +17,14 @@ function Assert-BridgeConfigurationDefault {
     )
 
     $defaultBounds = @{
-        IntervalSeconds        = @(1, 3600)
-        MaxIterations          = @(0, 1000)
-        MaxConsecutiveFailures = @(1, 1440)
-        HttpRequestTimeout     = @(1, 3600)
-        MaxWaitTimeMinutes     = @(1, 120)
-        JsonDepth              = @(2, 20)
+        IntervalSeconds               = @(1, 3600)
+        MaxIterations                 = @(0, 1000)
+        MaxConsecutiveFailures        = @(1, 1440)
+        HttpRequestTimeout            = @(1, 3600)
+        MaxWaitTimeMinutes            = @(1, 120)
+        JsonDepth                     = @(2, 20)
+        ScheduledReopenConfirmPolls   = @(1, 20)
+        UnreadableScheduleReopenPolls = @(1, 20)
     }
     foreach ($boundName in $defaultBounds.Keys) {
         $bound = $defaultBounds[$boundName]
@@ -36,12 +38,14 @@ function Assert-BridgeConfigurationDefault {
             )
         }
     }
-    $logDir = $Defaults.LogDirectory
-    if ($logDir -isnot [string] -or [string]::IsNullOrWhiteSpace($logDir)) {
-        throw [System.ArgumentException]::new(
-            'Configuration Defaults.LogDirectory must be a non-empty string.',
-            'LogDirectory'
-        )
+    foreach ($dirName in @('LogDirectory', 'PendingCheckpointDirectory')) {
+        $dirVal = $Defaults.$dirName
+        if ($dirVal -isnot [string] -or [string]::IsNullOrWhiteSpace($dirVal)) {
+            throw [System.ArgumentException]::new(
+                "Configuration Defaults.$dirName must be a non-empty string.",
+                $dirName
+            )
+        }
     }
     Assert-BridgeConfigurationTimezoneId -TimezoneIds $Defaults.TimezoneIds
 }
@@ -288,6 +292,15 @@ function New-BridgeConfiguration {
         ForEach-Object -Process { $_.Trim() } |
         Select-Object -First 1
 
+    $testDrivePending = if (Test-Path -Path 'TestDrive:\') { 'TestDrive:\pending-checkpoints' } else { '' }
+    $localAppData = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)
+    $userPendingBase = @($localAppData, $LogDirectory) | Where-Object -FilterScript { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+    $defaultPendingDir = Join-Path -Path (Join-Path -Path $userPendingBase -ChildPath 'BridgeWatcher') -ChildPath 'pending-checkpoints'
+    $pendingCheckpointDir = @($Env:BRIDGEWATCHER_PENDING_DIR, $testDrivePending, $defaultPendingDir) |
+        Where-Object -FilterScript { -not [string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object -Process { $_.Trim() } |
+        Select-Object -First 1
+
     $sourceUrl = @($BaseUrl, 'https://www.topvision.gr/dioriga') | Where-Object -FilterScript { $_ } | Select-Object -First 1
     $ocrUrl = @($OCRApiUrl, 'https://vision.googleapis.com/v1/images:annotate') | Where-Object -FilterScript { $_ } | Select-Object -First 1
     $poUrl = @($PushoverApiUrl, 'https://api.pushover.net/1/messages.json') | Where-Object -FilterScript { $_ } | Select-Object -First 1
@@ -300,14 +313,17 @@ function New-BridgeConfiguration {
             PushoverApi = $poUrl
         }
         Defaults                  = [PSCustomObject]@{
-            IntervalSeconds        = $DefaultIntervalSeconds
-            MaxIterations          = $DefaultMaxIterations
-            MaxConsecutiveFailures = $MaxConsecutiveFailures
-            JsonDepth              = 5
-            MaxWaitTimeMinutes     = 12
-            HttpRequestTimeout     = 60
-            LogDirectory           = $LogDirectory
-            TimezoneIds            = @('GTB Standard Time', 'Europe/Athens')
+            IntervalSeconds               = $DefaultIntervalSeconds
+            MaxIterations                 = $DefaultMaxIterations
+            MaxConsecutiveFailures        = $MaxConsecutiveFailures
+            JsonDepth                     = 5
+            MaxWaitTimeMinutes            = 12
+            HttpRequestTimeout            = 60
+            ScheduledReopenConfirmPolls   = 2
+            UnreadableScheduleReopenPolls = 3
+            LogDirectory                  = $LogDirectory
+            PendingCheckpointDirectory    = $pendingCheckpointDir
+            TimezoneIds                   = @('GTB Standard Time', 'Europe/Athens')
         }
         Statuses                  = [PSCustomObject]@{
             Open                 = 'Ανοιχτή'

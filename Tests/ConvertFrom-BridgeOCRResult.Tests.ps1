@@ -368,6 +368,8 @@ Describe -Name 'ConvertFrom-BridgeOCRResult - Καταγραφή σφάλματ�
             GefyraStatus = $script:Config.Statuses.Open
             ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?2'
         }
+        Test-BridgeScheduledOpening -PreviousBridge $prevBridge -CurrentBridge $currBridge -Configuration $script:Config | Should -BeFalse
+        $prevBridge | Add-Member -NotePropertyName Observation -NotePropertyValue ([PSCustomObject]@{ Status = $script:Config.Statuses.Open; ReopeningConfirmed = $false; ConsecutiveOpenCount = 1 }) -Force
         Test-BridgeScheduledOpening -PreviousBridge $prevBridge -CurrentBridge $currBridge -Configuration $script:Config | Should -BeTrue
     }
 
@@ -400,6 +402,8 @@ Describe -Name 'ConvertFrom-BridgeOCRResult - Καταγραφή σφάλματ�
             GefyraStatus = $script:Config.Statuses.Open
             ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?2'
         }
+        Test-BridgeScheduledOpening -PreviousBridge $prevBridge -CurrentBridge $currBridge -Configuration $script:Config | Should -BeFalse
+        $prevBridge | Add-Member -NotePropertyName Observation -NotePropertyValue ([PSCustomObject]@{ Status = $script:Config.Statuses.Open; ReopeningConfirmed = $false; ConsecutiveOpenCount = 1 }) -Force
         Test-BridgeScheduledOpening -PreviousBridge $prevBridge -CurrentBridge $currBridge -Configuration $script:Config | Should -BeTrue
     }
 
