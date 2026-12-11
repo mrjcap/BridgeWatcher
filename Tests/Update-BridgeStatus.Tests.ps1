@@ -287,9 +287,9 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
             (Get-BridgePreviousStatus -InputFile $params.OutputFile -Configuration $script:Config).GefyraStatus | Should -BeExactly -ExpectedValue $script:Config.Statuses.Open
         }
 
-        It -Name 'Avoids replaying a delivered schedule in the same process after checkpoint failure and replays only after a process restart: <Case>' -ForEach @(
+        It -Name 'Avoids replaying a delivered schedule after checkpoint failure across both same-process recovery and process restart: <Case>' -ForEach @(
             @{ Case = 'same-process-recovery'; FailCheckpoint = $true; SimulateRestart = $false; FirstHash = 'A'; TotalSends = 1 }
-            @{ Case = 'restart-after-failed-checkpoint'; FailCheckpoint = $true; SimulateRestart = $true; FirstHash = 'A'; TotalSends = 2 }
+            @{ Case = 'restart-after-failed-checkpoint'; FailCheckpoint = $true; SimulateRestart = $true; FirstHash = 'A'; TotalSends = 1 }
             @{ Case = 'saved'; FailCheckpoint = $false; SimulateRestart = $false; FirstHash = 'B'; TotalSends = 1 }
         ) -Test {
             $snapshot = Join-Path -Path $TestDrive -ChildPath "schedule-$Case.json"

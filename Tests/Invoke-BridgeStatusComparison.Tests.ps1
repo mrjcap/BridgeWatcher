@@ -123,10 +123,9 @@ Describe -Name 'Invoke-BridgeStatusComparison - Ειδοποιήσεις' -Fixtu
 
         Mock -CommandName Send-BridgePushover -MockWith { }
 
-        $timestamp = Get-Date
-
         Mock -CommandName Get-Date -MockWith { [datetime]::new(2030, 1, 15, 10, 1, 0, [DateTimeKind]::Utc) }
-        $previous = @{ GefyraName = 'Ισθμία'; GefyraStatus = 'Κλειστή με πρόγραμμα'; To = '15/01/2030 12:00'; ImageUrl = 'image-bridge-open-with-schedule-isthmia.php?1' }
+        $timestamp = Get-Date
+        $previous = @{ GefyraName = 'Ισθμία'; GefyraStatus = 'Κλειστή με πρόγραμμα'; To = '15/01/2030 12:00'; ImageUrl = 'image-bridge-open-with-schedule-isthmia.php?1'; Observation = @{ Status = 'Ανοιχτή'; ReopeningConfirmed = $false; ConsecutiveOpenCount = 1 } }
 
         $current = @{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή'; timestamp = $timestamp; ImageUrl = 'image-bridge-open-no-schedule.php?2' }
 
@@ -425,7 +424,7 @@ Describe -Name 'Invoke-BridgeStatusComparison - Ειδοποιήσεις' -Fixtu
 
             @{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή' }
 
-            @{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Κλειστή με πρόγραμμα'; To = '15/01/2030 12:00'; ImageUrl = 'image-bridge-open-with-schedule-posidonia.php?1' }
+            @{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Κλειστή με πρόγραμμα'; To = '15/01/2030 12:00'; ImageUrl = 'image-bridge-open-with-schedule-posidonia.php?1'; Observation = @{ Status = 'Ανοιχτή'; ReopeningConfirmed = $false; ConsecutiveOpenCount = 1 } }
 
         )
 
@@ -772,7 +771,7 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
         It -Name 'πρέπει να στείλει ειδοποίηση τύπου Opened' -Test {
 
             Mock -CommandName Get-Date -MockWith { [datetime]::new(2030, 1, 15, 10, 1, 0, [DateTimeKind]::Utc) }
-            $prev = @{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Κλειστή με πρόγραμμα'; To = '15/01/2030 12:00'; ImageUrl = 'image-bridge-open-with-schedule-posidonia.php?1'; ScheduleState = 'Active' }
+            $prev = @{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Κλειστή με πρόγραμμα'; To = '15/01/2030 12:00'; ImageUrl = 'image-bridge-open-with-schedule-posidonia.php?1'; ScheduleState = 'Active'; Observation = @{ Status = 'Ανοιχτή'; ReopeningConfirmed = $false; ConsecutiveOpenCount = 1 } }
 
             $curr = @{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Ανοιχτή'; ImageUrl = 'image-bridge-open-no-schedule.php?2' }
 
@@ -1059,7 +1058,7 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
         $events[0].Type | Should -Be -ExpectedValue 'Closed'
     }
 
-    It -Name 'Does not carry a legacy wildcard fallback marker onto a hashed schedule update and preserves prior To (dictionary: <AsDictionary>)' -TestCases @(
+    It -Name 'Does not carry a legacy wildcard fallback marker onto a hashed schedule update and stores prior To as lower-bound MinimumTo (dictionary: <AsDictionary>)' -TestCases @(
         @{ AsDictionary = $false }
         @{ AsDictionary = $true }
     ) -Test {
@@ -1086,7 +1085,33 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
         $events.Count | Should -Be -ExpectedValue 1
         $events[0].Type | Should -Be -ExpectedValue 'Closed'
         (Get-BridgeOptionalProperty -InputObject $curr -PropertyName 'FallbackNotifiedImageHash') | Should -BeNullOrEmpty
-        $curr.To | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
+        (Get-BridgeOptionalProperty -InputObject $curr -PropertyName 'To') | Should -BeNullOrEmpty
+        (Get-BridgeOptionalProperty -InputObject $curr -PropertyName 'MinimumTo') | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
+    }
+
+    It -Name 'Returns fallback values when Observation count or reopen poll threshold defaults are absent' -Test {
+        $bridgeWithoutCount = [PSCustomObject]@{
+            Observation = [PSCustomObject]@{
+                Status             = $script:Config.Statuses.Open
+                ReopeningConfirmed = $false
+            }
+        }
+        Get-BridgeOpenObservationCount -Bridge $bridgeWithoutCount -ExpectedStatus $script:Config.Statuses.Open | Should -Be -ExpectedValue 0
+        $minimalConfig = [PSCustomObject]@{ Defaults = [PSCustomObject]@{} }
+        Get-BridgeReopenConfirmPollCount -Configuration $minimalConfig -PropertyName 'ScheduledReopenConfirmPolls' -Fallback 2 | Should -Be -ExpectedValue 2
+    }
+
+    It -Name 'Resolves DateTimeOffset, DateTime, ISO string, and null reference timestamps in Get-BridgeReferenceUtcTime' -Test {
+        $dto = [datetimeoffset]::new(2030, 1, 15, 11, 59, 59, [timespan]::FromHours(2))
+        $dt = [datetime]::new(2030, 1, 15, 9, 59, 59, [DateTimeKind]::Utc)
+        (Get-BridgeReferenceUtcTime -ReferenceTimestamp $dto) | Should -Be -ExpectedValue $dt
+        (Get-BridgeReferenceUtcTime -ReferenceTimestamp $dt) | Should -Be -ExpectedValue $dt
+        (Get-BridgeReferenceUtcTime -ReferenceTimestamp '2030-01-15T09:59:59Z') | Should -Be -ExpectedValue $dt
+        (Get-BridgeReferenceUtcTime -ReferenceTimestamp $null).Kind | Should -Be -ExpectedValue ([DateTimeKind]::Utc)
+
+        $resBefore = Test-BridgeTimestampPassed -TimestampText '15/01/2030 12:00' -Configuration $script:Config -ReferenceTimestamp $dto
+        $resBefore.Valid | Should -BeTrue
+        $resBefore.Passed | Should -BeFalse
     }
 }
 }

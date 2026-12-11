@@ -23,6 +23,9 @@ Invoke-BridgeOCRGoogleCloud -ApiKey 'your-api-key' -ImageUri 'https://example.co
 
 .PARAMETER Configuration
 Η διαμόρφωση της BridgeWatcher που χρησιμοποιεί η συνάρτηση.
+
+.PARAMETER DownloadedImageHash
+Προαιρετική αναφορά που λαμβάνει το MD5 hash μόλις ολοκληρωθεί επιτυχώς η λήψη της εικόνας.
 #>
 function Invoke-BridgeOCRGoogleCloud {
     [CmdletBinding()]
@@ -36,11 +39,21 @@ function Invoke-BridgeOCRGoogleCloud {
                 } else {
                     throw 'The OCR image must have an absolute HTTPS URL without embedded credentials.'
                 }
-            })][string]$ImageUri
+            })][string]$ImageUri,
+        [Parameter()][ref]$DownloadedImageHash
     )
 
     try {
         [byte[]]$imageBytes = Get-BridgeCachedImageBytes -Url $ImageUri -TimeoutSec $Configuration.Defaults.HttpRequestTimeout
+        $md5 = [System.Security.Cryptography.MD5]::Create()
+        try {
+            $imageHash = [System.BitConverter]::ToString($md5.ComputeHash($imageBytes)) -replace '-'
+        } finally {
+            if ($null -ne $md5) { $md5.Dispose() }
+        }
+        if ($PSBoundParameters.ContainsKey('DownloadedImageHash')) {
+            $DownloadedImageHash.Value = $imageHash
+        }
         $base64Image = [System.Convert]::ToBase64String($imageBytes)
         $requestObject = @{
             requests = @(
@@ -58,8 +71,8 @@ function Invoke-BridgeOCRGoogleCloud {
         }
         $requestBody = $requestObject | ConvertTo-Json -Depth 5
         $invokeOCRRequestSplat = @{
-            ApiKey      = $ApiKey
-            RequestBody = $requestBody
+            ApiKey        = $ApiKey
+            RequestBody   = $requestBody
             Configuration = $Configuration
         }
         $apiResponse = Invoke-BridgeOCRRequest @invokeOCRRequestSplat
@@ -69,12 +82,6 @@ function Invoke-BridgeOCRGoogleCloud {
         }
         $result = ConvertFrom-BridgeOCRResult @convertFromOCRResultSplat
         if ($null -ne $result) {
-            $md5 = [System.Security.Cryptography.MD5]::Create()
-            try {
-                $imageHash = [System.BitConverter]::ToString($md5.ComputeHash($imageBytes)) -replace '-'
-            } finally {
-                if ($null -ne $md5) { $md5.Dispose() }
-            }
             if ($result -is [System.Collections.IDictionary]) {
                 $result['ImageHash'] = $imageHash
             } else {
