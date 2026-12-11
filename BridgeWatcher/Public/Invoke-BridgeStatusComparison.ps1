@@ -120,6 +120,39 @@ function Get-BridgeRawComparisonDiff {
 
 <#
     .SYNOPSIS
+    Carries the previous schedule lower bound into MinimumTo on an updated closure snapshot.
+
+    .DESCRIPTION
+    Preserves the prior verified To (or existing MinimumTo) in MinimumTo on CurrentBridge
+    so a failed-OCR update cannot lose the known lower bound without stamping stale To.
+
+    .PARAMETER PreviousBridge
+    The previous bridge state record.
+
+    .PARAMETER CurrentBridge
+    The current bridge state record to update with MinimumTo.
+    #>
+function Copy-BridgePreviousScheduleBound {
+    [CmdletBinding()]
+    param (
+        [Parameter()][object]$PreviousBridge,
+        [Parameter()][object]$CurrentBridge
+    )
+    $previousBound = Get-BridgeOptionalProperty -InputObject $PreviousBridge -PropertyName 'To'
+    if ([string]::IsNullOrEmpty([string]$previousBound)) {
+        $previousBound = Get-BridgeOptionalProperty -InputObject $PreviousBridge -PropertyName 'MinimumTo'
+    }
+    if (-not [string]::IsNullOrEmpty([string]$previousBound)) {
+        if ($CurrentBridge -is [System.Collections.IDictionary]) {
+            $CurrentBridge['MinimumTo'] = $previousBound
+        } else {
+            $CurrentBridge | Add-Member -MemberType NoteProperty -Name 'MinimumTo' -Value $previousBound -Force
+        }
+    }
+}
+
+<#
+    .SYNOPSIS
     Ελέγχει αν μια αλλαγή κατάστασης γέφυρας απαιτεί αποστολή ειδοποίησης.
 
     .DESCRIPTION
@@ -153,7 +186,7 @@ function Test-BridgeChangeIsActionable {
     }
     $prevBridge = $PreviousStateArray | Where-Object -FilterScript { $_.GefyraName -eq $Change.GefyraName } | Select-Object -First 1
     $currentBridge = $CurrentStateArray | Where-Object -FilterScript { $_.GefyraName -eq $Change.GefyraName } | Select-Object -First 1
-    $ocrProps = @('ScheduleState', 'From', 'To', 'ClosedFor', 'OpensIn', 'Note1', 'Note2', 'ImageHash', 'FallbackNotifiedImageHash')
+    $ocrProps = @('ScheduleState', 'From', 'To', 'MinimumTo', 'ClosedFor', 'OpensIn', 'Note1', 'Note2', 'ImageHash', 'FallbackNotifiedImageHash')
 
     if ($Change.SideIndicator -eq '==') {
         $logSplat.Message = "Καμία ουσιαστική αλλαγή στην $($Change.GefyraName)."
@@ -194,7 +227,7 @@ function Test-BridgeChangeIsActionable {
     if ($previousFallback -and $previousFallback -eq $currentImageHash) {
         Copy-BridgePreviousOcrProperty -PreviousBridge $prevBridge -CurrentBridge $currentBridge -PropertyNames 'FallbackNotifiedImageHash'
     }
-    Copy-BridgePreviousOcrProperty -PreviousBridge $prevBridge -CurrentBridge $currentBridge -PropertyNames 'To'
+    Copy-BridgePreviousScheduleBound -PreviousBridge $prevBridge -CurrentBridge $currentBridge
 
     $logSplat.Message = "Εντοπίστηκε ενημέρωση του προγράμματος κλεισίματος για την $($Change.GefyraName)."
     Write-BridgeLogSafe @logSplat -Configuration $Configuration -WarningPrefix 'Comparison schedule update log write failed'
@@ -203,37 +236,58 @@ function Test-BridgeChangeIsActionable {
 
 <#
     .SYNOPSIS
-    Checks whether a scheduled bridge closure has ended.
+    Checks whether the current bridge record represents a clean open webpage without any schedule image.
 
     .DESCRIPTION
-    Confirms that the schedule image was replaced by the open placeholder and
-    that the saved schedule's end time has passed in the bridge's time zone.
+    Verifies that the image path changed from the prior closure notice to image-bridge-open-no-schedule.php and that no stray schedule image remains in the same panel.
 
     .PARAMETER PreviousBridge
-    The saved bridge state that contains the closure schedule.
+    The saved bridge state for the scheduled closure.
 
     .PARAMETER CurrentBridge
-    The latest bridge state and image.
+    The latest bridge state from the current poll.
+#>
+function Test-BridgeCleanOpenPage {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][object]$PreviousBridge,
+        [Parameter(Mandatory)][object]$CurrentBridge
+    )
+    $previousPath = (Get-BridgeOptionalProperty -InputObject $PreviousBridge -PropertyName 'ImageUrl') -replace '[?#].*$', ''
+    $currentPath = (Get-BridgeOptionalProperty -InputObject $CurrentBridge -PropertyName 'ImageUrl') -replace '[?#].*$', ''
+    return [bool](
+        $previousPath -and
+        $currentPath -ne $previousPath -and
+        $currentPath -match '(?:^|/)image-bridge-open-no-schedule\.php$' -and
+        -not (Get-BridgeOptionalProperty -InputObject $CurrentBridge -PropertyName 'HasScheduleImage')
+    )
+}
+
+<#
+    .SYNOPSIS
+    Evaluates whether a strict dd/MM/yyyy HH:mm schedule timestamp is valid and in the past.
+
+    .DESCRIPTION
+    Parses TimestampText in the configured bridge time zones using the later UTC instant for ambiguous autumn DST times and rejecting invalid spring-forward gaps.
+
+    .PARAMETER TimestampText
+    The candidate schedule end timestamp string.
 
     .PARAMETER Configuration
     The configuration containing the bridge time zone IDs.
 #>
-function Test-BridgeScheduledOpening {
-    param($PreviousBridge, $CurrentBridge, $Configuration)
-
-    $previousPath = (Get-BridgeOptionalProperty -InputObject $PreviousBridge -PropertyName 'ImageUrl') -replace '[?#].*$', ''
-    $currentPath = (Get-BridgeOptionalProperty -InputObject $CurrentBridge -PropertyName 'ImageUrl') -replace '[?#].*$', ''
-    if (-not $previousPath -or $currentPath -eq $previousPath -or
-        $currentPath -notmatch '(?:^|/)image-bridge-open-no-schedule\.php$' -or
-        (Get-BridgeOptionalProperty -InputObject $CurrentBridge -PropertyName 'HasScheduleImage')) {
-        return $false
-    }
-
-    $savedTo = Get-BridgeOptionalProperty -InputObject $PreviousBridge -PropertyName 'To'
+function Test-BridgeTimestampPassed {
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param (
+        [Parameter()][AllowNull()][object]$TimestampText,
+        [Parameter(Mandatory)][PSCustomObject]$Configuration
+    )
     $end = [datetime]::MinValue
-    if ($savedTo -isnot [string] -or -not [datetime]::TryParseExact($savedTo, 'dd/MM/yyyy HH:mm',
+    if ($TimestampText -isnot [string] -or -not [datetime]::TryParseExact($TimestampText, 'dd/MM/yyyy HH:mm',
             [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$end)) {
-        return $false
+        return [PSCustomObject]@{ Valid = $false; Passed = $false }
     }
     $timezoneIds = $Configuration.Defaults.TimezoneIds
     if (-not $timezoneIds) { $timezoneIds = @('GTB Standard Time', 'Europe/Athens') }
@@ -245,7 +299,7 @@ function Test-BridgeScheduledOpening {
             continue
         }
         if ($zone.IsInvalidTime($end)) {
-            return $false
+            return [PSCustomObject]@{ Valid = $true; Passed = $false }
         }
         $endUtc = if ($zone.IsAmbiguousTime($end)) {
             $offset = $zone.GetAmbiguousTimeOffsets($end) | Sort-Object | Select-Object -First 1
@@ -253,9 +307,140 @@ function Test-BridgeScheduledOpening {
         } else {
             [TimeZoneInfo]::ConvertTimeToUtc($end, $zone)
         }
-        return ($endUtc -lt (Get-Date).ToUniversalTime())
+        return [PSCustomObject]@{ Valid = $true; Passed = ($endUtc -lt (Get-Date).ToUniversalTime()) }
     }
-    return $false
+    return [PSCustomObject]@{ Valid = $true; Passed = $false }
+}
+
+<#
+    .SYNOPSIS
+    Reads the consecutive clean open poll count recorded on a deferred bridge record.
+
+    .DESCRIPTION
+    Returns the non-negative ConsecutiveOpenCount stored inside Observation when its status matches ExpectedStatus, or 0 otherwise.
+
+    .PARAMETER Bridge
+    The saved bridge record to inspect.
+
+    .PARAMETER ExpectedStatus
+    The expected open status string for matching prior observations.
+#>
+function Get-BridgeOpenObservationCount {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param (
+        [Parameter(Mandatory)][object]$Bridge,
+        [Parameter()][AllowNull()][string]$ExpectedStatus
+    )
+    $observation = Get-BridgeOptionalProperty -InputObject $Bridge -PropertyName 'Observation'
+    if ($null -eq $observation -or (Get-BridgeOptionalProperty -InputObject $observation -PropertyName 'Status') -ne $ExpectedStatus) {
+        return 0
+    }
+    $rawCount = Get-BridgeOptionalProperty -InputObject $observation -PropertyName 'ConsecutiveOpenCount'
+    if ($rawCount -is [int] -or $rawCount -is [long]) {
+        return [Math]::Max(0, [int]$rawCount)
+    }
+    return 0
+}
+
+<#
+    .SYNOPSIS
+    Resolves a positive confirmation poll threshold from configuration defaults.
+
+    .DESCRIPTION
+    Reads the named integer threshold from Configuration.Defaults and falls back to Fallback when absent.
+
+    .PARAMETER Configuration
+    The BridgeWatcher configuration object.
+
+    .PARAMETER PropertyName
+    The Defaults property name holding the confirmation poll count.
+
+    .PARAMETER Fallback
+    The default poll threshold used when the property is not defined.
+#>
+function Get-BridgeReopenConfirmPollCount {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param (
+        [Parameter()][AllowNull()][object]$Configuration,
+        [Parameter(Mandatory)][string]$PropertyName,
+        [Parameter(Mandatory)][int]$Fallback
+    )
+    $defaults = Get-BridgeOptionalProperty -InputObject $Configuration -PropertyName 'Defaults'
+    $configured = Get-BridgeOptionalProperty -InputObject $defaults -PropertyName $PropertyName
+    if ($configured -is [int] -or $configured -is [long]) {
+        return [Math]::Max(1, [int]$configured)
+    }
+    return $Fallback
+}
+
+<#
+    .SYNOPSIS
+    Checks whether a scheduled closure's page is cleanly open and any saved end-time bound has passed.
+
+    .DESCRIPTION
+    Returns true when the page is cleanly open and either a valid saved To has passed, or To is unreadable and any lower-bound MinimumTo is absent or has passed.
+
+    .PARAMETER PreviousBridge
+    The saved bridge state for the scheduled closure.
+
+    .PARAMETER CurrentBridge
+    The latest bridge state from the current poll.
+
+    .PARAMETER Configuration
+    The configuration containing the bridge time zone IDs.
+#>
+function Test-BridgeOpeningTimeBoundPassed {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][object]$PreviousBridge,
+        [Parameter(Mandatory)][object]$CurrentBridge,
+        [Parameter(Mandatory)][PSCustomObject]$Configuration
+    )
+    if (-not (Test-BridgeCleanOpenPage -PreviousBridge $PreviousBridge -CurrentBridge $CurrentBridge)) {
+        return $false
+    }
+    $savedTo = Get-BridgeOptionalProperty -InputObject $PreviousBridge -PropertyName 'To'
+    $toCheck = Test-BridgeTimestampPassed -TimestampText $savedTo -Configuration $Configuration
+    if ($toCheck.Valid) {
+        return $toCheck.Passed
+    }
+    $minimumTo = Get-BridgeOptionalProperty -InputObject $PreviousBridge -PropertyName 'MinimumTo'
+    $minCheck = Test-BridgeTimestampPassed -TimestampText $minimumTo -Configuration $Configuration
+    return (-not $minCheck.Valid -or $minCheck.Passed)
+}
+
+<#
+    .SYNOPSIS
+    Checks whether a scheduled bridge closure has ended.
+
+    .DESCRIPTION
+    Confirms that the schedule image was replaced by the open placeholder, any saved To or MinimumTo bound has passed in the bridge's time zone, and enough consecutive clean open observations have accumulated.
+
+    .PARAMETER PreviousBridge
+    The saved bridge state that contains the closure schedule.
+
+    .PARAMETER CurrentBridge
+    The latest bridge state and image.
+
+    .PARAMETER Configuration
+    The configuration containing the bridge time zone IDs and confirmation poll thresholds.
+#>
+function Test-BridgeScheduledOpening {
+    param($PreviousBridge, $CurrentBridge, $Configuration)
+
+    if (-not (Test-BridgeOpeningTimeBoundPassed -PreviousBridge $PreviousBridge -CurrentBridge $CurrentBridge -Configuration $Configuration)) {
+        return $false
+    }
+    $savedTo = Get-BridgeOptionalProperty -InputObject $PreviousBridge -PropertyName 'To'
+    $toCheck = Test-BridgeTimestampPassed -TimestampText $savedTo -Configuration $Configuration
+    $thresholdProperty = if ($toCheck.Valid) { 'ScheduledReopenConfirmPolls' } else { 'UnreadableScheduleReopenPolls' }
+    $fallbackPolls = if ($toCheck.Valid) { 2 } else { 3 }
+    $confirmPolls = Get-BridgeReopenConfirmPollCount -Configuration $Configuration -PropertyName $thresholdProperty -Fallback $fallbackPolls
+    $prevCount = Get-BridgeOpenObservationCount -Bridge $PreviousBridge -ExpectedStatus $CurrentBridge.GefyraStatus
+    return (($prevCount + 1) -ge $confirmPolls)
 }
 
 <#

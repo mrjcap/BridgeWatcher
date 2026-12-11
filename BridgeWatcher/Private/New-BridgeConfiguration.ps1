@@ -3,7 +3,7 @@
 Validates numeric bounds and required string settings on configuration defaults loaded from overrides.
 
 .DESCRIPTION
-Ensures IntervalSeconds, MaxIterations, MaxConsecutiveFailures, HttpRequestTimeout, MaxWaitTimeMinutes, JsonDepth, and LogDirectory remain valid after merging external configuration overrides.
+Ensures IntervalSeconds, MaxIterations, MaxConsecutiveFailures, HttpRequestTimeout, MaxWaitTimeMinutes, JsonDepth, ScheduledReopenConfirmPolls, UnreadableScheduleReopenPolls, and LogDirectory remain valid after merging external configuration overrides.
 
 .PARAMETER Defaults
 The Defaults sub-object from the BridgeWatcher configuration.
@@ -17,12 +17,14 @@ function Assert-BridgeConfigurationDefault {
     )
 
     $defaultBounds = @{
-        IntervalSeconds        = @(1, 3600)
-        MaxIterations          = @(0, 1000)
-        MaxConsecutiveFailures = @(1, 1440)
-        HttpRequestTimeout     = @(1, 3600)
-        MaxWaitTimeMinutes     = @(1, 120)
-        JsonDepth              = @(2, 20)
+        IntervalSeconds               = @(1, 3600)
+        MaxIterations                 = @(0, 1000)
+        MaxConsecutiveFailures        = @(1, 1440)
+        HttpRequestTimeout            = @(1, 3600)
+        MaxWaitTimeMinutes            = @(1, 120)
+        JsonDepth                     = @(2, 20)
+        ScheduledReopenConfirmPolls   = @(1, 20)
+        UnreadableScheduleReopenPolls = @(1, 20)
     }
     foreach ($boundName in $defaultBounds.Keys) {
         $bound = $defaultBounds[$boundName]
@@ -295,14 +297,16 @@ function New-BridgeConfiguration {
             PushoverApi = $poUrl
         }
         Defaults                  = [PSCustomObject]@{
-            IntervalSeconds        = $DefaultIntervalSeconds
-            MaxIterations          = $DefaultMaxIterations
-            MaxConsecutiveFailures = $MaxConsecutiveFailures
-            JsonDepth              = 5
-            MaxWaitTimeMinutes     = 12
-            HttpRequestTimeout     = 60
-            LogDirectory           = $LogDirectory
-            TimezoneIds            = @('GTB Standard Time', 'Europe/Athens')
+            IntervalSeconds               = $DefaultIntervalSeconds
+            MaxIterations                 = $DefaultMaxIterations
+            MaxConsecutiveFailures        = $MaxConsecutiveFailures
+            JsonDepth                     = 5
+            MaxWaitTimeMinutes            = 12
+            HttpRequestTimeout            = 60
+            ScheduledReopenConfirmPolls   = 2
+            UnreadableScheduleReopenPolls = 3
+            LogDirectory                  = $LogDirectory
+            TimezoneIds                   = @('GTB Standard Time', 'Europe/Athens')
         }
         Statuses                  = [PSCustomObject]@{
             Open                 = 'Ανοιχτή'

@@ -277,12 +277,54 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
         InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $TestDrive } -ScriptBlock {
             $script:PendingCheckpointBySnapshot.Clear()
             $dummy = @([pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Ανοιχτή' })
-            foreach ($i in 1..17) {
-                $p = Join-Path -Path $Dir -ChildPath "cap-$i.json"
-                Save-BridgePendingSnapshot -ResolvedSnapshot $p -CheckpointState $dummy
+            $created = [System.Collections.Generic.List[string]]::new()
+            try {
+                foreach ($i in 1..17) {
+                    $p = Join-Path -Path $Dir -ChildPath "cap-$i.json"
+                    $created.Add($p)
+                    Save-BridgePendingSnapshot -ResolvedSnapshot $p -CheckpointState $dummy
+                }
+                $script:PendingCheckpointBySnapshot.Count | Should -Be -ExpectedValue 1
+            } finally {
+                foreach ($p in $created) {
+                    Clear-BridgePendingSnapshot -ResolvedSnapshot $p
+                }
+                $script:PendingCheckpointBySnapshot.Clear()
             }
-            $script:PendingCheckpointBySnapshot.Count | Should -Be -ExpectedValue 1
-            $script:PendingCheckpointBySnapshot.Clear()
+        }
+    }
+
+    It -Name 'Recovers durable pending checkpoint across restart, discards corrupt or stale journals, and warns if journal write fails' -Test {
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $TestDrive; Cfg = $script:Config } -ScriptBlock {
+            $snap = Join-Path -Path $Dir -ChildPath 'durable-journal-test.json'
+            $journal = Get-BridgePendingCheckpointPath -ResolvedSnapshot $snap
+            try {
+                $recordNoHash = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = $Cfg.Statuses.Open }
+                Save-BridgePendingSnapshot -ResolvedSnapshot $snap -CheckpointState @($recordNoHash)
+                $script:PendingCheckpointBySnapshot.Clear()
+
+                $recovered = @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg)
+                $recovered.Count | Should -Be -ExpectedValue 1
+                $recovered[0].GefyraStatus | Should -BeExactly -ExpectedValue $Cfg.Statuses.Open
+                ($recovered[0].PSObject.Properties.Name -contains 'ImageHash') | Should -BeTrue
+                $recovered[0].ImageHash | Should -BeNullOrEmpty
+
+                $script:PendingCheckpointBySnapshot.Clear()
+                Set-Content -LiteralPath $journal -Value '{invalid json' -Encoding utf8BOM
+                @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg).Count | Should -Be -ExpectedValue 0
+                Test-Path -LiteralPath $journal | Should -BeFalse
+
+                Write-BridgePendingCheckpointFile -JournalPath $journal -Stamp 'STALE_STAMP' -CheckpointState @($recordNoHash)
+                @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg).Count | Should -Be -ExpectedValue 0
+                Test-Path -LiteralPath $journal | Should -BeFalse
+
+                Mock -CommandName Move-Item -MockWith { throw [System.IO.IOException]::new('Temp journal move blocked') }
+                Mock -CommandName Write-Warning -MockWith {}
+                Write-BridgePendingCheckpointFile -JournalPath $journal -Stamp 'MISSING' -CheckpointState @($recordNoHash)
+                Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Temp journal move blocked*' }
+            } finally {
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $snap
+            }
         }
     }
 }

@@ -24,6 +24,8 @@ Describe -Name 'New-BridgeConfiguration' -Fixture {
             $config = New-BridgeConfiguration
             $config.Defaults.IntervalSeconds | Should -Be -ExpectedValue 300
             $config.Defaults.MaxIterations | Should -Be -ExpectedValue 100
+            $config.Defaults.ScheduledReopenConfirmPolls | Should -Be -ExpectedValue 2
+            $config.Defaults.UnreadableScheduleReopenPolls | Should -Be -ExpectedValue 3
         }
 
         It -Name 'Normalizes URLs' -Test {
@@ -148,6 +150,8 @@ non-integer IntervalSeconds|{"Defaults":{"IntervalSeconds":"fast"}}|*IntervalSec
 zero HttpRequestTimeout|{"Defaults":{"HttpRequestTimeout":0}}|*HttpRequestTimeout*
 negative MaxWaitTimeMinutes|{"Defaults":{"MaxWaitTimeMinutes":-5}}|*MaxWaitTimeMinutes*
 zero JsonDepth|{"Defaults":{"JsonDepth":0}}|*JsonDepth*
+zero ScheduledReopenConfirmPolls|{"Defaults":{"ScheduledReopenConfirmPolls":0}}|*ScheduledReopenConfirmPolls*
+zero UnreadableScheduleReopenPolls|{"Defaults":{"UnreadableScheduleReopenPolls":0}}|*UnreadableScheduleReopenPolls*
 blank LogDirectory|{"Defaults":{"LogDirectory":"   "}}|*LogDirectory*
 null JSON root|null|*JSON object*
 singleton-array JSON root|[{"Defaults":{"IntervalSeconds":60}}]|*JSON object*

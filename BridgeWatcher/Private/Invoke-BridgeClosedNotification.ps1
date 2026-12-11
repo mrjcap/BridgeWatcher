@@ -149,7 +149,10 @@ function Invoke-BridgeScheduledClosureNotification {
         Set-BridgeEntryOcrMetadata -Entry $entry -OcrResult $ocrResult
         $content = Get-BridgeScheduledNotificationContent -Entry $entry -OcrResult $ocrResult
         Send-BridgeNotification @Notification @content
-        if ($notifiedHash) { $entry.FallbackNotifiedImageHash = $null }
+        if ($notifiedHash) { Set-BridgeEntryProperty -Entry $entry -PropertyName 'FallbackNotifiedImageHash' -Value $null }
+        if (Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'MinimumTo') {
+            Set-BridgeEntryProperty -Entry $entry -PropertyName 'MinimumTo' -Value $null
+        }
         return
     }
     $OcrFailed.Value = $true
@@ -168,9 +171,14 @@ function Invoke-BridgeScheduledClosureNotification {
     if ($failedHash -and $failedHash -eq $notifiedHash) {
         return
     }
+    $fallbackMessage = if ($failedHash) {
+        "Δεν κατέστη δυνατή η αυτόματη ανάγνωση του προγράμματος κλεισίματος. Δείτε την εικόνα εδώ: $entryImageUrl"
+    } else {
+        "Η εικόνα του προγράμματος κλεισίματος δεν ήταν προσωρινά διαθέσιμη για λήψη. Θα γίνει νέα προσπάθεια αυτόματης ανάγνωσης: $entryImageUrl"
+    }
     $fallback = @{
         Title   = "🚧 Η γέφυρα $($entry.GefyraName) έκλεισε με πρόγραμμα"
-        Message = "Δεν κατέστη δυνατή η αυτόματη ανάγνωση του προγράμματος κλεισίματος. Δείτε την εικόνα εδώ: $entryImageUrl"
+        Message = $fallbackMessage
     }
     Send-BridgeNotification @Notification @fallback
     if ($failedHash) {
