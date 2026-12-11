@@ -15,6 +15,9 @@
 
 ### 🔄 Αλλαγές
 
+- Απαιτείται πλέον PowerShell 7.0 ή νεότερο (`PowerShellVersion = '7.0'`, `CompatiblePSEditions = @('Core')`) στο
+  `BridgeWatcher.psd1`.
+
 ## [1.0.104] - 2026-12-09
 
 ### Ασφάλεια
