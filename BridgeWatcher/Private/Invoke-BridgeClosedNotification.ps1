@@ -128,11 +128,13 @@ function Invoke-BridgeScheduledClosureNotification {
         [Parameter(Mandatory)][ref]$OcrFailed
     )
 
+    $ocrDownloadedHash = $null
     $ocrSplat = @{
-        ApiKey        = $ApiKey
-        ImageUri      = $entryImageUrl
-        ErrorAction   = 'Stop'
-        Configuration = $Notification.Configuration
+        ApiKey              = $ApiKey
+        ImageUri            = $entryImageUrl
+        ErrorAction         = 'Stop'
+        Configuration       = $Notification.Configuration
+        DownloadedImageHash = [ref]$ocrDownloadedHash
     }
     $notifiedHash = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'FallbackNotifiedImageHash'
     $ocrResult = $null
@@ -149,14 +151,18 @@ function Invoke-BridgeScheduledClosureNotification {
         Set-BridgeEntryOcrMetadata -Entry $entry -OcrResult $ocrResult
         $content = Get-BridgeScheduledNotificationContent -Entry $entry -OcrResult $ocrResult
         Send-BridgeNotification @Notification @content
-        if ($notifiedHash) { $entry.FallbackNotifiedImageHash = $null }
+        if ($notifiedHash) { Set-BridgeEntryProperty -Entry $entry -PropertyName 'FallbackNotifiedImageHash' -Value $null }
+        if (Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'MinimumTo') {
+            Set-BridgeEntryProperty -Entry $entry -PropertyName 'MinimumTo' -Value $null
+        }
         return
     }
     $OcrFailed.Value = $true
-    $failedHash = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'ImageHash'
-    if ($failedHash) {
+    $entryHash = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'ImageHash'
+    if ($entryHash) {
         $entry.ImageHash = $null
     }
+    $failedHash = if ($entryHash) { $entryHash } else { $ocrDownloadedHash }
     $writeBridgeLogSplat = @{
         Stage         = 'Σφάλμα'
         Message       = "❌ Απέτυχε η OCR για $($entryImageUrl): $($ocrError.Exception.Message)"
@@ -168,9 +174,14 @@ function Invoke-BridgeScheduledClosureNotification {
     if ($failedHash -and $failedHash -eq $notifiedHash) {
         return
     }
+    $fallbackMessage = if ($failedHash) {
+        "Δεν κατέστη δυνατή η αυτόματη ανάγνωση του προγράμματος κλεισίματος. Δείτε την εικόνα εδώ: $entryImageUrl"
+    } else {
+        "Η εικόνα του προγράμματος κλεισίματος δεν ήταν προσωρινά διαθέσιμη για λήψη. Θα γίνει νέα προσπάθεια αυτόματης ανάγνωσης: $entryImageUrl"
+    }
     $fallback = @{
         Title   = "🚧 Η γέφυρα $($entry.GefyraName) έκλεισε με πρόγραμμα"
-        Message = "Δεν κατέστη δυνατή η αυτόματη ανάγνωση του προγράμματος κλεισίματος. Δείτε την εικόνα εδώ: $entryImageUrl"
+        Message = $fallbackMessage
     }
     Send-BridgeNotification @Notification @fallback
     if ($failedHash) {

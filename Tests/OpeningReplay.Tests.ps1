@@ -84,6 +84,10 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
         }
         $poll.Now = $endUtc.AddSeconds(1)
         $null = Update-BridgeStatus @params
+        Should -Invoke -CommandName Invoke-BridgeOpenedNotification -ModuleName BridgeWatcher -Times 0 -Exactly
+        $pendingConfirm = Get-BridgePreviousStatus -InputFile $path -Configuration $cfg | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
+        $pendingConfirm.Observation.ConsecutiveOpenCount | Should -Be -ExpectedValue 1
+        $null = Update-BridgeStatus @params
         Should -Invoke -CommandName Invoke-BridgeOpenedNotification -ModuleName BridgeWatcher -Times 1 -Exactly -ParameterFilter { $CurrentState[0].GefyraName -eq $saved.GefyraName }
         $confirmed = Get-BridgePreviousStatus -InputFile $path -Configuration $cfg | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
         $confirmed.GefyraStatus | Should -Be -ExpectedValue $cfg.Statuses.Open
@@ -172,6 +176,8 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
 
         $poll.Now = $poll.Now.AddSeconds(1)
         $null = Update-BridgeStatus @params
+        Should -Invoke -CommandName Invoke-BridgeOpenedNotification -ModuleName BridgeWatcher -Times 0 -Exactly
+        $null = Update-BridgeStatus @params
         Should -Invoke -CommandName Invoke-BridgeOpenedNotification -ModuleName BridgeWatcher -Times 1 -Exactly -ParameterFilter { $CurrentState[0].GefyraName -eq $saved.GefyraName }
     }
 
@@ -190,7 +196,7 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
         $bridge.To | Should -BeExactly -ExpectedValue $End
     }
 
-    It -Name 'Records repeated open observations without confirming an unreadable closure has ended' -Test {
+    It -Name 'Defers the first two clean open observations on an unreadable closure and confirms reopening on the third consecutive clean open poll' -Test {
         $saved.PSObject.Properties.Remove('To')
         ConvertTo-Json -InputObject @($saved) | Set-Content -LiteralPath $path -Encoding utf8BOM
         foreach ($offset in 1..2) {
@@ -199,6 +205,7 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
             $bridge = Get-BridgePreviousStatus -InputFile $path -Configuration $cfg | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
             $bridge.GefyraStatus | Should -BeExactly -ExpectedValue $saved.GefyraStatus
             $bridge.Observation.Status | Should -BeExactly -ExpectedValue $cfg.Statuses.Open
+            $bridge.Observation.ConsecutiveOpenCount | Should -Be -ExpectedValue $offset
             Get-Content -LiteralPath $path -Raw | Should -Match -RegularExpression ([regex]::Escape($poll.Now.ToString('o')))
             $bridge.Observation.ReopeningConfirmed | Should -BeFalse
         }
@@ -206,6 +213,13 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
         foreach ($snapshot in $poll.Writes) {
             ($snapshot | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName).Observation.ReopeningConfirmed | Should -BeFalse
         }
+
+        $poll.Now = $endUtc.AddDays(3)
+        $null = Update-BridgeStatus @params
+        Should -Invoke -CommandName Invoke-BridgeOpenedNotification -ModuleName BridgeWatcher -Times 1 -Exactly -ParameterFilter { $CurrentState[0].GefyraName -eq $saved.GefyraName }
+        $reopened = Get-BridgePreviousStatus -InputFile $path -Configuration $cfg | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
+        $reopened.GefyraStatus | Should -BeExactly -ExpectedValue $cfg.Statuses.Open
+        $reopened.PSObject.Properties['Observation'] | Should -BeNullOrEmpty
     }
 
     It -Name 'Does not open after the scheduled time when <Case>' -ForEach @(
@@ -238,9 +252,43 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
         $retPos.Observation.ReopeningConfirmed | Should -BeFalse
     }
 
-    It -Name 'Sends a hashed fallback once the schedule image downloads after an earlier download outage, then deduplicates per hash' -Test {
+    It -Name 'Defers a single-poll transient Open flap after H1 end time so an unseen H2 extension is read without a premature Open alert' -Test {
+        $script:imgBytes = [byte[]]@(1, 2, 3, 4)
+        $script:ocrDesc = '15/01/2030 10:00 15/01/2030 12:00'
+        Mock -ModuleName BridgeWatcher -CommandName Get-BridgeImageBuffer -MockWith { return [byte[]]$script:imgBytes }
+        Mock -ModuleName BridgeWatcher -CommandName Invoke-BridgeOCRRequest -MockWith {
+            [pscustomobject]@{ responses = @(@{ textAnnotations = @(@{ description = $script:ocrDesc }) }) }
+        }
+        ConvertTo-Json -InputObject @(
+            @{ GefyraName = $cfg.BridgeNames.poseidonia; GefyraStatus = $cfg.Statuses.Open; ImageUrl = "$($cfg.Urls.BaseImage.TrimEnd('/'))/image-bridge-open-no-schedule.php?1"; ImageHash = $null },
+            @{ GefyraName = $cfg.BridgeNames.isthmia; GefyraStatus = $cfg.Statuses.Open; ImageUrl = "$($cfg.Urls.BaseImage.TrimEnd('/'))/image-bridge-open-no-schedule.php?1"; ImageHash = $null }
+        ) | Set-Content -LiteralPath $path -Encoding utf8BOM
+
+        $poll.Html = Get-OpeningReplayHtml -PoseidoniaImages '<img src="image-bridge-open-with-schedule-posidonia.php?1">' -IsthmiaOpen
+        $null = Update-BridgeStatus @params
+
+        $poll.Now = $endUtc.AddMinutes(5)
+        $poll.Html = Get-OpeningReplayHtml -PoseidoniaImages '<img src="image-bridge-open-no-schedule.php?2">' -IsthmiaOpen
+        $null = Update-BridgeStatus @params
+        Should -Invoke -CommandName Invoke-BridgeOpenedNotification -ModuleName BridgeWatcher -Times 0 -Exactly -Scope It
+
+        $script:imgBytes = [byte[]]@(9, 8, 7, 6)
+        $script:ocrDesc = '15/01/2030 10:00 15/01/2030 14:00'
+        $poll.Html = Get-OpeningReplayHtml -PoseidoniaImages '<img src="image-bridge-open-with-schedule-posidonia.php?3">' -IsthmiaOpen
+        $null = Update-BridgeStatus @params
+        Should -Invoke -CommandName Invoke-BridgeOpenedNotification -ModuleName BridgeWatcher -Times 0 -Exactly -Scope It
+        $afterH2 = @(Get-BridgePreviousStatus -InputFile $path -Configuration $cfg) | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
+        $afterH2.To | Should -BeExactly -ExpectedValue '15/01/2030 14:00'
+        $afterH2.PSObject.Properties['Observation'] | Should -BeNullOrEmpty
+    }
+
+    It -Name 'Sends a distinct image-unavailable notice during download outage and an OCR-unreadable fallback once downloadable, then deduplicates per hash' -Test {
         $poll.Html = Get-OpeningReplayHtml -PoseidoniaImages '<img src="image-bridge-open-with-schedule-posidonia.php?1">' -IsthmiaOpen
         $script:imgState = @{ Available = $false; Bytes = [byte[]]@(1, 2, 3, 4) }
+        $script:sentMessages = [System.Collections.Generic.List[string]]::new()
+        Mock -ModuleName BridgeWatcher -CommandName Send-BridgeNotification -MockWith {
+            $script:sentMessages.Add([string]$Message)
+        }
         Mock -ModuleName BridgeWatcher -CommandName Get-BridgeImageBuffer -MockWith {
             if (-not $script:imgState.Available) { throw [System.Net.Http.HttpRequestException]::new('Transient 503') }
             return [byte[]]$script:imgState.Bytes
@@ -259,30 +307,32 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
         $null = Update-BridgeStatus @params -WarningAction SilentlyContinue
         $afterPoll1 = @(Get-BridgePreviousStatus -InputFile $path -Configuration $cfg) | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
         $afterPoll1.PSObject.Properties['FallbackNotifiedImageHash'] | Should -BeNullOrEmpty
-        Should -Invoke -CommandName Send-BridgeNotification -ModuleName BridgeWatcher -Times 1 -Exactly -Scope It
+        $script:sentMessages.Count | Should -Be -ExpectedValue 1
+        $script:sentMessages[0] | Should -Match -RegularExpression 'δεν ήταν προσωρινά διαθέσιμη'
 
         $null = Update-BridgeStatus @params -WarningAction SilentlyContinue
-        Should -Invoke -CommandName Send-BridgeNotification -ModuleName BridgeWatcher -Times 1 -Exactly -Scope It
+        $script:sentMessages.Count | Should -Be -ExpectedValue 1
 
         $script:imgState.Available = $true
         $null = Update-BridgeStatus @params -WarningAction SilentlyContinue
         $afterPoll3 = @(Get-BridgePreviousStatus -InputFile $path -Configuration $cfg) | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
         $afterPoll3.FallbackNotifiedImageHash | Should -Not -BeNullOrEmpty
         $afterPoll3.FallbackNotifiedImageHash | Should -Not -BeExactly -ExpectedValue '*'
-        Should -Invoke -CommandName Send-BridgeNotification -ModuleName BridgeWatcher -Times 2 -Exactly -Scope It
+        $script:sentMessages.Count | Should -Be -ExpectedValue 2
+        $script:sentMessages[1] | Should -Match -RegularExpression 'Δεν κατέστη δυνατή η αυτόματη ανάγνωση'
 
         $null = Update-BridgeStatus @params -WarningAction SilentlyContinue
-        Should -Invoke -CommandName Send-BridgeNotification -ModuleName BridgeWatcher -Times 2 -Exactly -Scope It
+        $script:sentMessages.Count | Should -Be -ExpectedValue 2
 
         $script:imgState.Bytes = [byte[]]@(5, 6, 7, 8)
         $null = Update-BridgeStatus @params -WarningAction SilentlyContinue
         $afterPoll5 = @(Get-BridgePreviousStatus -InputFile $path -Configuration $cfg) | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
         $afterPoll5.FallbackNotifiedImageHash | Should -Not -BeExactly -ExpectedValue $afterPoll3.FallbackNotifiedImageHash
-        Should -Invoke -CommandName Send-BridgeNotification -ModuleName BridgeWatcher -Times 3 -Exactly -Scope It
+        $script:sentMessages.Count | Should -Be -ExpectedValue 3
 
         $poll.HasText = $true
         $null = Update-BridgeStatus @params -WarningAction SilentlyContinue
-        Should -Invoke -CommandName Send-BridgeNotification -ModuleName BridgeWatcher -Times 4 -Exactly -Scope It
+        $script:sentMessages.Count | Should -Be -ExpectedValue 4
         $afterPoll6 = @(Get-BridgePreviousStatus -InputFile $path -Configuration $cfg) | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
         $afterPoll6.To | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
         $afterPoll6.FallbackNotifiedImageHash | Should -BeNullOrEmpty
@@ -315,13 +365,24 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
             $script:afterH2Fail = @(Get-BridgePreviousStatus -InputFile $path -Configuration $cfg) | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
         }
 
-        It -Name 'Preserves saved To when an updated schedule fails OCR so reopening can still be confirmed' -Test {
+        It -Name 'Stores prior To as lower-bound MinimumTo when H2 fails OCR, defers flaps before and right after H1 end, and confirms after sustained clean Open polls' -Test {
             $script:afterH2Fail.ImageHash | Should -BeNullOrEmpty
             $script:afterH2Fail.FallbackNotifiedImageHash | Should -Not -BeNullOrEmpty
-            $script:afterH2Fail.To | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
+            $script:afterH2Fail.PSObject.Properties['To'] | Should -BeNullOrEmpty
+            $script:afterH2Fail.MinimumTo | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
+
+            $poll.Now = $endUtc.AddMinutes(-5)
+            $poll.Html = Get-OpeningReplayHtml -PoseidoniaImages '<img src="image-bridge-open-no-schedule.php?3">' -IsthmiaOpen
+            $null = Update-BridgeStatus @params -WarningAction SilentlyContinue
+            $beforeBound = @(Get-BridgePreviousStatus -InputFile $path -Configuration $cfg) | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
+            $beforeBound.Observation.ConsecutiveOpenCount | Should -Be -ExpectedValue 0
+            Should -Invoke -CommandName Invoke-BridgeOpenedNotification -ModuleName BridgeWatcher -Times 0 -Exactly -Scope It
 
             $poll.Now = $endUtc.AddSeconds(1)
-            $poll.Html = Get-OpeningReplayHtml -PoseidoniaImages '<img src="image-bridge-open-no-schedule.php?3">' -IsthmiaOpen
+            $null = Update-BridgeStatus @params -WarningAction SilentlyContinue
+            $null = Update-BridgeStatus @params -WarningAction SilentlyContinue
+            Should -Invoke -CommandName Invoke-BridgeOpenedNotification -ModuleName BridgeWatcher -Times 0 -Exactly -Scope It
+
             $null = Update-BridgeStatus @params -WarningAction SilentlyContinue
             Should -Invoke -CommandName Invoke-BridgeOpenedNotification -ModuleName BridgeWatcher -Times 1 -Exactly -Scope It -ParameterFilter {
                 $CurrentState[0].GefyraName -eq $saved.GefyraName
@@ -331,8 +392,8 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
             $afterReopen.PSObject.Properties['Observation'] | Should -BeNullOrEmpty
         }
 
-        It -Name 'Replaces preserved To once OCR later succeeds on the updated schedule image' -Test {
-            $script:afterH2Fail.To | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
+        It -Name 'Clears MinimumTo and stores H2 To once OCR later succeeds on the updated schedule image' -Test {
+            $script:afterH2Fail.MinimumTo | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
 
             $script:ocrPlan.Text = '15/01/2030 10:00 15/01/2030 14:00'
             $null = Update-BridgeStatus @params -WarningAction SilentlyContinue
@@ -340,6 +401,73 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
             $afterH2Ok.To | Should -BeExactly -ExpectedValue '15/01/2030 14:00'
             $afterH2Ok.ImageHash | Should -Not -BeNullOrEmpty
             $afterH2Ok.FallbackNotifiedImageHash | Should -BeNullOrEmpty
+            $afterH2Ok.MinimumTo | Should -BeNullOrEmpty
         }
+    }
+
+    It -Name 'Uses CurrentBridge.Timestamp rather than later wall clock when image downloads cross the scheduled end time' -Test {
+        ConvertTo-Json -InputObject @(
+            $saved,
+            @{ GefyraName = $cfg.BridgeNames.isthmia; GefyraStatus = $cfg.Statuses.ClosedWithSchedule; ImageUrl = "$($cfg.Urls.BaseImage.TrimEnd('/'))/image-bridge-open-with-schedule-isthmia.php?1"; ImageHash = 'ist-h1'; To = '15/01/2030 14:00' }
+        ) | Set-Content -LiteralPath $path -Encoding utf8BOM
+
+        $poll.Now = $endUtc.AddSeconds(-1)
+        $poll.Html = Get-OpeningReplayHtml -PoseidoniaImages $plainImage
+        Mock -ModuleName BridgeWatcher -CommandName Invoke-WebRequest -MockWith {
+            if ($Uri -eq $cfg.Urls.Source) { return @{ Content = $poll.Html } }
+            if ($Uri -like '*with-schedule-isthmia*.php*') {
+                $poll.Now = $endUtc.AddSeconds(30)
+                return @{ Content = [byte[]]@(1, 2, 3, 4) }
+            }
+            throw "Unexpected network request: $Uri"
+        }
+
+        $null = Update-BridgeStatus @params
+        $afterPreEnd = @(Get-BridgePreviousStatus -InputFile $path -Configuration $cfg) | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
+        $afterPreEnd.Observation.ConsecutiveOpenCount | Should -Be -ExpectedValue 0
+        Should -Invoke -CommandName Invoke-BridgeOpenedNotification -ModuleName BridgeWatcher -Times 0 -Exactly -Scope It
+
+        $poll.Now = $endUtc.AddSeconds(60)
+        $null = Update-BridgeStatus @params
+        $afterFirstPostEnd = @(Get-BridgePreviousStatus -InputFile $path -Configuration $cfg) | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
+        $afterFirstPostEnd.Observation.ConsecutiveOpenCount | Should -Be -ExpectedValue 1
+        Should -Invoke -CommandName Invoke-BridgeOpenedNotification -ModuleName BridgeWatcher -Times 0 -Exactly -Scope It
+
+        $poll.Now = $endUtc.AddSeconds(120)
+        $null = Update-BridgeStatus @params
+        Should -Invoke -CommandName Invoke-BridgeOpenedNotification -ModuleName BridgeWatcher -Times 1 -Exactly -Scope It
+    }
+
+    It -Name 'Sends the unreadable-schedule fallback and pins FallbackNotifiedImageHash when status-fetch download fails but OCR download succeeds' -Test {
+        $script:sentMessages = [System.Collections.Generic.List[string]]::new()
+        $script:fetchAttempt = 0
+        Mock -ModuleName BridgeWatcher -CommandName Send-BridgeNotification -MockWith {
+            $script:sentMessages.Add($Message)
+        }
+        Mock -ModuleName BridgeWatcher -CommandName Get-BridgeImageBuffer -MockWith {
+            $script:fetchAttempt++
+            if ($script:fetchAttempt -eq 1) {
+                throw 'HTTP 503 during status fetch'
+            }
+            return [byte[]]@(42, 43, 44, 45)
+        }
+        Mock -ModuleName BridgeWatcher -CommandName Invoke-BridgeOCRRequest -MockWith {
+            return [pscustomobject]@{ responses = @([pscustomobject]@{}) }
+        }
+        ConvertTo-Json -InputObject @(
+            @{ GefyraName = $cfg.BridgeNames.poseidonia; GefyraStatus = $cfg.Statuses.Open; ImageUrl = "$($cfg.Urls.BaseImage.TrimEnd('/'))/image-bridge-open-no-schedule.php?1"; ImageHash = $null },
+            @{ GefyraName = $cfg.BridgeNames.isthmia; GefyraStatus = $cfg.Statuses.Open; ImageUrl = "$($cfg.Urls.BaseImage.TrimEnd('/'))/image-bridge-open-no-schedule.php?1"; ImageHash = $null }
+        ) | Set-Content -LiteralPath $path -Encoding utf8BOM
+
+        $poll.Html = Get-OpeningReplayHtml -PoseidoniaImages '<img src="image-bridge-open-with-schedule-posidonia.php?1">' -IsthmiaOpen
+        $null = Update-BridgeStatus @params -WarningAction SilentlyContinue
+
+        $script:sentMessages.Count | Should -Be -ExpectedValue 1
+        $script:sentMessages[0] | Should -BeLike -ExpectedValue '*Δεν κατέστη δυνατή η αυτόματη ανάγνωση*'
+        $afterOcrDownload = @(Get-BridgePreviousStatus -InputFile $path -Configuration $cfg) | Where-Object -Property GefyraName -EQ -Value $saved.GefyraName
+        $afterOcrDownload.FallbackNotifiedImageHash | Should -Not -BeNullOrEmpty
+
+        $null = Update-BridgeStatus @params -WarningAction SilentlyContinue
+        $script:sentMessages.Count | Should -Be -ExpectedValue 1
     }
 }
