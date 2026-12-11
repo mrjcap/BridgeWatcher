@@ -3,6 +3,7 @@ using namespace System.Management.Automation.Language
 Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
     BeforeAll -ScriptBlock {
         Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath 'PowerShellStyle.psm1') -Force
+        Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath 'ReviewAstHelpers.psm1') -Force
         Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath '../../BridgeWatcher/BridgeWatcher.psd1') -Force
         $script:RepoRoot = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../..')).ProviderPath
         $script:SinkCommands = @('Write-BridgeLog', 'Write-BridgeLogSafe', 'Write-Warning', 'Write-Error')
@@ -80,7 +81,7 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
         .SYNOPSIS
         Tests whether an AST subtree contains any raw untrusted URL variable outside Get-BridgeSanitizedDisplayUrl.
         .DESCRIPTION
-        Inspects each VariableExpressionAst ($ImageSrc, $ApiUrl, $Uri, $ImageUrl) and $_.src MemberExpressionAst independently so unrelated sanitizer-name strings or sibling sanitizer calls cannot hide an unsanitized raw URL.
+        Normalizes scope qualifiers on VariableExpressionAst ($ImageSrc, $local:ImageSrc, $ApiUrl, $Uri, $ImageUrl) and inspects $_.src MemberExpressionAst nodes independently so unrelated sanitizer-name strings or sibling sanitizer calls cannot hide an unsanitized raw URL.
         .PARAMETER Node
         AST subtree to inspect.
         #>
@@ -93,7 +94,8 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
             if ($null -eq $Node) { return $false }
             $rawVars = @($Node.FindAll({
                 param($n)
-                $n -is [VariableExpressionAst] -and $n.VariablePath.UserPath -in $script:RawUrlVariableNames
+                $n -is [VariableExpressionAst] -and
+                (Get-UnqualifiedVariableName -UserPath $n.VariablePath.UserPath) -in $script:RawUrlVariableNames
             }, $true))
             foreach ($rv in $rawVars) {
                 if (-not (Test-NodeInsideUrlSanitizerCall -Candidate $rv -RootAst $Node)) {
@@ -118,79 +120,13 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
 
         <#
         .SYNOPSIS
-        Returns assignments directly inside ScopeAst, excluding nested FunctionDefinitionAst bodies.
-        .DESCRIPTION
-        Ensures assignments inside unrelated nested functions cannot overwrite outer splat tracking.
-        .PARAMETER ScopeAst
-        The enclosing function or root AST.
-        #>
-        function Get-LocalScopeAssignment {
-            [CmdletBinding()]
-            [OutputType([AssignmentStatementAst[]])]
-            param (
-                [Parameter(Mandatory)][Ast]$ScopeAst
-            )
-            $all = @($ScopeAst.FindAll({ param($n) $n -is [AssignmentStatementAst] }, $true) |
-                Sort-Object -Property { $_.Extent.StartOffset })
-            $local = [System.Collections.Generic.List[AssignmentStatementAst]]::new()
-            foreach ($assign in $all) {
-                $cursor = $assign.Parent
-                $inNestedFn = $false
-                while ($null -ne $cursor -and $cursor -ne $ScopeAst) {
-                    if ($cursor -is [FunctionDefinitionAst]) {
-                        $inNestedFn = $true
-                        break
-                    }
-                    $cursor = $cursor.Parent
-                }
-                if (-not $inNestedFn) { $local.Add($assign) }
-            }
-            return $local.ToArray()
-        }
-
-        <#
-        .SYNOPSIS
-        Tests whether an assignment executes unconditionally relative to CommandOffset.
-        .DESCRIPTION
-        Returns true only when the assignment is not inside a conditional branch (if, switch, loop, catch) that excludes CommandOffset.
-        .PARAMETER Assignment
-        AssignmentStatementAst preceding the call.
-        .PARAMETER CommandOffset
-        Source start offset of the invoking command.
-        .PARAMETER ScopeAst
-        The enclosing function or root AST.
-        #>
-        function Test-AssignmentUnconditionalBeforeCall {
-            [CmdletBinding()]
-            [OutputType([bool])]
-            param (
-                [Parameter(Mandatory)][AssignmentStatementAst]$Assignment,
-                [Parameter(Mandatory)][int]$CommandOffset,
-                [Parameter(Mandatory)][Ast]$ScopeAst
-            )
-            $cursor = $Assignment.Parent
-            while ($null -ne $cursor -and $cursor -ne $ScopeAst) {
-                $isConditional = ($cursor -is [IfStatementAst]) -or
-                    ($cursor -is [SwitchStatementAst]) -or
-                    ($cursor -is [LoopStatementAst]) -or
-                    ($cursor -is [CatchClauseAst])
-                if ($isConditional -and -not ($cursor.Extent.StartOffset -le $CommandOffset -and $CommandOffset -le $cursor.Extent.EndOffset)) {
-                    return $false
-                }
-                $cursor = $cursor.Parent
-            }
-            return $true
-        }
-
-        <#
-        .SYNOPSIS
         Tests whether an assignment targets a member or index entry of SplatName.
         .DESCRIPTION
         Matches both $s.Message and $s['Message'] style mutations on SplatName.
         .PARAMETER LeftAst
         Left-hand AST of an assignment.
         .PARAMETER SplatName
-        Splat variable name without leading prefix.
+        Unqualified splat variable name.
         #>
         function Test-IsSplatEntryTarget {
             [CmdletBinding()]
@@ -200,23 +136,23 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
                 [Parameter(Mandatory)][string]$SplatName
             )
             if ($LeftAst -is [MemberExpressionAst] -and $LeftAst.Expression -is [VariableExpressionAst]) {
-                return ($LeftAst.Expression.VariablePath.UserPath -eq $SplatName)
+                return ((Get-UnqualifiedVariableName -UserPath $LeftAst.Expression.VariablePath.UserPath) -eq $SplatName)
             }
             if ($LeftAst -is [IndexExpressionAst] -and $LeftAst.Target -is [VariableExpressionAst]) {
-                return ($LeftAst.Target.VariablePath.UserPath -eq $SplatName)
+                return ((Get-UnqualifiedVariableName -UserPath $LeftAst.Target.VariablePath.UserPath) -eq $SplatName)
             }
             return $false
         }
 
         <#
         .SYNOPSIS
-        Checks whether a splatted hashtable variable carries an unsanitized raw URL before CommandOffset.
+        Checks whether a splatted hashtable variable carries an unsanitized raw URL at CommandNode.
         .DESCRIPTION
-        Tracks local-scope initializers and member or indexed mutations preceding CommandOffset, allowing only unconditional whole-splat '=' reassignments without self-merge to clear prior raw URL taint.
+        Tracks local-scope initializers and member or indexed mutations preceding CommandNode (excluding nested functions and deferred scriptblocks), allowing only dominating whole-splat '=' reassignments without self-merge to clear prior raw URL taint.
         .PARAMETER SplatName
-        Name of the splatted variable without leading prefix.
-        .PARAMETER CommandOffset
-        Source start offset of the sink command.
+        Unqualified splat variable name.
+        .PARAMETER CommandNode
+        Sink CommandAst being inspected.
         .PARAMETER ScopeAst
         Enclosing function or script AST.
         #>
@@ -225,21 +161,21 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
             [OutputType([bool])]
             param (
                 [Parameter(Mandatory)][string]$SplatName,
-                [Parameter(Mandatory)][int]$CommandOffset,
+                [Parameter(Mandatory)][Ast]$CommandNode,
                 [Parameter(Mandatory)][Ast]$ScopeAst
             )
             $assigns = @(Get-LocalScopeAssignment -ScopeAst $ScopeAst)
             $carriesRaw = $false
             foreach ($a in $assigns) {
-                if ($a.Extent.StartOffset -ge $CommandOffset) { break }
-                $unconditional = Test-AssignmentUnconditionalBeforeCall -Assignment $a -CommandOffset $CommandOffset -ScopeAst $ScopeAst
-                if ($a.Left -is [VariableExpressionAst] -and $a.Left.VariablePath.UserPath -eq $SplatName) {
+                if ($a.Extent.StartOffset -ge $CommandNode.Extent.StartOffset) { break }
+                $dominates = Test-StatementDominatesCommand -StatementNode $a -CommandNode $CommandNode -ScopeAst $ScopeAst
+                if ($a.Left -is [VariableExpressionAst] -and (Get-UnqualifiedVariableName -UserPath $a.Left.VariablePath.UserPath) -eq $SplatName) {
                     $rhsRaw = Test-AstContainsUnsanitizedRawUrl -Node $a.Right
                     $selfMerged = @($a.Right.FindAll({ param($n) $n -is [VariableExpressionAst] }, $true) |
-                        Where-Object -FilterScript { $_.VariablePath.UserPath -eq $SplatName }).Count -gt 0
+                        Where-Object -FilterScript { (Get-UnqualifiedVariableName -UserPath $_.VariablePath.UserPath) -eq $SplatName }).Count -gt 0
                     if ($rhsRaw) {
                         $carriesRaw = $true
-                    } elseif ($a.Operator -eq [TokenKind]::Equals -and $unconditional -and -not $selfMerged) {
+                    } elseif ($a.Operator -eq [TokenKind]::Equals -and $dominates -and -not $selfMerged) {
                         $carriesRaw = $false
                     }
                     continue
@@ -273,9 +209,11 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
             while ($null -ne $scope -and $scope -isnot [FunctionDefinitionAst]) { $scope = $scope.Parent }
             if ($null -eq $scope) { $scope = $RootAst }
             foreach ($el in $Command.CommandElements) {
-                if ($el -is [VariableExpressionAst] -and $el.Splatted -and
-                    (Test-SplatCarriesUnsanitizedUrl -SplatName $el.VariablePath.UserPath -CommandOffset $Command.Extent.StartOffset -ScopeAst $scope)) {
-                    return $true
+                if ($el -is [VariableExpressionAst] -and $el.Splatted) {
+                    $name = Get-UnqualifiedVariableName -UserPath $el.VariablePath.UserPath
+                    if (Test-SplatCarriesUnsanitizedUrl -SplatName $name -CommandNode $Command -ScopeAst $scope) {
+                        return $true
+                    }
                 }
             }
             return $false
@@ -431,12 +369,15 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
     }
 
     Context -Name 'Rule Checker Adversarial Verification' -Fixture {
-        It -Name 'Flags inline regexes, raw logs, splatted mutations, nested-function shadows, ErrorRecord constructors, sibling raw URLs, and sanitizer-name spoofing' -Test {
+        It -Name 'Flags inline regexes, scoped and raw logs, splat mutations, deferred scriptblocks, try-body clears, opposite-branch clears, ErrorRecord constructors, sibling raw URLs, and sanitizer-name spoofing' -Test {
             $inlineRegex = '$clean = $raw -replace "^https?://[^/@]+@", "https://"'
             @(Get-UrlRedactionViolation -Source $inlineRegex -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M4a\]'
 
             $rawWarn = 'Write-Warning -Message "Failed to fetch $ImageSrc"'
             @(Get-UrlRedactionViolation -Source $rawWarn -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M4b\]'
+
+            $scopedWarn = 'Write-Warning -Message "Failed to fetch $local:ImageSrc"'
+            @(Get-UrlRedactionViolation -Source $scopedWarn -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M4b\]'
 
             $spoofedName = 'Write-Warning -Message "Get-BridgeSanitizedDisplayUrl $ImageSrc"'
             @(Get-UrlRedactionViolation -Source $spoofedName -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M4b\]'
@@ -450,6 +391,33 @@ function Invoke-Unrelated { $s = @{ Message = 'ok' } }
 Write-Warning @s
 '@
             @(Get-UrlRedactionViolation -Source $nestedShadow -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M4b\]'
+
+            $deferredBlock = @'
+$s = @{ Message = "Failed $ImageSrc" }
+$deferred = { $s = @{ Message = 'ok' } }
+Write-Warning @s
+'@
+            @(Get-UrlRedactionViolation -Source $deferredBlock -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M4b\]'
+
+            $tryBodyClear = @'
+$s = @{ Message = "Failed $ImageSrc" }
+try {
+    throw 'fail'
+    $s = @{ Message = 'ok' }
+} catch {}
+Write-Warning @s
+'@
+            @(Get-UrlRedactionViolation -Source $tryBodyClear -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M4b\]'
+
+            $oppositeBranchClear = @'
+$s = @{ Message = "Failed $ImageSrc" }
+if ($false) {
+    $s = @{ Message = 'ok' }
+} else {
+    Write-Warning @s
+}
+'@
+            @(Get-UrlRedactionViolation -Source $oppositeBranchClear -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M4b\]'
 
             $mutatedSplat = @'
 $s = @{ Message = 'ok' }
@@ -465,13 +433,6 @@ Write-Warning @s
 '@
             @(Get-UrlRedactionViolation -Source $indexedMutatedSplat -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M4b\]'
 
-            $conditionalClearSplat = @'
-$s = @{ Message = "Failed $ImageSrc" }
-if ($false) { $s = @{ Message = 'ok' } }
-Write-Warning @s
-'@
-            @(Get-UrlRedactionViolation -Source $conditionalClearSplat -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M4b\]'
-
             $errorRecordRaw = @'
 $r = [System.Management.Automation.ErrorRecord]::new(
     [System.Exception]::new("Failed $ImageSrc"), 'id', 0, $null
@@ -484,14 +445,22 @@ Write-Error -ErrorRecord $r
             @(Get-UrlRedactionViolation -Source $rawThrow -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M4b\]'
         }
 
-        It -Name 'Accepts diagnostic messages and clean splats routed through Get-BridgeSanitizedDisplayUrl' -Test {
+        It -Name 'Accepts diagnostic messages, clean splats, and dominating same-branch or unconditional replacements routed through Get-BridgeSanitizedDisplayUrl' -Test {
             $safe = @'
 $safeUrl = Get-BridgeSanitizedDisplayUrl -Url $ImageSrc -BaseUrl $BaseUrl
 Write-Warning -Message "Failed to fetch $safeUrl"
-Write-Warning -Message "Direct $(Get-BridgeSanitizedDisplayUrl -Url $ImageSrc -BaseUrl $BaseUrl)"
+Write-Warning -Message "Direct $(Get-BridgeSanitizedDisplayUrl -Url $local:ImageSrc -BaseUrl $BaseUrl)"
 $s = @{ Message = 'ok' }
 $s.Message = "Safe $safeUrl"
 Write-Warning @s
+$replaced = @{ Message = "Failed $ImageSrc" }
+$replaced = @{ Message = 'ok' }
+Write-Warning @replaced
+$branchSafe = @{ Message = "Failed $ImageSrc" }
+if ($true) {
+    $branchSafe = @{ Message = 'ok' }
+    Write-Warning @branchSafe
+}
 '@
             @(Get-UrlRedactionViolation -Source $safe -Path 'BridgeWatcher/Private/Sample.ps1') | Should -BeNullOrEmpty
         }
