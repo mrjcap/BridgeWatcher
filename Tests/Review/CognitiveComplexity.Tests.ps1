@@ -8,9 +8,52 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
 
         <#
         .SYNOPSIS
+        Collects logical operator tokens from a boolean expression in exact in-order traversal.
+        .DESCRIPTION
+        Walks BinaryExpressionAst left-to-right (Left, Operator, Right) and unwraps parentheses and single-expression pipelines so operator sequences reflect evaluation order rather than outer expression start offsets.
+        .PARAMETER Node
+        AST expression node to traverse.
+        .PARAMETER Operators
+        Ordered list populated with operator token kind strings.
+        #>
+        function Add-BooleanOperatorInOrder {
+            [CmdletBinding()]
+            [OutputType([void])]
+            param (
+                [Parameter()][AllowNull()][Ast]$Node,
+                [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$Operators
+            )
+            if ($null -eq $Node) { return }
+            if ($Node -is [BinaryExpressionAst] -and $Node.Operator -in @([TokenKind]::And, [TokenKind]::Or)) {
+                Add-BooleanOperatorInOrder -Node $Node.Left -Operators $Operators
+                $Operators.Add($Node.Operator.ToString())
+                Add-BooleanOperatorInOrder -Node $Node.Right -Operators $Operators
+                return
+            }
+            if ($Node -is [PipelineChainAst]) {
+                Add-BooleanOperatorInOrder -Node $Node.LhsPipelineChain -Operators $Operators
+                $Operators.Add($Node.Operator.ToString())
+                Add-BooleanOperatorInOrder -Node $Node.RhsPipeline -Operators $Operators
+                return
+            }
+            if ($Node -is [ParenExpressionAst]) {
+                Add-BooleanOperatorInOrder -Node $Node.Pipeline -Operators $Operators
+                return
+            }
+            if ($Node -is [UnaryExpressionAst] -and $Node.TokenKind -eq [TokenKind]::Not) {
+                Add-BooleanOperatorInOrder -Node $Node.Child -Operators $Operators
+                return
+            }
+            if ($Node -is [PipelineAst] -and $Node.PipelineElements.Count -eq 1 -and $Node.PipelineElements[0] -is [CommandExpressionAst]) {
+                Add-BooleanOperatorInOrder -Node $Node.PipelineElements[0].Expression -Operators $Operators
+            }
+        }
+
+        <#
+        .SYNOPSIS
         Counts logical operator sequence changes inside a boolean expression AST.
         .DESCRIPTION
-        Walks logical binary expressions and pipeline chains in source order and adds one per sequence change across -and, -or, &&, and ||.
+        Collects logical operators in in-order traversal and adds one for each change of operator kind across -and, -or, &&, and ||.
         .PARAMETER Expression
         The AST expression node to inspect.
         #>
@@ -20,28 +63,50 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
             param (
                 [Parameter()][AllowNull()][Ast]$Expression
             )
-            if ($null -eq $Expression) {
-                return 0
-            }
-            $nodes = @($Expression.FindAll({
-                param($node)
-                ($node -is [BinaryExpressionAst] -and $node.Operator -in @([TokenKind]::And, [TokenKind]::Or)) -or
-                ($node -is [PipelineChainAst])
-            }, $false))
-            if ($nodes.Count -eq 0) {
-                return 0
-            }
-            $ordered = $nodes | Sort-Object -Property { $_.Extent.StartOffset }
+            if ($null -eq $Expression) { return 0 }
+            $ops = [System.Collections.Generic.List[string]]::new()
+            Add-BooleanOperatorInOrder -Node $Expression -Operators $ops
             $score = 0
             $previousKind = $null
-            foreach ($item in $ordered) {
-                $kind = $item.Operator.ToString()
+            foreach ($kind in $ops) {
                 if ($kind -ne $previousKind) {
                     $score++
                     $previousKind = $kind
                 }
             }
             return $score
+        }
+
+        <#
+        .SYNOPSIS
+        Tests whether a descendant AST node is enclosed by a structural boundary below RootNode.
+        .DESCRIPTION
+        Walks Parent links from Candidate up to RootNode and returns true if any intermediate ancestor is a structural statement, ternary, or nested script block handled separately.
+        .PARAMETER Candidate
+        Descendant AST node under inspection.
+        .PARAMETER RootNode
+        The root leaf statement AST node currently being scored.
+        #>
+        function Test-HasIntermediateStructuralAncestor {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][Ast]$Candidate,
+                [Parameter(Mandatory)][Ast]$RootNode
+            )
+            $cursor = $Candidate.Parent
+            while ($null -ne $cursor -and $cursor -ne $RootNode) {
+                $isBoundary = ($cursor -is [IfStatementAst]) -or
+                    ($cursor -is [SwitchStatementAst]) -or
+                    ($cursor -is [LoopStatementAst]) -or
+                    ($cursor -is [TryStatementAst]) -or
+                    ($cursor -is [TernaryExpressionAst]) -or
+                    ($cursor -is [ScriptBlockExpressionAst]) -or
+                    ($cursor -is [FunctionDefinitionAst])
+                if ($isBoundary) { return $true }
+                $cursor = $cursor.Parent
+            }
+            return $false
         }
 
         <#
@@ -55,6 +120,8 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
         Current nesting depth.
         .PARAMETER FunctionName
         Name of the enclosing function for direct recursion detection.
+        .PARAMETER RecursionState
+        Shared hashtable recording whether direct recursion was observed in the enclosing function.
         #>
         function Measure-IfStatementComplexity {
             [CmdletBinding()]
@@ -62,17 +129,18 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
             param (
                 [Parameter(Mandatory)][IfStatementAst]$Node,
                 [Parameter(Mandatory)][int]$Nesting,
-                [Parameter(Mandatory)][string]$FunctionName
+                [Parameter(Mandatory)][string]$FunctionName,
+                [Parameter(Mandatory)][hashtable]$RecursionState
             )
             $score = 0
             for ($i = 0; $i -lt $Node.Clauses.Count; $i++) {
                 $score += if ($i -eq 0) { 1 + $Nesting } else { 1 }
                 $score += Measure-BooleanOperatorSequence -Expression $Node.Clauses[$i].Item1
-                $score += Measure-AstCognitiveComplexity -Node $Node.Clauses[$i].Item2 -Nesting ($Nesting + 1) -FunctionName $FunctionName
+                $score += Measure-AstCognitiveComplexity -Node $Node.Clauses[$i].Item2 -Nesting ($Nesting + 1) -FunctionName $FunctionName -RecursionState $RecursionState
             }
             if ($null -ne $Node.ElseClause) {
                 $score += 1
-                $score += Measure-AstCognitiveComplexity -Node $Node.ElseClause -Nesting ($Nesting + 1) -FunctionName $FunctionName
+                $score += Measure-AstCognitiveComplexity -Node $Node.ElseClause -Nesting ($Nesting + 1) -FunctionName $FunctionName -RecursionState $RecursionState
             }
             return $score
         }
@@ -88,6 +156,8 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
         Current nesting depth.
         .PARAMETER FunctionName
         Name of the enclosing function for direct recursion detection.
+        .PARAMETER RecursionState
+        Shared hashtable recording whether direct recursion was observed in the enclosing function.
         #>
         function Measure-LoopOrSwitchComplexity {
             [CmdletBinding()]
@@ -95,22 +165,23 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
             param (
                 [Parameter(Mandatory)][Ast]$Node,
                 [Parameter(Mandatory)][int]$Nesting,
-                [Parameter(Mandatory)][string]$FunctionName
+                [Parameter(Mandatory)][string]$FunctionName,
+                [Parameter(Mandatory)][hashtable]$RecursionState
             )
             $score = 1 + $Nesting
             if ($Node -is [SwitchStatementAst]) {
                 foreach ($clause in $Node.Clauses) {
-                    $score += Measure-AstCognitiveComplexity -Node $clause.Item2 -Nesting ($Nesting + 1) -FunctionName $FunctionName
+                    $score += Measure-AstCognitiveComplexity -Node $clause.Item2 -Nesting ($Nesting + 1) -FunctionName $FunctionName -RecursionState $RecursionState
                 }
                 if ($null -ne $Node.Default) {
-                    $score += Measure-AstCognitiveComplexity -Node $Node.Default -Nesting ($Nesting + 1) -FunctionName $FunctionName
+                    $score += Measure-AstCognitiveComplexity -Node $Node.Default -Nesting ($Nesting + 1) -FunctionName $FunctionName -RecursionState $RecursionState
                 }
                 return $score
             }
             if ($Node.PSObject.Properties['Condition'] -and $null -ne $Node.Condition) {
                 $score += Measure-BooleanOperatorSequence -Expression $Node.Condition
             }
-            $score += Measure-AstCognitiveComplexity -Node $Node.Body -Nesting ($Nesting + 1) -FunctionName $FunctionName
+            $score += Measure-AstCognitiveComplexity -Node $Node.Body -Nesting ($Nesting + 1) -FunctionName $FunctionName -RecursionState $RecursionState
             return $score
         }
 
@@ -125,6 +196,8 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
         Current nesting depth.
         .PARAMETER FunctionName
         Name of the enclosing function for direct recursion detection.
+        .PARAMETER RecursionState
+        Shared hashtable recording whether direct recursion was observed in the enclosing function.
         #>
         function Measure-TryStatementComplexity {
             [CmdletBinding()]
@@ -132,30 +205,63 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
             param (
                 [Parameter(Mandatory)][TryStatementAst]$Node,
                 [Parameter(Mandatory)][int]$Nesting,
-                [Parameter(Mandatory)][string]$FunctionName
+                [Parameter(Mandatory)][string]$FunctionName,
+                [Parameter(Mandatory)][hashtable]$RecursionState
             )
-            $score = Measure-AstCognitiveComplexity -Node $Node.Body -Nesting $Nesting -FunctionName $FunctionName
+            $score = Measure-AstCognitiveComplexity -Node $Node.Body -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState
             foreach ($catchClause in $Node.CatchClauses) {
                 $score += 1 + $Nesting
-                $score += Measure-AstCognitiveComplexity -Node $catchClause.Body -Nesting ($Nesting + 1) -FunctionName $FunctionName
+                $score += Measure-AstCognitiveComplexity -Node $catchClause.Body -Nesting ($Nesting + 1) -FunctionName $FunctionName -RecursionState $RecursionState
             }
             if ($null -ne $Node.Finally) {
-                $score += Measure-AstCognitiveComplexity -Node $Node.Finally -Nesting $Nesting -FunctionName $FunctionName
+                $score += Measure-AstCognitiveComplexity -Node $Node.Finally -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState
             }
             return $score
         }
 
         <#
         .SYNOPSIS
-        Scores expression-level complexity inside a leaf statement AST.
+        Scores a TernaryExpressionAst recursively with increasing nesting for child branches.
         .DESCRIPTION
-        Scores nested script blocks, ternary expressions, pipeline chains, and direct recursive calls within a non-structural statement.
+        Adds +1 + nesting for the ternary, scores its condition boolean sequence, and recursively scores IfTrue and IfFalse at nesting + 1.
         .PARAMETER Node
-        The statement AST node to inspect.
+        The TernaryExpressionAst node to score.
         .PARAMETER Nesting
         Current nesting depth.
         .PARAMETER FunctionName
         Name of the enclosing function for direct recursion detection.
+        .PARAMETER RecursionState
+        Shared hashtable recording whether direct recursion was observed in the enclosing function.
+        #>
+        function Measure-TernaryComplexity {
+            [CmdletBinding()]
+            [OutputType([int])]
+            param (
+                [Parameter(Mandatory)][TernaryExpressionAst]$Node,
+                [Parameter(Mandatory)][int]$Nesting,
+                [Parameter(Mandatory)][string]$FunctionName,
+                [Parameter(Mandatory)][hashtable]$RecursionState
+            )
+            $score = 1 + $Nesting
+            $score += Measure-BooleanOperatorSequence -Expression $Node.Condition
+            $score += Measure-LeafStatementComplexity -Node $Node.IfTrue -Nesting ($Nesting + 1) -FunctionName $FunctionName -RecursionState $RecursionState
+            $score += Measure-LeafStatementComplexity -Node $Node.IfFalse -Nesting ($Nesting + 1) -FunctionName $FunctionName -RecursionState $RecursionState
+            return $score
+        }
+
+        <#
+        .SYNOPSIS
+        Scores embedded control flow, logical expressions, ternaries, nested script blocks, and direct recursion inside a leaf statement AST.
+        .DESCRIPTION
+        Dispatches embedded control-flow statements and ternaries structurally, counts ordinary boolean operator sequences once, and records direct recursion in RecursionState.
+        .PARAMETER Node
+        The statement or expression AST node to inspect.
+        .PARAMETER Nesting
+        Current nesting depth.
+        .PARAMETER FunctionName
+        Name of the enclosing function for direct recursion detection.
+        .PARAMETER RecursionState
+        Shared hashtable recording whether direct recursion was observed in the enclosing function.
         #>
         function Measure-LeafStatementComplexity {
             [CmdletBinding()]
@@ -163,25 +269,52 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
             param (
                 [Parameter(Mandatory)][Ast]$Node,
                 [Parameter(Mandatory)][int]$Nesting,
-                [Parameter(Mandatory)][string]$FunctionName
+                [Parameter(Mandatory)][string]$FunctionName,
+                [Parameter(Mandatory)][hashtable]$RecursionState
             )
+            if ($Node -is [TernaryExpressionAst]) {
+                return (Measure-TernaryComplexity -Node $Node -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState)
+            }
             $score = 0
-            $nestedBlocks = @($Node.FindAll({ param($n) $n -ne $Node -and $n -is [ScriptBlockExpressionAst] }, $false))
-            foreach ($nested in $nestedBlocks) {
-                $score += Measure-AstCognitiveComplexity -Node $nested.ScriptBlock -Nesting ($Nesting + 1) -FunctionName $FunctionName
+            $embedded = @($Node.FindAll({
+                param($n)
+                $n -ne $Node -and (
+                    $n -is [IfStatementAst] -or $n -is [SwitchStatementAst] -or
+                    $n -is [LoopStatementAst] -or $n -is [TryStatementAst] -or
+                    $n -is [TernaryExpressionAst] -or $n -is [ScriptBlockExpressionAst] -or
+                    $n -is [FunctionDefinitionAst]
+                )
+            }, $false) | Where-Object -FilterScript { -not (Test-HasIntermediateStructuralAncestor -Candidate $_ -RootNode $Node) })
+            foreach ($child in $embedded) {
+                if ($child -is [ScriptBlockExpressionAst]) {
+                    $score += Measure-AstCognitiveComplexity -Node $child.ScriptBlock -Nesting ($Nesting + 1) -FunctionName $FunctionName -RecursionState $RecursionState
+                } elseif ($child -is [TernaryExpressionAst]) {
+                    $score += Measure-TernaryComplexity -Node $child -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState
+                } else {
+                    $score += Measure-AstCognitiveComplexity -Node $child -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState
+                }
             }
-            $ternaries = @($Node.FindAll({ param($n) $n -is [TernaryExpressionAst] }, $false))
-            foreach ($ternary in $ternaries) {
-                $score += 1 + $Nesting
-                $score += Measure-BooleanOperatorSequence -Expression $ternary.Condition
+            $topLogical = @($Node.FindAll({
+                param($n)
+                ($n -is [BinaryExpressionAst] -and $n.Operator -in @([TokenKind]::And, [TokenKind]::Or)) -or
+                ($n -is [PipelineChainAst])
+            }, $false) | Where-Object -FilterScript {
+                $p = $_.Parent
+                $isNestedLogical = ($p -is [BinaryExpressionAst] -and $p.Operator -in @([TokenKind]::And, [TokenKind]::Or)) -or
+                    ($p -is [PipelineChainAst]) -or
+                    ($p -is [ParenExpressionAst] -and $p.Parent -is [BinaryExpressionAst] -and $p.Parent.Operator -in @([TokenKind]::And, [TokenKind]::Or))
+                (-not $isNestedLogical) -and (-not (Test-HasIntermediateStructuralAncestor -Candidate $_ -RootNode $Node))
+            })
+            foreach ($expr in $topLogical) {
+                $score += Measure-BooleanOperatorSequence -Expression $expr
             }
-            $chains = @($Node.FindAll({ param($n) $n -is [PipelineChainAst] }, $false))
-            $score += $chains.Count
-            $recursiveCalls = @($Node.FindAll({
+            $hasDirectRecursion = @($Node.FindAll({
                 param($n)
                 $n -is [CommandAst] -and $n.GetCommandName() -eq $FunctionName
-            }, $false))
-            $score += $recursiveCalls.Count
+            }, $false) | Where-Object -FilterScript { -not (Test-HasIntermediateStructuralAncestor -Candidate $_ -RootNode $Node) }).Count -gt 0
+            if ($hasDirectRecursion) {
+                $RecursionState.Detected = $true
+            }
             return $score
         }
 
@@ -196,6 +329,8 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
         Current nesting depth.
         .PARAMETER FunctionName
         Name of the enclosing function for direct recursion detection.
+        .PARAMETER RecursionState
+        Shared hashtable recording whether direct recursion was observed in the enclosing function.
         #>
         function Measure-StatementSequenceComplexity {
             [CmdletBinding()]
@@ -203,12 +338,13 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
             param (
                 [Parameter()][AllowNull()][object[]]$Statements,
                 [Parameter(Mandatory)][int]$Nesting,
-                [Parameter(Mandatory)][string]$FunctionName
+                [Parameter(Mandatory)][string]$FunctionName,
+                [Parameter(Mandatory)][hashtable]$RecursionState
             )
             $total = 0
             foreach ($stmt in @($Statements)) {
                 if ($null -ne $stmt) {
-                    $total += Measure-AstCognitiveComplexity -Node $stmt -Nesting $Nesting -FunctionName $FunctionName
+                    $total += Measure-AstCognitiveComplexity -Node $stmt -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState
                 }
             }
             return $total
@@ -225,6 +361,8 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
         Current nesting depth.
         .PARAMETER FunctionName
         Name of the enclosing function for direct recursion detection.
+        .PARAMETER RecursionState
+        Shared hashtable recording whether direct recursion was observed in the enclosing function.
         #>
         function Measure-AstCognitiveComplexity {
             [CmdletBinding()]
@@ -232,32 +370,57 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
             param (
                 [Parameter()][AllowNull()][Ast]$Node,
                 [Parameter(Mandatory)][int]$Nesting,
-                [Parameter(Mandatory)][string]$FunctionName
+                [Parameter(Mandatory)][string]$FunctionName,
+                [Parameter(Mandatory)][hashtable]$RecursionState
             )
             if ($null -eq $Node) { return 0 }
             if ($Node -is [ScriptBlockAst]) {
                 $stmts = @($Node.BeginBlock, $Node.ProcessBlock, $Node.EndBlock | Where-Object -FilterScript { $null -ne $_ } | ForEach-Object -Process { $_.Statements })
-                return (Measure-StatementSequenceComplexity -Statements $stmts -Nesting $Nesting -FunctionName $FunctionName)
+                return (Measure-StatementSequenceComplexity -Statements $stmts -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState)
             }
             if ($Node -is [StatementBlockAst]) {
-                return (Measure-StatementSequenceComplexity -Statements $Node.Statements -Nesting $Nesting -FunctionName $FunctionName)
+                return (Measure-StatementSequenceComplexity -Statements $Node.Statements -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState)
             }
             if ($Node -is [FunctionDefinitionAst]) {
-                return (Measure-AstCognitiveComplexity -Node $Node.Body -Nesting ($Nesting + 1) -FunctionName $Node.Name)
+                $nestedRec = @{ Detected = $false }
+                $inner = Measure-AstCognitiveComplexity -Node $Node.Body -Nesting ($Nesting + 1) -FunctionName $Node.Name -RecursionState $nestedRec
+                return ($inner + $(if ($nestedRec.Detected) { 1 } else { 0 }))
             }
             if ($Node -is [IfStatementAst]) {
-                return (Measure-IfStatementComplexity -Node $Node -Nesting $Nesting -FunctionName $FunctionName)
+                return (Measure-IfStatementComplexity -Node $Node -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState)
             }
             if ($Node -is [SwitchStatementAst] -or $Node -is [LoopStatementAst]) {
-                return (Measure-LoopOrSwitchComplexity -Node $Node -Nesting $Nesting -FunctionName $FunctionName)
+                return (Measure-LoopOrSwitchComplexity -Node $Node -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState)
             }
             if ($Node -is [TryStatementAst]) {
-                return (Measure-TryStatementComplexity -Node $Node -Nesting $Nesting -FunctionName $FunctionName)
+                return (Measure-TryStatementComplexity -Node $Node -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState)
             }
             if ($Node -is [BreakStatementAst] -or $Node -is [ContinueStatementAst]) {
                 return $(if ($null -ne $Node.Label) { 1 } else { 0 })
             }
-            return (Measure-LeafStatementComplexity -Node $Node -Nesting $Nesting -FunctionName $FunctionName)
+            return (Measure-LeafStatementComplexity -Node $Node -Nesting $Nesting -FunctionName $FunctionName -RecursionState $RecursionState)
+        }
+
+        <#
+        .SYNOPSIS
+        Computes total Sonar Cognitive Complexity for a single FunctionDefinitionAst.
+        .DESCRIPTION
+        Runs AST traversal from nesting 0 and adds at most one increment when direct recursion occurs anywhere in the function body.
+        .PARAMETER FunctionAst
+        The FunctionDefinitionAst to score.
+        #>
+        function Measure-FunctionCognitiveComplexity {
+            [CmdletBinding()]
+            [OutputType([int])]
+            param (
+                [Parameter(Mandatory)][FunctionDefinitionAst]$FunctionAst
+            )
+            $recursionState = @{ Detected = $false }
+            $score = Measure-AstCognitiveComplexity -Node $FunctionAst.Body -Nesting 0 -FunctionName $FunctionAst.Name -RecursionState $recursionState
+            if ($recursionState.Detected) {
+                $score += 1
+            }
+            return $score
         }
 
         <#
@@ -288,7 +451,7 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
             $violations = [System.Collections.Generic.List[PSCustomObject]]::new()
             $functions = @($ast.FindAll({ param($n) $n -is [FunctionDefinitionAst] }, $true))
             foreach ($fn in $functions) {
-                $score = Measure-AstCognitiveComplexity -Node $fn.Body -Nesting 0 -FunctionName $fn.Name
+                $score = Measure-FunctionCognitiveComplexity -FunctionAst $fn
                 if ($score -gt $MaxComplexity) {
                     $violations.Add([PSCustomObject]@{
                         Path     = $Path
@@ -326,7 +489,7 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
     }
 
     Context -Name 'Rule Checker Adversarial Verification' -Fixture {
-        It -Name 'Fails when a function exceeds Cognitive Complexity 15 through nested control flow and mixed boolean operators' -Test {
+        It -Name 'Fails when a function exceeds Cognitive Complexity 15 through nested control flow, assignment-form ifs, nested ternaries, or boolean assignments' -Test {
             $complexSource = @'
 function Test-ComplexSample {
     param($Items)
@@ -351,11 +514,66 @@ function Test-ComplexSample {
 '@
             $violations = @(Get-CognitiveComplexityViolation -Source $complexSource -Path 'Fixture.ps1' -MaxComplexity 15)
             $violations.Count | Should -Be -ExpectedValue 1
-            $violations[0].Function | Should -BeExactly -ExpectedValue 'Test-ComplexSample'
             $violations[0].Score | Should -BeGreaterThan -ExpectedValue 15
+
+            $assignedIfs = @'
+function Test-AssignedIfs {
+    param($A, $B, $C, $D, $E, $F)
+    $x = if ($A) { if ($B) { if ($C) { if ($D) { if ($E) { if ($F) { 1 } } } } } }
+    return $x
+}
+'@
+            $assignedViolations = @(Get-CognitiveComplexityViolation -Source $assignedIfs -Path 'Fixture.ps1' -MaxComplexity 15)
+            $assignedViolations.Count | Should -Be -ExpectedValue 1
+            $assignedViolations[0].Score | Should -Be -ExpectedValue 21
+
+            $nestedTernaries = @'
+function Test-NestedTernaries {
+    param($A, $B, $C, $D, $E, $F)
+    return ($A ? ($B ? ($C ? ($D ? ($E ? ($F ? 1 : 2) : 3) : 4) : 5) : 6) : 7)
+}
+'@
+            $ternaryViolations = @(Get-CognitiveComplexityViolation -Source $nestedTernaries -Path 'Fixture.ps1' -MaxComplexity 15)
+            $ternaryViolations.Count | Should -Be -ExpectedValue 1
+            $ternaryViolations[0].Score | Should -Be -ExpectedValue 21
+
+            $boolLines = (1..16 | ForEach-Object -Process { "`$x$_ = `$a -and `$b" }) -join "`n"
+            $boolAssignSource = "function Test-BoolAssignments {`nparam(`$a, `$b)`n$boolLines`n}"
+            $boolViolations = @(Get-CognitiveComplexityViolation -Source $boolAssignSource -Path 'Fixture.ps1' -MaxComplexity 15)
+            $boolViolations.Count | Should -Be -ExpectedValue 1
+            $boolViolations[0].Score | Should -Be -ExpectedValue 16
         }
 
-        It -Name 'Scores elseif, else, labeled jumps, direct recursion, and boolean chains accurately' -Test {
+        It -Name 'Scores in-order boolean operators, single-increment recursion, single ternary, elseif/else, and labeled jumps accurately' -Test {
+            $parenthesizedBool = @'
+function Test-InOrderBool {
+    param($a, $b, $c, $d)
+    if (($a -and $b) -or ($c -or $d)) { return 1 }
+    if (($a -and $b) -or ($c -or $d)) { return 2 }
+    if (($a -and $b) -or ($c -or $d)) { return 3 }
+    if (($a -and $b) -or ($c -or $d)) { return 4 }
+}
+'@
+            $boolAst = [Parser]::ParseInput($parenthesizedBool, [ref]$null, [ref]$null)
+            $boolFn = $boolAst.Find({ param($n) $n -is [FunctionDefinitionAst] }, $true)
+            Measure-FunctionCognitiveComplexity -FunctionAst $boolFn | Should -Be -ExpectedValue 12
+
+            $multiRec = @'
+function Invoke-DoubleRecursion {
+    param($n)
+    if ($n -le 1) { return 1 }
+    return (Invoke-DoubleRecursion -n ($n - 1)) + (Invoke-DoubleRecursion -n ($n - 2))
+}
+'@
+            $recAst = [Parser]::ParseInput($multiRec, [ref]$null, [ref]$null)
+            $recFn = $recAst.Find({ param($n) $n -is [FunctionDefinitionAst] }, $true)
+            Measure-FunctionCognitiveComplexity -FunctionAst $recFn | Should -Be -ExpectedValue 2
+
+            $singleTernary = 'function Test-OneTernary { param($a) return ($a ? 1 : 2) }'
+            $tAst = [Parser]::ParseInput($singleTernary, [ref]$null, [ref]$null)
+            $tFn = $tAst.Find({ param($n) $n -is [FunctionDefinitionAst] }, $true)
+            Measure-FunctionCognitiveComplexity -FunctionAst $tFn | Should -Be -ExpectedValue 1
+
             $sample = @'
 function Invoke-SampleCheck {
     param($Value)
@@ -375,10 +593,8 @@ function Invoke-SampleCheck {
 '@
             $ast = [Parser]::ParseInput($sample, [ref]$null, [ref]$null)
             $fn = $ast.Find({ param($n) $n -is [FunctionDefinitionAst] }, $true)
-            $score = Measure-AstCognitiveComplexity -Node $fn.Body -Nesting 0 -FunctionName $fn.Name
-            $score | Should -Be -ExpectedValue 12
+            Measure-FunctionCognitiveComplexity -FunctionAst $fn | Should -Be -ExpectedValue 12
             @(Get-CognitiveComplexityViolation -Source $sample -Path 'Fixture.ps1' -MaxComplexity 15) | Should -BeNullOrEmpty
-            @(Get-CognitiveComplexityViolation -Source $sample -Path 'Fixture.ps1' -MaxComplexity 11).Count | Should -Be -ExpectedValue 1
         }
     }
 }

@@ -181,7 +181,8 @@ Describe -Name "Disposable Resource Cleanup Review" -Fixture {
             $constructorNodes = $ast.FindAll({
                 param($node)
                 $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
-                $node.Member.Name -eq 'new' -and
+                $node.Member -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                $node.Member.Value -eq 'new' -and
                 $node.Expression -is [System.Management.Automation.Language.TypeExpressionAst] -and
                 $node.Expression.TypeName.FullName -match '\b(HttpWebRequest|HttpWebResponse|WebClient|StreamReader|StreamWriter|Mutex|FileStream)\b'
             }, $true)
@@ -199,13 +200,39 @@ Describe -Name "Disposable Resource Cleanup Review" -Fixture {
             $methodNodes = $ast.FindAll({
                 param($node)
                 $node -is [System.Management.Automation.Language.MemberExpressionAst] -and
-                $node.Member.Name -in @('GetResponse', 'GetResponseStream')
+                $node.Member -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                $node.Member.Value -in @('GetResponse', 'GetResponseStream')
             }, $true)
             $targetNodes += $methodNodes
 
             foreach ($node in $targetNodes) {
                 $varName = Find-AssignmentVariable -node $node
                 Assert-VariableIsDisposed -varName $varName -node $node -file $file
+            }
+        }
+    }
+
+    Context -Name "Constructor Audit Adversarial Verification" -Fixture {
+        It -Name "Detects undisposed Mutex and FileStream ::new() constructor allocations" -Test {
+            $sample = @'
+function Test-Leak {
+    $m = [System.Threading.Mutex]::new($false, 'bw-test')
+    $fs = [System.IO.FileStream]::new('a.tmp', [System.IO.FileMode]::Open)
+}
+'@
+            $ast = [System.Management.Automation.Language.Parser]::ParseInput($sample, [ref]$null, [ref]$null)
+            $ctors = @($ast.FindAll({
+                param($node)
+                $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+                $node.Member -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                $node.Member.Value -eq 'new' -and
+                $node.Expression -is [System.Management.Automation.Language.TypeExpressionAst] -and
+                $node.Expression.TypeName.FullName -match '\b(HttpWebRequest|HttpWebResponse|WebClient|StreamReader|StreamWriter|Mutex|FileStream)\b'
+            }, $true))
+            $ctors.Count | Should -Be -ExpectedValue 2
+            foreach ($ctor in $ctors) {
+                $varName = Find-AssignmentVariable -node $ctor
+                { Assert-LocalVariableIsDisposed -varName $varName -node $ctor } | Should -Throw
             }
         }
     }
