@@ -120,26 +120,26 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
 
         <#
         .SYNOPSIS
-        Tests whether an assignment targets a member or index entry of SplatName.
+        Tests whether an assignment targets a member or index entry of SplatIdentity.
         .DESCRIPTION
-        Matches both $s.Message and $s['Message'] style mutations on SplatName.
+        Matches both $s.Message and $s['Message'] style mutations preserving scope identity.
         .PARAMETER LeftAst
         Left-hand AST of an assignment.
-        .PARAMETER SplatName
-        Unqualified splat variable name.
+        .PARAMETER SplatIdentity
+        Canonical scope-preserving splat identifier.
         #>
         function Test-IsSplatEntryTarget {
             [CmdletBinding()]
             [OutputType([bool])]
             param (
                 [Parameter(Mandatory)][Ast]$LeftAst,
-                [Parameter(Mandatory)][string]$SplatName
+                [Parameter(Mandatory)][string]$SplatIdentity
             )
             if ($LeftAst -is [MemberExpressionAst] -and $LeftAst.Expression -is [VariableExpressionAst]) {
-                return ((Get-UnqualifiedVariableName -UserPath $LeftAst.Expression.VariablePath.UserPath) -eq $SplatName)
+                return ((Get-CanonicalSplatIdentity -UserPath $LeftAst.Expression.VariablePath.UserPath) -eq $SplatIdentity)
             }
             if ($LeftAst -is [IndexExpressionAst] -and $LeftAst.Target -is [VariableExpressionAst]) {
-                return ((Get-UnqualifiedVariableName -UserPath $LeftAst.Target.VariablePath.UserPath) -eq $SplatName)
+                return ((Get-CanonicalSplatIdentity -UserPath $LeftAst.Target.VariablePath.UserPath) -eq $SplatIdentity)
             }
             return $false
         }
@@ -148,19 +148,19 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
         .SYNOPSIS
         Checks whether a splatted hashtable variable carries an unsanitized raw URL at CommandNode.
         .DESCRIPTION
-        Tracks local-scope initializers and member or indexed mutations preceding CommandNode (excluding nested functions and deferred scriptblocks), allowing only dominating whole-splat '=' reassignments without self-merge to clear prior raw URL taint.
-        .PARAMETER SplatName
-        Unqualified splat variable name.
+        Tracks local-scope initializers and member or indexed mutations preceding CommandNode while preserving scope identity (local vs global:/script:) and allowing only dominating whole-splat '=' reassignments without self-merge to clear prior raw URL taint.
+        .PARAMETER SplatIdentity
+        Canonical scope-preserving splat identifier.
         .PARAMETER CommandNode
         Sink CommandAst being inspected.
         .PARAMETER ScopeAst
-        Enclosing function or script AST.
+        Enclosing function, scriptblock, or script AST.
         #>
         function Test-SplatCarriesUnsanitizedUrl {
             [CmdletBinding()]
             [OutputType([bool])]
             param (
-                [Parameter(Mandatory)][string]$SplatName,
+                [Parameter(Mandatory)][string]$SplatIdentity,
                 [Parameter(Mandatory)][Ast]$CommandNode,
                 [Parameter(Mandatory)][Ast]$ScopeAst
             )
@@ -169,10 +169,10 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
             foreach ($a in $assigns) {
                 if ($a.Extent.StartOffset -ge $CommandNode.Extent.StartOffset) { break }
                 $dominates = Test-StatementDominatesCommand -StatementNode $a -CommandNode $CommandNode -ScopeAst $ScopeAst
-                if ($a.Left -is [VariableExpressionAst] -and (Get-UnqualifiedVariableName -UserPath $a.Left.VariablePath.UserPath) -eq $SplatName) {
+                if ($a.Left -is [VariableExpressionAst] -and (Get-CanonicalSplatIdentity -UserPath $a.Left.VariablePath.UserPath) -eq $SplatIdentity) {
                     $rhsRaw = Test-AstContainsUnsanitizedRawUrl -Node $a.Right
                     $selfMerged = @($a.Right.FindAll({ param($n) $n -is [VariableExpressionAst] }, $true) |
-                        Where-Object -FilterScript { (Get-UnqualifiedVariableName -UserPath $_.VariablePath.UserPath) -eq $SplatName }).Count -gt 0
+                        Where-Object -FilterScript { (Get-CanonicalSplatIdentity -UserPath $_.VariablePath.UserPath) -eq $SplatIdentity }).Count -gt 0
                     if ($rhsRaw) {
                         $carriesRaw = $true
                     } elseif ($a.Operator -eq [TokenKind]::Equals -and $dominates -and -not $selfMerged) {
@@ -180,7 +180,7 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
                     }
                     continue
                 }
-                if ((Test-IsSplatEntryTarget -LeftAst $a.Left -SplatName $SplatName) -and (Test-AstContainsUnsanitizedRawUrl -Node $a.Right)) {
+                if ((Test-IsSplatEntryTarget -LeftAst $a.Left -SplatIdentity $SplatIdentity) -and (Test-AstContainsUnsanitizedRawUrl -Node $a.Right)) {
                     $carriesRaw = $true
                 }
             }
@@ -191,7 +191,7 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
         .SYNOPSIS
         Checks whether a sink CommandAst passes an unsanitized raw URL directly or through a splat.
         .DESCRIPTION
-        Evaluates direct raw URL tokens in the command and inspects any splatted hashtable variables in the enclosing function or script scope.
+        Evaluates direct raw URL tokens in the command and inspects any splatted hashtable variables in the command's own enclosing function or scriptblock scope.
         .PARAMETER Command
         Sink CommandAst to inspect.
         .PARAMETER RootAst
@@ -205,13 +205,11 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
                 [Parameter(Mandatory)][Ast]$RootAst
             )
             if (Test-AstContainsUnsanitizedRawUrl -Node $Command) { return $true }
-            $scope = $Command.Parent
-            while ($null -ne $scope -and $scope -isnot [FunctionDefinitionAst]) { $scope = $scope.Parent }
-            if ($null -eq $scope) { $scope = $RootAst }
+            $scope = Get-EnclosingExecutionScope -Node $Command -RootAst $RootAst
             foreach ($el in $Command.CommandElements) {
                 if ($el -is [VariableExpressionAst] -and $el.Splatted) {
-                    $name = Get-UnqualifiedVariableName -UserPath $el.VariablePath.UserPath
-                    if (Test-SplatCarriesUnsanitizedUrl -SplatName $name -CommandNode $Command -ScopeAst $scope) {
+                    $identity = Get-CanonicalSplatIdentity -UserPath $el.VariablePath.UserPath
+                    if (Test-SplatCarriesUnsanitizedUrl -SplatIdentity $identity -CommandNode $Command -ScopeAst $scope) {
                         return $true
                     }
                 }
@@ -443,6 +441,31 @@ Write-Error -ErrorRecord $r
 
             $rawThrow = 'throw "Rejected $ImageUrl"'
             @(Get-UrlRedactionViolation -Source $rawThrow -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M4b\]'
+
+            $scopedOverwrite = @'
+function Emit-Sample {
+    $s = @{ Message = "Failed $ImageSrc" }
+    $script:s = @{ Message = 'ok' }
+    Write-Warning @s
+}
+Emit-Sample
+'@
+            @(Get-UrlRedactionViolation -Source $scopedOverwrite -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M4b\]'
+
+            $scriptBlockSplat = @'
+& {
+    $s = @{ Message = "Failed $ImageSrc" }
+    Write-Warning @s
+}
+'@
+            @(Get-UrlRedactionViolation -Source $scriptBlockSplat -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M4b\]'
+
+            $dotSourcedSplat = @'
+$s = @{ Message = 'ok' }
+. { $s = @{ Message = "Failed $ImageSrc" } }
+Write-Warning @s
+'@
+            @(Get-UrlRedactionViolation -Source $dotSourcedSplat -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M4b\]'
         }
 
         It -Name 'Accepts diagnostic messages, clean splats, and dominating same-branch or unconditional replacements routed through Get-BridgeSanitizedDisplayUrl' -Test {
@@ -456,6 +479,9 @@ Write-Warning @s
 $replaced = @{ Message = "Failed $ImageSrc" }
 $replaced = @{ Message = 'ok' }
 Write-Warning @replaced
+$localReplaced = @{ Message = "Failed $ImageSrc" }
+$local:localReplaced = @{ Message = 'ok' }
+Write-Warning @localReplaced
 $branchSafe = @{ Message = "Failed $ImageSrc" }
 if ($true) {
     $branchSafe = @{ Message = 'ok' }

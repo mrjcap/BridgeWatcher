@@ -231,83 +231,97 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
 
         <#
         .SYNOPSIS
-        Evaluates Path entries across an ordered list of top-level merged hashtables.
+        Evaluates exact Path/-Pat/-Pa key safety outcomes across an ordered list of top-level merged hashtables.
         .DESCRIPTION
-        Returns 'Unsafe', 'Safe', or 'None' based on the last Path/-Pa/-Pat key defined in Tables.
+        Returns a case-insensitive hashtable mapping each defined Path-like key name to 'Safe' or 'Unsafe'.
         .PARAMETER Tables
         Top-level HashtableAst nodes supplying splat entries.
         #>
-        function Get-HashtablePathState {
+        function Get-HashtablePathKeyOutcome {
             [CmdletBinding()]
-            [OutputType([string])]
+            [OutputType([hashtable])]
             param (
                 [Parameter(Mandatory)][HashtableAst[]]$Tables
             )
-            $state = 'None'
+            $outcomes = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
             foreach ($table in $Tables) {
                 foreach ($pair in $table.KeyValuePairs) {
                     $key = Get-ConstantStringKey -KeyAst $pair.Item1
                     if ($null -eq $key -or $key -notmatch '^Pa(?:t(?:h)?)?$') { continue }
-                    $state = if (Test-SafeConstantPathArgument -Expression $pair.Item2) { 'Safe' } else { 'Unsafe' }
+                    $outcomes[$key] = if (Test-SafeConstantPathArgument -Expression $pair.Item2) { 'Safe' } else { 'Unsafe' }
                 }
             }
-            return $state
+            return $outcomes
         }
 
         <#
         .SYNOPSIS
-        Evaluates whether a splat assignment right-hand expression defines an unsafe Path key or unsafe positional array element.
+        Describes whether a splat assignment right-hand expression is a hashtable, a static array, or another expression.
         .DESCRIPTION
-        Inspects top-level merged hashtables for Path entries and static array splats for first positional arguments, returning 'Unsafe', 'Safe', or 'None'.
+        Extracts exact Path key outcomes for top-level merged hashtables and positional element safety for static array splats.
         .PARAMETER RightAst
         Right-hand AST of a splat variable assignment.
         #>
-        function Get-SplatRhsPathState {
+        function Get-SplatRhsDescriptor {
             [CmdletBinding()]
-            [OutputType([string])]
+            [OutputType([PSCustomObject])]
             param (
                 [Parameter(Mandatory)][Ast]$RightAst
             )
             $tables = @(Get-TopLevelMergedHashtable -Node $RightAst)
             if ($tables.Count -gt 0) {
-                return (Get-HashtablePathState -Tables $tables)
+                return [PSCustomObject]@{
+                    Kind        = 'Hashtable'
+                    KeyOutcomes = (Get-HashtablePathKeyOutcome -Tables $tables)
+                    ArrayUnsafe = $false
+                }
             }
             $firstElem = Get-StaticArrayFirstElement -Node $RightAst
-            if ($null -eq $firstElem) { return 'None' }
-            if (Test-SafeConstantPathArgument -Expression $firstElem) { return 'Safe' }
-            return 'Unsafe'
+            if ($null -ne $firstElem) {
+                return [PSCustomObject]@{
+                    Kind        = 'Array'
+                    KeyOutcomes = @{}
+                    ArrayUnsafe = (-not (Test-SafeConstantPathArgument -Expression $firstElem))
+                }
+            }
+            return [PSCustomObject]@{
+                Kind        = 'Other'
+                KeyOutcomes = @{}
+                ArrayUnsafe = $false
+            }
         }
 
         <#
         .SYNOPSIS
-        Checks whether an assignment mutates the Path key of SplatName via index or member syntax.
+        Checks whether an assignment mutates a Path-like key of SplatIdentity via index or member syntax.
         .DESCRIPTION
-        Recognizes $s['Path'], $s[('Path')], and $s.Path assignments and returns a descriptor with Matched, IsEquals, and IsSafe.
+        Recognizes $s['Path'], $s[('Path')], and $s.Path assignments while preserving scope identity and returning Matched, Key, IsEquals, and IsSafe.
         .PARAMETER Assignment
         AssignmentStatementAst to inspect.
-        .PARAMETER SplatName
-        Target unqualified splat variable name.
+        .PARAMETER SplatIdentity
+        Canonical scope-preserving splat variable identifier.
         #>
         function Get-SplatPathMutationInfo {
             [CmdletBinding()]
             [OutputType([PSCustomObject])]
             param (
                 [Parameter(Mandatory)][AssignmentStatementAst]$Assignment,
-                [Parameter(Mandatory)][string]$SplatName
+                [Parameter(Mandatory)][string]$SplatIdentity
             )
             $matchedKey = $null
             if ($Assignment.Left -is [IndexExpressionAst] -and
                 $Assignment.Left.Target -is [VariableExpressionAst] -and
-                (Get-UnqualifiedVariableName -UserPath $Assignment.Left.Target.VariablePath.UserPath) -eq $SplatName) {
+                (Get-CanonicalSplatIdentity -UserPath $Assignment.Left.Target.VariablePath.UserPath) -eq $SplatIdentity) {
                 $matchedKey = Get-ConstantStringKey -KeyAst $Assignment.Left.Index
             } elseif ($Assignment.Left -is [MemberExpressionAst] -and
                 $Assignment.Left.Expression -is [VariableExpressionAst] -and
-                (Get-UnqualifiedVariableName -UserPath $Assignment.Left.Expression.VariablePath.UserPath) -eq $SplatName -and
+                (Get-CanonicalSplatIdentity -UserPath $Assignment.Left.Expression.VariablePath.UserPath) -eq $SplatIdentity -and
                 $Assignment.Left.Member -is [StringConstantExpressionAst]) {
                 $matchedKey = $Assignment.Left.Member.Value
             }
             return [PSCustomObject]@{
                 Matched  = ($null -ne $matchedKey) -and ($matchedKey -match '^Pa(?:t(?:h)?)?$')
+                Key      = $matchedKey
                 IsEquals = ($Assignment.Operator -eq [TokenKind]::Equals)
                 IsSafe   = (Test-SafeConstantPathArgument -Expression $Assignment.Right)
             }
@@ -315,47 +329,47 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
 
         <#
         .SYNOPSIS
-        Tests whether an AST expression references a given unqualified variable name.
+        Tests whether an AST expression references a given canonical scope-preserving splat variable identity.
         .DESCRIPTION
         Detects self-referential splat merges such as $s = $s + @{ Raw = $true } so prior unsafe entries are preserved.
         .PARAMETER Node
         AST expression to inspect.
-        .PARAMETER VariableName
-        Unqualified variable name.
+        .PARAMETER SplatIdentity
+        Canonical scope-preserving splat identifier.
         #>
-        function Test-AstReferencesVariable {
+        function Test-AstReferencesSplat {
             [CmdletBinding()]
             [OutputType([bool])]
             param (
                 [Parameter(Mandatory)][Ast]$Node,
-                [Parameter(Mandatory)][string]$VariableName
+                [Parameter(Mandatory)][string]$SplatIdentity
             )
             foreach ($v in @($Node.FindAll({ param($n) $n -is [VariableExpressionAst] }, $true))) {
-                if ((Get-UnqualifiedVariableName -UserPath $v.VariablePath.UserPath) -eq $VariableName) { return $true }
+                if ((Get-CanonicalSplatIdentity -UserPath $v.VariablePath.UserPath) -eq $SplatIdentity) { return $true }
             }
             return $false
         }
 
         <#
         .SYNOPSIS
-        Collects assignments and .Remove('Path') method calls targeting SplatName directly inside ScopeAst, ordered by source offset.
+        Collects assignments and .Remove() method calls targeting SplatIdentity directly inside ScopeAst, ordered by source offset.
         .DESCRIPTION
-        Combines local-scope AssignmentStatementAst nodes with InvokeMemberExpressionAst calls matching $s.Remove('Path') for chronological state evaluation.
+        Combines local-scope AssignmentStatementAst nodes with InvokeMemberExpressionAst calls matching $s.Remove('<key>') while recording the exact removed key string.
         .PARAMETER ScopeAst
-        Enclosing function or root AST.
-        .PARAMETER SplatName
-        Target unqualified splat variable name.
+        Enclosing function, scriptblock, or root AST.
+        .PARAMETER SplatIdentity
+        Canonical scope-preserving splat identifier.
         #>
         function Get-SplatScopeAction {
             [CmdletBinding()]
             [OutputType([PSCustomObject[]])]
             param (
                 [Parameter(Mandatory)][Ast]$ScopeAst,
-                [Parameter(Mandatory)][string]$SplatName
+                [Parameter(Mandatory)][string]$SplatIdentity
             )
             $actions = [System.Collections.Generic.List[PSCustomObject]]::new()
             foreach ($assign in @(Get-LocalScopeAssignment -ScopeAst $ScopeAst)) {
-                $actions.Add([PSCustomObject]@{ Kind = 'Assign'; Offset = $assign.Extent.StartOffset; Node = $assign })
+                $actions.Add([PSCustomObject]@{ Kind = 'Assign'; Offset = $assign.Extent.StartOffset; Node = $assign; RemovedKey = $null })
             }
             $invokes = @($ScopeAst.FindAll({
                 param($n)
@@ -368,10 +382,10 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             }, $true))
             foreach ($inv in $invokes) {
                 if (Test-NodeInsideDeferredBody -Node $inv -ScopeAst $ScopeAst) { continue }
-                if ((Get-UnqualifiedVariableName -UserPath $inv.Expression.VariablePath.UserPath) -ne $SplatName) { continue }
+                if ((Get-CanonicalSplatIdentity -UserPath $inv.Expression.VariablePath.UserPath) -ne $SplatIdentity) { continue }
                 $removedKey = Get-ConstantStringKey -KeyAst $inv.Arguments[0]
                 if ($null -ne $removedKey -and $removedKey -match '^Pa(?:t(?:h)?)?$') {
-                    $actions.Add([PSCustomObject]@{ Kind = 'RemovePath'; Offset = $inv.Extent.StartOffset; Node = $inv })
+                    $actions.Add([PSCustomObject]@{ Kind = 'RemovePath'; Offset = $inv.Extent.StartOffset; Node = $inv; RemovedKey = $removedKey })
                 }
             }
             return [PSCustomObject[]]@($actions | Sort-Object -Property Offset)
@@ -379,165 +393,224 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
 
         <#
         .SYNOPSIS
-        Applies one assignment or Remove('Path') action to the tracked splat safety state.
+        Applies a whole-variable splat assignment to State.UnsafeKeys and State.ConsumesPositionalZero.
         .DESCRIPTION
-        Updates HasUnsafe and SawLocalBinding based on whole-splat assignments, Path key mutations, and Path removals while honoring branch domination for clearing.
+        Clears prior unsafe keys only on dominating non-self-merged '=' replacements and records exact unsafe hashtable keys or positional array markers.
+        .PARAMETER Assign
+        Whole-variable AssignmentStatementAst targeting SplatIdentity.
+        .PARAMETER SplatIdentity
+        Canonical scope-preserving splat identifier.
+        .PARAMETER Dominates
+        Whether Assign executes on every path reaching the evaluation point.
+        .PARAMETER State
+        Mutable hashtable holding UnsafeKeys and ConsumesPositionalZero.
+        #>
+        function Step-WholeSplatAssignmentState {
+            [CmdletBinding()]
+            [OutputType([void])]
+            param (
+                [Parameter(Mandatory)][AssignmentStatementAst]$Assign,
+                [Parameter(Mandatory)][string]$SplatIdentity,
+                [Parameter(Mandatory)][bool]$Dominates,
+                [Parameter(Mandatory)][hashtable]$State
+            )
+            $rhs = Get-SplatRhsDescriptor -RightAst $Assign.Right
+            $selfMerged = Test-AstReferencesSplat -Node $Assign.Right -SplatIdentity $SplatIdentity
+            $isFullReplace = ($Assign.Operator -eq [TokenKind]::Equals) -and $Dominates -and (-not $selfMerged)
+            if ($isFullReplace) {
+                $State.UnsafeKeys.Clear()
+                $State.ConsumesPositionalZero = ($rhs.Kind -eq 'Array')
+            }
+            if ($rhs.Kind -eq 'Array') {
+                if ($rhs.ArrayUnsafe) {
+                    $null = $State.UnsafeKeys.Add('<array>')
+                } elseif ($Assign.Operator -eq [TokenKind]::Equals -and $Dominates) {
+                    $null = $State.UnsafeKeys.Remove('<array>')
+                }
+                return
+            }
+            foreach ($entry in $rhs.KeyOutcomes.GetEnumerator()) {
+                if ($entry.Value -eq 'Unsafe') {
+                    $null = $State.UnsafeKeys.Add($entry.Key)
+                } elseif ($Assign.Operator -eq [TokenKind]::Equals -and $Dominates) {
+                    $null = $State.UnsafeKeys.Remove($entry.Key)
+                }
+            }
+        }
+
+        <#
+        .SYNOPSIS
+        Applies one assignment or Remove('<key>') action to the tracked splat safety state.
+        .DESCRIPTION
+        Updates exact UnsafeKeys and ConsumesPositionalZero while clearing keys only when the action dominates DominanceTarget within DominanceScope.
         .PARAMETER Action
         Chronological splat action object (Assign or RemovePath).
-        .PARAMETER SplatName
-        Target unqualified splat variable name.
-        .PARAMETER CommandNode
-        CommandAst being evaluated.
-        .PARAMETER ScopeAst
-        Enclosing function or root AST.
+        .PARAMETER SplatIdentity
+        Canonical scope-preserving splat identifier.
+        .PARAMETER DominanceTarget
+        Target AST node that Action must dominate in order to clear unsafe state.
+        .PARAMETER DominanceScope
+        Scope boundary for dominance traversal.
         .PARAMETER State
-        Mutable hashtable holding HasUnsafe and SawLocalBinding booleans.
+        Mutable hashtable holding UnsafeKeys and ConsumesPositionalZero.
         #>
         function Step-SplatPathActionState {
             [CmdletBinding()]
             [OutputType([void])]
             param (
                 [Parameter(Mandatory)][PSCustomObject]$Action,
-                [Parameter(Mandatory)][string]$SplatName,
-                [Parameter(Mandatory)][Ast]$CommandNode,
-                [Parameter(Mandatory)][Ast]$ScopeAst,
+                [Parameter(Mandatory)][string]$SplatIdentity,
+                [Parameter(Mandatory)][Ast]$DominanceTarget,
+                [Parameter(Mandatory)][Ast]$DominanceScope,
                 [Parameter(Mandatory)][hashtable]$State
             )
-            $dominates = Test-StatementDominatesCommand -StatementNode $Action.Node -CommandNode $CommandNode -ScopeAst $ScopeAst
+            $dominates = Test-StatementDominatesCommand -StatementNode $Action.Node -CommandNode $DominanceTarget -ScopeAst $DominanceScope
             if ($Action.Kind -eq 'RemovePath') {
-                if ($dominates) { $State.HasUnsafe = $false }
+                if ($dominates) { $null = $State.UnsafeKeys.Remove($Action.RemovedKey) }
                 return
             }
             $assign = $Action.Node
             if ($assign.Left -is [VariableExpressionAst] -and
-                (Get-UnqualifiedVariableName -UserPath $assign.Left.VariablePath.UserPath) -eq $SplatName) {
-                $State.SawLocalBinding = $true
-                $rhsState = Get-SplatRhsPathState -RightAst $assign.Right
-                $selfMerged = Test-AstReferencesVariable -Node $assign.Right -VariableName $SplatName
-                if ($rhsState -eq 'Unsafe') {
-                    $State.HasUnsafe = $true
-                } elseif ($assign.Operator -eq [TokenKind]::Equals -and $dominates -and ($rhsState -eq 'Safe' -or -not $selfMerged)) {
-                    $State.HasUnsafe = $false
-                }
+                (Get-CanonicalSplatIdentity -UserPath $assign.Left.VariablePath.UserPath) -eq $SplatIdentity) {
+                Step-WholeSplatAssignmentState -Assign $assign -SplatIdentity $SplatIdentity -Dominates $dominates -State $State
                 return
             }
-            $mut = Get-SplatPathMutationInfo -Assignment $assign -SplatName $SplatName
+            $mut = Get-SplatPathMutationInfo -Assignment $assign -SplatIdentity $SplatIdentity
             if (-not $mut.Matched) { return }
-            $State.SawLocalBinding = $true
             if (-not $mut.IsSafe) {
-                $State.HasUnsafe = $true
+                $null = $State.UnsafeKeys.Add($mut.Key)
             } elseif ($mut.IsEquals -and $dominates) {
-                $State.HasUnsafe = $false
+                $null = $State.UnsafeKeys.Remove($mut.Key)
             }
         }
 
         <#
         .SYNOPSIS
-        Returns the outermost LoopStatementAst enclosing Node within ScopeAst, or $null when outside loops.
+        Tests whether Node sits in the repeating execution region of Loop rather than a once-only initializer or foreach enumerable.
         .DESCRIPTION
-        Identifies loop-carried execution contexts so post-call splat mutations within the same loop body are checked for subsequent iterations.
+        Excludes ForEachStatementAst.Condition (the enumerable expression) and ForStatementAst.Initializer from loop-carried state checks.
+        .PARAMETER Node
+        AST node inside Loop to test.
+        .PARAMETER Loop
+        Enclosing LoopStatementAst.
+        #>
+        function Test-NodeInLoopRepeatingRegion {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][Ast]$Node,
+                [Parameter(Mandatory)][LoopStatementAst]$Loop
+            )
+            if ($Loop -is [ForEachStatementAst]) {
+                return ($null -ne $Loop.Body -and (Test-AstDescendantOf -CandidateNode $Node -AncestorNode $Loop.Body))
+            }
+            if ($Loop -is [ForStatementAst]) {
+                return ($null -eq $Loop.Initializer -or -not (Test-AstDescendantOf -CandidateNode $Node -AncestorNode $Loop.Initializer))
+            }
+            return $true
+        }
+
+        <#
+        .SYNOPSIS
+        Returns all enclosing repeating LoopStatementAst containers for Node within ScopeAst from innermost to outermost.
+        .DESCRIPTION
+        Excludes loops where Node resides only in a once-only foreach enumerable or for-loop initializer.
         .PARAMETER Node
         CommandAst being checked.
         .PARAMETER ScopeAst
-        Enclosing function or root AST boundary.
+        Enclosing execution scope boundary.
         #>
-        function Get-OutermostEnclosingLoop {
+        function Get-EnclosingRepeatingLoop {
             [CmdletBinding()]
-            [OutputType([System.Management.Automation.Language.Ast])]
+            [OutputType([LoopStatementAst[]])]
             param (
                 [Parameter(Mandatory)][Ast]$Node,
                 [Parameter(Mandatory)][Ast]$ScopeAst
             )
-            $loop = $null
+            $loops = [System.Collections.Generic.List[LoopStatementAst]]::new()
             $cursor = $Node.Parent
             while ($null -ne $cursor -and $cursor -ne $ScopeAst) {
-                if ($cursor -is [LoopStatementAst]) { $loop = $cursor }
+                if ($cursor -is [LoopStatementAst] -and (Test-NodeInLoopRepeatingRegion -Node $Node -Loop $cursor)) {
+                    $loops.Add($cursor)
+                }
                 $cursor = $cursor.Parent
             }
-            return $loop
+            return $loops.ToArray()
         }
 
         <#
         .SYNOPSIS
-        Tests whether SplatName is declared as a parameter on a FunctionDefinitionAst.
+        Tests whether ActionNode sits in the Iterator clause of any enclosing ForStatementAst whose Body contains CommandNode.
         .DESCRIPTION
-        Prevents caller-scope dynamic variable lookup when the function declares its own parameter with the same name.
-        .PARAMETER FunctionAst
-        Enclosing FunctionDefinitionAst.
-        .PARAMETER SplatName
-        Unqualified splat variable name.
+        Prevents a for-loop iterator clause from running before the first body execution while still allowing it to run between iterations.
+        .PARAMETER ActionNode
+        Action AST node to test.
+        .PARAMETER CommandNode
+        Target CommandAst inside the scope.
+        .PARAMETER EnclosingLoops
+        Enclosing repeating loops around CommandNode.
         #>
-        function Test-FunctionDeclaresParameter {
+        function Test-ActionInEnclosingForIterator {
             [CmdletBinding()]
             [OutputType([bool])]
             param (
-                [Parameter(Mandatory)][FunctionDefinitionAst]$FunctionAst,
-                [Parameter(Mandatory)][string]$SplatName
+                [Parameter(Mandatory)][Ast]$ActionNode,
+                [Parameter(Mandatory)][Ast]$CommandNode,
+                [Parameter(Mandatory)][AllowEmptyCollection()][LoopStatementAst[]]$EnclosingLoops
             )
-            $allParams = @($FunctionAst.Parameters)
-            if ($null -ne $FunctionAst.Body.ParamBlock) {
-                $allParams += @($FunctionAst.Body.ParamBlock.Parameters)
-            }
-            foreach ($p in $allParams) {
-                if ($null -ne $p -and $p.Name.VariablePath.UserPath -eq $SplatName) { return $true }
+            foreach ($lp in $EnclosingLoops) {
+                if ($lp -is [ForStatementAst] -and $null -ne $lp.Iterator -and $null -ne $lp.Body) {
+                    if ((Test-AstDescendantOf -CandidateNode $ActionNode -AncestorNode $lp.Iterator) -and
+                        (Test-AstDescendantOf -CandidateNode $CommandNode -AncestorNode $lp.Body)) {
+                        return $true
+                    }
+                }
             }
             return $false
         }
 
         <#
         .SYNOPSIS
-        Returns the enclosing FunctionDefinitionAst for an AST node or falls back to RootAst.
+        Creates an empty splat tracking state hashtable with a case-insensitive UnsafeKeys set.
         .DESCRIPTION
-        Scopes local splat tracking to the nearest enclosing function definition.
-        .PARAMETER Node
-        AST node to locate scope for.
-        .PARAMETER RootAst
-        Root script AST fallback.
+        Initializes UnsafeKeys and ConsumesPositionalZero for a new scope or loop unroll pass.
         #>
-        function Get-EnclosingScopeAst {
+        function Get-EmptySplatState {
             [CmdletBinding()]
-            [OutputType([System.Management.Automation.Language.Ast])]
-            param (
-                [Parameter(Mandatory)][Ast]$Node,
-                [Parameter(Mandatory)][Ast]$RootAst
-            )
-            $cursor = $Node.Parent
-            while ($null -ne $cursor -and $cursor -isnot [FunctionDefinitionAst]) {
-                $cursor = $cursor.Parent
+            [OutputType([hashtable])]
+            param ()
+            return @{
+                UnsafeKeys             = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                ConsumesPositionalZero = $false
             }
-            if ($null -ne $cursor) { return $cursor }
-            return $RootAst
         }
 
         <#
         .SYNOPSIS
-        Checks whether an inherited caller-scope splat variable carries an unsafe Path entry at any call site of FunctionAst.
+        Tests whether SplatIdentity is declared as a parameter on a FunctionDefinitionAst or ScriptBlockExpressionAst.
         .DESCRIPTION
-        Resolves statically identifiable call sites of FunctionAst in its enclosing parent scope and inspects the caller's binding of SplatName.
-        .PARAMETER SplatName
-        Unqualified splat variable name.
-        .PARAMETER FunctionAst
-        Function lacking a local binding for SplatName.
-        .PARAMETER RootAst
-        Root script AST.
+        Prevents caller-scope dynamic variable inheritance when the function or scriptblock declares its own parameter with the same identity.
+        .PARAMETER ScopeAst
+        Enclosing FunctionDefinitionAst or ScriptBlockExpressionAst.
+        .PARAMETER SplatIdentity
+        Canonical scope-preserving splat identifier.
         #>
-        function Test-InheritedCallerSplatUnsafe {
+        function Test-ScopeDeclaresParameter {
             [CmdletBinding()]
             [OutputType([bool])]
             param (
-                [Parameter(Mandatory)][string]$SplatName,
-                [Parameter(Mandatory)][FunctionDefinitionAst]$FunctionAst,
-                [Parameter(Mandatory)][Ast]$RootAst
+                [Parameter(Mandatory)][Ast]$ScopeAst,
+                [Parameter(Mandatory)][string]$SplatIdentity
             )
-            if (Test-FunctionDeclaresParameter -FunctionAst $FunctionAst -SplatName $SplatName) { return $false }
-            $parentScope = Get-EnclosingScopeAst -Node $FunctionAst -RootAst $RootAst
-            $fnName = $FunctionAst.Name
-            $callSites = @($parentScope.FindAll({
-                param($n)
-                $n -is [CommandAst] -and $n.GetCommandName() -eq $fnName
-            }, $true) | Where-Object -FilterScript { -not (Test-NodeInsideDeferredBody -Node $_ -ScopeAst $parentScope) })
-            foreach ($site in $callSites) {
-                if (Test-SplatHasUnsafePathEntry -SplatName $SplatName -CommandNode $site -ScopeAst $parentScope -RootAst $RootAst) {
+            $allParams = @()
+            if ($ScopeAst -is [FunctionDefinitionAst]) {
+                $allParams += @($ScopeAst.Parameters)
+                if ($null -ne $ScopeAst.Body.ParamBlock) { $allParams += @($ScopeAst.Body.ParamBlock.Parameters) }
+            } elseif ($ScopeAst -is [ScriptBlockExpressionAst] -and $null -ne $ScopeAst.ScriptBlock.ParamBlock) {
+                $allParams += @($ScopeAst.ScriptBlock.ParamBlock.Parameters)
+            }
+            foreach ($p in $allParams) {
+                if ($null -ne $p -and (Get-CanonicalSplatIdentity -UserPath $p.Name.VariablePath.UserPath) -eq $SplatIdentity) {
                     return $true
                 }
             }
@@ -546,48 +619,170 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
 
         <#
         .SYNOPSIS
-        Checks whether a splatted hashtable or array variable may carry an unsafe Path entry at CommandNode.
+        Computes the inherited caller-scope splat safety state for a function or scriptblock scope.
         .DESCRIPTION
-        Evaluates chronological local assignments, Path mutations, Remove('Path') calls, loop-carried writes from earlier iterations, and inherited caller-scope bindings when no local binding exists.
-        .PARAMETER SplatName
-        Unqualified splat variable name.
+        Resolves statically identifiable call sites of FunctionDefinitionAst or the lexical position of a ScriptBlockExpressionAst in its parent scope so member mutations inside the child scope inherit and refine caller bindings accurately.
+        .PARAMETER SplatIdentity
+        Canonical scope-preserving splat identifier.
+        .PARAMETER ScopeAst
+        Child FunctionDefinitionAst or ScriptBlockExpressionAst.
+        .PARAMETER RootAst
+        Root script AST.
+        .PARAMETER VisitedScopes
+        Set of visited scope start offsets preventing infinite recursion.
+        #>
+        function Get-InheritedSplatState {
+            [CmdletBinding()]
+            [OutputType([hashtable])]
+            param (
+                [Parameter(Mandatory)][string]$SplatIdentity,
+                [Parameter(Mandatory)][Ast]$ScopeAst,
+                [Parameter(Mandatory)][Ast]$RootAst,
+                [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.HashSet[int]]$VisitedScopes
+            )
+            $combined = Get-EmptySplatState
+            if ($ScopeAst -eq $RootAst) { return $combined }
+            if (Test-ScopeDeclaresParameter -ScopeAst $ScopeAst -SplatIdentity $SplatIdentity) { return $combined }
+            if ($VisitedScopes.Contains($ScopeAst.Extent.StartOffset)) { return $combined }
+            $null = $VisitedScopes.Add($ScopeAst.Extent.StartOffset)
+            $parentScope = Get-EnclosingExecutionScope -Node $ScopeAst -RootAst $RootAst
+            if ($ScopeAst -is [ScriptBlockExpressionAst]) {
+                return (Get-SplatStateAtCommand -SplatIdentity $SplatIdentity -CommandNode $ScopeAst -ScopeAst $parentScope -RootAst $RootAst -VisitedScopes $VisitedScopes)
+            }
+            if ($ScopeAst -isnot [FunctionDefinitionAst]) { return $combined }
+            $fnName = $ScopeAst.Name
+            $callSites = @($parentScope.FindAll({
+                param($n)
+                $n -is [CommandAst] -and $n.GetCommandName() -eq $fnName
+            }, $true) | Where-Object -FilterScript { -not (Test-NodeInsideDeferredBody -Node $_ -ScopeAst $parentScope) })
+            foreach ($site in $callSites) {
+                $siteState = Get-SplatStateAtCommand -SplatIdentity $SplatIdentity -CommandNode $site -ScopeAst $parentScope -RootAst $RootAst -VisitedScopes $VisitedScopes
+                foreach ($k in $siteState.UnsafeKeys) { $null = $combined.UnsafeKeys.Add($k) }
+            }
+            return $combined
+        }
+
+        <#
+        .SYNOPSIS
+        Applies an ordered batch of loop-body splat actions against a single dominance target.
+        .DESCRIPTION
+        Helper for loop unrolling that feeds each action into Step-SplatPathActionState using LoopAst as the dominance boundary.
+        .PARAMETER Actions
+        Filtered chronological splat actions to apply.
+        .PARAMETER SplatIdentity
+        Canonical scope-preserving splat identifier.
+        .PARAMETER DominanceTarget
+        AST node that an action must dominate to clear unsafe state.
+        .PARAMETER LoopAst
+        Enclosing repeating LoopStatementAst boundary.
+        .PARAMETER State
+        Mutable splat state hashtable.
+        #>
+        function Step-LoopActionBatch {
+            [CmdletBinding()]
+            [OutputType([void])]
+            param (
+                [Parameter(Mandatory)][AllowEmptyCollection()][PSCustomObject[]]$Actions,
+                [Parameter(Mandatory)][string]$SplatIdentity,
+                [Parameter(Mandatory)][Ast]$DominanceTarget,
+                [Parameter(Mandatory)][LoopStatementAst]$LoopAst,
+                [Parameter(Mandatory)][hashtable]$State
+            )
+            foreach ($act in $Actions) {
+                Step-SplatPathActionState -Action $act -SplatIdentity $SplatIdentity -DominanceTarget $DominanceTarget -DominanceScope $LoopAst -State $State
+            }
+        }
+
+        <#
+        .SYNOPSIS
+        Simulates a second iteration of LoopAst by replaying post-call writes, for-loop iterator clauses, and pre-call next-iteration resets.
+        .DESCRIPTION
+        Returns the carried splat state at CommandNode on a subsequent iteration so unconditional resets before CommandNode clear prior post-call writes while unreset post-call writes remain flagged.
+        .PARAMETER Actions
+        Chronological splat actions in ScopeAst.
+        .PARAMETER SplatIdentity
+        Canonical scope-preserving splat identifier.
+        .PARAMETER CommandNode
+        Target CommandAst inside LoopAst.
+        .PARAMETER LoopAst
+        Enclosing repeating LoopStatementAst being unrolled.
+        .PARAMETER InitialState
+        Cloned iteration-1 state entering the remainder of the loop body.
+        #>
+        function Invoke-LoopCarriedSplatPass {
+            [CmdletBinding()]
+            [OutputType([hashtable])]
+            param (
+                [Parameter(Mandatory)][AllowEmptyCollection()][PSCustomObject[]]$Actions,
+                [Parameter(Mandatory)][string]$SplatIdentity,
+                [Parameter(Mandatory)][Ast]$CommandNode,
+                [Parameter(Mandatory)][LoopStatementAst]$LoopAst,
+                [Parameter(Mandatory)][hashtable]$InitialState
+            )
+            $carried = Get-EmptySplatState
+            foreach ($k in $InitialState.UnsafeKeys) { $null = $carried.UnsafeKeys.Add($k) }
+            $carried.ConsumesPositionalZero = $InitialState.ConsumesPositionalZero
+            $loopEnd = if ($null -ne $LoopAst.Body) { $LoopAst.Body } else { $LoopAst }
+            $loopActions = @($Actions | Where-Object -FilterScript {
+                (Test-AstDescendantOf -CandidateNode $_.Node -AncestorNode $LoopAst) -and
+                (Test-NodeInLoopRepeatingRegion -Node $_.Node -Loop $LoopAst)
+            })
+            $postActions = @($loopActions | Where-Object -FilterScript { $_.Offset -ge $CommandNode.Extent.StartOffset })
+            Step-LoopActionBatch -Actions $postActions -SplatIdentity $SplatIdentity -DominanceTarget $loopEnd -LoopAst $LoopAst -State $carried
+            $hasForIter = ($LoopAst -is [ForStatementAst]) -and ($null -ne $LoopAst.Iterator) -and
+                ($null -ne $LoopAst.Body) -and (Test-AstDescendantOf -CandidateNode $CommandNode -AncestorNode $LoopAst.Body)
+            if ($hasForIter) {
+                $iterActions = @($loopActions | Where-Object -FilterScript { Test-AstDescendantOf -CandidateNode $_.Node -AncestorNode $LoopAst.Iterator })
+                Step-LoopActionBatch -Actions $iterActions -SplatIdentity $SplatIdentity -DominanceTarget $LoopAst.Iterator -LoopAst $LoopAst -State $carried
+            }
+            $preActions = @($loopActions | Where-Object -FilterScript {
+                $_.Offset -lt $CommandNode.Extent.StartOffset -and
+                (-not $hasForIter -or -not (Test-AstDescendantOf -CandidateNode $_.Node -AncestorNode $LoopAst.Iterator))
+            })
+            Step-LoopActionBatch -Actions $preActions -SplatIdentity $SplatIdentity -DominanceTarget $CommandNode -LoopAst $LoopAst -State $carried
+            return $carried
+        }
+
+        <#
+        .SYNOPSIS
+        Computes the set of unsafe Path keys (and array-splat marker) for SplatIdentity at CommandNode.
+        .DESCRIPTION
+        Seeds inherited caller-scope bindings, replays chronological local assignments, mutations, and Remove() calls before CommandNode, and unrolls enclosing repeating loops to catch unreset loop-carried taint.
+        .PARAMETER SplatIdentity
+        Canonical scope-preserving splat identifier.
         .PARAMETER CommandNode
         The invoking CommandAst.
         .PARAMETER ScopeAst
-        Enclosing function or root AST.
+        Enclosing execution scope AST.
         .PARAMETER RootAst
         Root script AST.
+        .PARAMETER VisitedScopes
+        Set of visited scope start offsets preventing infinite recursion.
         #>
-        function Test-SplatHasUnsafePathEntry {
+        function Get-SplatStateAtCommand {
             [CmdletBinding()]
-            [OutputType([bool])]
+            [OutputType([hashtable])]
             param (
-                [Parameter(Mandatory)][string]$SplatName,
+                [Parameter(Mandatory)][string]$SplatIdentity,
                 [Parameter(Mandatory)][Ast]$CommandNode,
                 [Parameter(Mandatory)][Ast]$ScopeAst,
-                [Parameter(Mandatory)][Ast]$RootAst
+                [Parameter(Mandatory)][Ast]$RootAst,
+                [Parameter()][AllowEmptyCollection()][System.Collections.Generic.HashSet[int]]$VisitedScopes = ([System.Collections.Generic.HashSet[int]]::new())
             )
-            $actions = @(Get-SplatScopeAction -ScopeAst $ScopeAst -SplatName $SplatName)
-            $state = @{ HasUnsafe = $false; SawLocalBinding = $false }
+            $state = Get-InheritedSplatState -SplatIdentity $SplatIdentity -ScopeAst $ScopeAst -RootAst $RootAst -VisitedScopes $VisitedScopes
+            $actions = @(Get-SplatScopeAction -ScopeAst $ScopeAst -SplatIdentity $SplatIdentity)
+            $loops = @(Get-EnclosingRepeatingLoop -Node $CommandNode -ScopeAst $ScopeAst)
             foreach ($act in $actions) {
                 if ($act.Offset -ge $CommandNode.Extent.StartOffset) { break }
-                Step-SplatPathActionState -Action $act -SplatName $SplatName -CommandNode $CommandNode -ScopeAst $ScopeAst -State $state
+                if (Test-ActionInEnclosingForIterator -ActionNode $act.Node -CommandNode $CommandNode -EnclosingLoops $loops) { continue }
+                Step-SplatPathActionState -Action $act -SplatIdentity $SplatIdentity -DominanceTarget $CommandNode -DominanceScope $ScopeAst -State $state
             }
-            if ($state.HasUnsafe) { return $true }
-            $loop = Get-OutermostEnclosingLoop -Node $CommandNode -ScopeAst $ScopeAst
-            if ($null -ne $loop) {
-                $loopState = @{ HasUnsafe = $false; SawLocalBinding = $state.SawLocalBinding }
-                foreach ($act in $actions) {
-                    if ($act.Offset -ge $CommandNode.Extent.StartOffset -and (Test-AstDescendantOf -CandidateNode $act.Node -AncestorNode $loop)) {
-                        Step-SplatPathActionState -Action $act -SplatName $SplatName -CommandNode $CommandNode -ScopeAst $ScopeAst -State $loopState
-                    }
-                }
-                if ($loopState.HasUnsafe) { return $true }
+            if ($state.UnsafeKeys.Count -gt 0 -or $loops.Count -eq 0) { return $state }
+            foreach ($lp in $loops) {
+                $carried = Invoke-LoopCarriedSplatPass -Actions $actions -SplatIdentity $SplatIdentity -CommandNode $CommandNode -LoopAst $lp -InitialState $state
+                foreach ($k in $carried.UnsafeKeys) { $null = $state.UnsafeKeys.Add($k) }
             }
-            if (-not $state.SawLocalBinding -and $ScopeAst -is [FunctionDefinitionAst]) {
-                return (Test-InheritedCallerSplatUnsafe -SplatName $SplatName -FunctionAst $ScopeAst -RootAst $RootAst)
-            }
-            return $false
+            return $state
         }
 
         <#
@@ -657,9 +852,9 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
 
         <#
         .SYNOPSIS
-        Extracts path parameter violations, positional arguments, and splat names from a filesystem CommandAst.
+        Extracts path parameter violations, ordered positional items, and splat bindings from a filesystem CommandAst.
         .DESCRIPTION
-        Walks CommandElements using real cmdlet switch metadata so switch abbreviations, value-taking parameters such as -OlderThan, explicit overrides, positional args, and splats are accurately separated.
+        Walks CommandElements in exact command order using real cmdlet switch metadata so positional expressions and array splats preserve binding order while keeping scope-preserving splat identities.
         .PARAMETER Command
         The filesystem CommandAst to parse.
         .PARAMETER CmdletName
@@ -680,8 +875,8 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
                 HasExplicitPath  = $false
                 ExpectValue      = $false
             }
-            $splatNames = [System.Collections.Generic.List[string]]::new()
-            $positionalArgs = [System.Collections.Generic.List[Ast]]::new()
+            $splatBindings = [System.Collections.Generic.List[PSCustomObject]]::new()
+            $orderedPositional = [System.Collections.Generic.List[PSCustomObject]]::new()
             for ($i = 1; $i -lt $Command.CommandElements.Count; $i++) {
                 $el = $Command.CommandElements[$i]
                 if ($el -is [CommandParameterAst]) {
@@ -693,30 +888,76 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
                     continue
                 }
                 if ($el -is [VariableExpressionAst] -and $el.Splatted) {
-                    $splatNames.Add((Get-UnqualifiedVariableName -UserPath $el.VariablePath.UserPath))
+                    $binding = [PSCustomObject]@{
+                        Kind        = 'Splat'
+                        Identity    = (Get-CanonicalSplatIdentity -UserPath $el.VariablePath.UserPath)
+                        DisplayName = $el.VariablePath.UserPath
+                        Node        = $el
+                    }
+                    $splatBindings.Add($binding)
+                    $orderedPositional.Add($binding)
                     continue
                 }
-                $positionalArgs.Add($el)
+                $orderedPositional.Add([PSCustomObject]@{ Kind = 'Expr'; Identity = $null; DisplayName = $null; Node = $el })
             }
             return [PSCustomObject]@{
-                DirectViolations = $state.DirectViolations.ToArray()
-                HasExplicitPath  = $state.HasExplicitPath
-                SplatNames       = $splatNames.ToArray()
-                PositionalArgs   = $positionalArgs.ToArray()
+                DirectViolations       = $state.DirectViolations.ToArray()
+                HasExplicitPath        = $state.HasExplicitPath
+                SplatBindings          = $splatBindings.ToArray()
+                OrderedPositionalItems = $orderedPositional.ToArray()
             }
+        }
+
+        <#
+        .SYNOPSIS
+        Checks the first positional item binding Path (index 0) across expressions and array splats in command order.
+        .DESCRIPTION
+        Skips hashtable splats that do not consume positional index 0 and returns a violation string if the position-0 expression or array splat element is dynamic or bracketed.
+        .PARAMETER Command
+        Filesystem CommandAst being inspected.
+        .PARAMETER OrderedPositionalItems
+        Ordered expressions and splat descriptors from Get-CommandPathBindingInfo.
+        .PARAMETER SplatStates
+        Map of canonical splat identity to state returned by Get-SplatStateAtCommand.
+        .PARAMETER Path
+        Display path for violation messages.
+        #>
+        function Get-PositionalPathViolation {
+            [CmdletBinding()]
+            [OutputType([string])]
+            param (
+                [Parameter(Mandatory)][CommandAst]$Command,
+                [Parameter(Mandatory)][AllowEmptyCollection()][PSCustomObject[]]$OrderedPositionalItems,
+                [Parameter(Mandatory)][hashtable]$SplatStates,
+                [Parameter(Mandatory)][string]$Path
+            )
+            foreach ($item in $OrderedPositionalItems) {
+                if ($item.Kind -eq 'Expr') {
+                    if (-not (Test-SafeConstantPathArgument -Expression $item.Node)) {
+                        return "${Path}:$($Command.Extent.StartLineNumber) [M2] $($Command.GetCommandName()) binds a dynamic or bracketed positional Path argument; use -LiteralPath."
+                    }
+                    return $null
+                }
+                $splatState = $SplatStates[$item.Identity]
+                if ($splatState.UnsafeKeys.Contains('<array>')) {
+                    return "${Path}:$($Command.Extent.StartLineNumber) [M2] $($Command.GetCommandName()) splats @$($item.DisplayName) with a dynamic positional Path element; use LiteralPath."
+                }
+                if ($splatState.ConsumesPositionalZero) { return $null }
+            }
+            return $null
         }
 
         <#
         .SYNOPSIS
         Inspects a single filesystem CommandAst for unsafe -Path, positional path, or splatted Path usage.
         .DESCRIPTION
-        Evaluates direct parameter violations, positional path bindings, and splatted hashtables or arrays while honoring explicit parameter override precedence.
+        Evaluates direct parameter violations, named hashtable splat Path entries, and position-0 binding order across expressions and array splats while honoring explicit parameter override precedence.
         .PARAMETER Command
         The filesystem CommandAst to inspect.
         .PARAMETER CmdletName
         Canonical cmdlet name.
         .PARAMETER ScopeAst
-        The enclosing function or root AST for splat resolution.
+        The enclosing execution scope AST for splat resolution.
         .PARAMETER RootAst
         Root script AST.
         .PARAMETER Path
@@ -736,14 +977,17 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             $results = [System.Collections.Generic.List[string]]::new()
             foreach ($v in $info.DirectViolations) { $results.Add($v) }
             if ($info.HasExplicitPath) { return $results.ToArray() }
-            if ($info.PositionalArgs.Count -gt 0 -and -not (Test-SafeConstantPathArgument -Expression $info.PositionalArgs[0])) {
-                $results.Add("${Path}:$($Command.Extent.StartLineNumber) [M2] $($Command.GetCommandName()) binds a dynamic or bracketed positional Path argument; use -LiteralPath.")
-            }
-            foreach ($splatName in $info.SplatNames) {
-                if (Test-SplatHasUnsafePathEntry -SplatName $splatName -CommandNode $Command -ScopeAst $ScopeAst -RootAst $RootAst) {
-                    $results.Add("${Path}:$($Command.Extent.StartLineNumber) [M2] $($Command.GetCommandName()) splats @$splatName with a dynamic Path entry; use LiteralPath.")
+            $splatStates = @{}
+            foreach ($splat in $info.SplatBindings) {
+                $splatState = Get-SplatStateAtCommand -SplatIdentity $splat.Identity -CommandNode $Command -ScopeAst $ScopeAst -RootAst $RootAst
+                $splatStates[$splat.Identity] = $splatState
+                $hasNamedUnsafe = @($splatState.UnsafeKeys | Where-Object -FilterScript { $_ -ne '<array>' }).Count -gt 0
+                if ($hasNamedUnsafe) {
+                    $results.Add("${Path}:$($Command.Extent.StartLineNumber) [M2] $($Command.GetCommandName()) splats @$($splat.DisplayName) with a dynamic Path entry; use LiteralPath.")
                 }
             }
+            $posViolation = Get-PositionalPathViolation -Command $Command -OrderedPositionalItems $info.OrderedPositionalItems -SplatStates $splatStates -Path $Path
+            if ($null -ne $posViolation) { $results.Add($posViolation) }
             return $results.ToArray()
         }
 
@@ -751,7 +995,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
         .SYNOPSIS
         Finds filesystem cmdlet calls using -Path instead of -LiteralPath for dynamic or bracketed paths.
         .DESCRIPTION
-        Resolves canonical cmdlet names (including module-qualified names and active environment aliases) and inspects direct, positional, and splatted path bindings.
+        Resolves canonical cmdlet names (including module-qualified names and active environment aliases) and inspects direct, positional, and splatted path bindings in each command's enclosing execution scope.
         .PARAMETER Source
         PowerShell source text to analyze.
         .PARAMETER Path
@@ -777,7 +1021,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             foreach ($cmd in $commands) {
                 $canonical = Resolve-CanonicalPathCmdletName -CommandName $cmd.GetCommandName() -AliasMap $AliasMap
                 if ($canonical -notin $script:TargetPathCmdlets) { continue }
-                $scope = Get-EnclosingScopeAst -Node $cmd -RootAst $ast
+                $scope = Get-EnclosingExecutionScope -Node $cmd -RootAst $ast
                 foreach ($v in @(Get-CommandPathViolation -Command $cmd -CmdletName $canonical -ScopeAst $scope -RootAst $ast -Path $Path)) {
                     $violations.Add($v)
                 }
@@ -858,10 +1102,80 @@ Get-Content @s
 '@
             @(Get-LiteralPathViolation -Source $selfMerge -Path 'Fixture.ps1') | Should -Match -RegularExpression '\[M2\]'
 
+            $scriptBlockOwn = '1 | ForEach-Object { $s = @{ Path = $file }; Get-Content @s }'
+            @(Get-LiteralPathViolation -Source $scriptBlockOwn -Path 'Fixture.ps1') | Should -Match -RegularExpression '\[M2\]'
+
+            $wrongRemoveKey = @'
+$s = @{ Path = $file }
+$s.Remove('Pa')
+Get-Content @s
+'@
+            @(Get-LiteralPathViolation -Source $wrongRemoveKey -Path 'Fixture.ps1') | Should -Match -RegularExpression '\[M2\]'
+
+            $shortCircuitRemove = @'
+$s = @{ Path = $file }
+$false -and $s.Remove('Path')
+Get-Content @s
+'@
+            @(Get-LiteralPathViolation -Source $shortCircuitRemove -Path 'Fixture.ps1') | Should -Match -RegularExpression '\[M2\]'
+
+            $globalScopeSeparate = @'
+function Read-LocalSplat {
+    $s = @{ Path = $file }
+    $global:s = @{ Path = 'safe.txt' }
+    Get-Content @s
+}
+Read-LocalSplat
+'@
+            @(Get-LiteralPathViolation -Source $globalScopeSeparate -Path 'Fixture.ps1') | Should -Match -RegularExpression '\[M2\]'
+
+            $inheritedSkippedMut = @'
+$s = @{ Path = $file }
+function Read-InheritedMut {
+    if ($false) { $s.Path = 'safe.txt' }
+    Get-Content @s
+}
+Read-InheritedMut
+'@
+            @(Get-LiteralPathViolation -Source $inheritedSkippedMut -Path 'Fixture.ps1') | Should -Match -RegularExpression '\[M2\]'
+
+            $dotSourcedTaint = @'
+$s = @{ LiteralPath = $dyn }
+. { $s = @{ Path = $dyn } }
+Get-Content @s
+'@
+            @(Get-LiteralPathViolation -Source $dotSourcedTaint -Path 'Fixture.ps1') | Should -Match -RegularExpression '\[M2\]'
+
+            $forIteratorNoDom = @'
+$s = @{ Path = $dyn }
+for ($i = 0; $i -lt 2; $s = @{ Path = 'safe.txt' }) {
+    Get-Content @s
+    break
+}
+'@
+            @(Get-LiteralPathViolation -Source $forIteratorNoDom -Path 'Fixture.ps1') | Should -Match -RegularExpression '\[M2\]'
+
+            $hashSplatBeforePositional = @'
+$h = @{ Raw = $true }
+Get-Content @h $file
+'@
+            @(Get-LiteralPathViolation -Source $hashSplatBeforePositional -Path 'Fixture.ps1') | Should -Match -RegularExpression '\[M2\]'
+
+            $innerLoopUnreset = @'
+foreach ($x in 1, 2) {
+    $s = @{ Path = 'safe.txt' }
+    foreach ($y in 1, 2) {
+        Get-Content @s
+        $s.Path = $file
+    }
+}
+'@
+            @(Get-LiteralPathViolation -Source $innerLoopUnreset -Path 'Fixture.ps1') | Should -Match -RegularExpression '\[M2\]'
+
             { ConvertFrom-NulDelimitedUtf8Byte -RawBytes ([byte[]]@(0x61, 0xFF, 0x2E, 0x70, 0x73, 0x31, 0x00)) } | Should -Throw
         }
 
-        It -Name 'Allows native non-alias ls, -OlderThan with constant path, safe array splats, unconditional Remove(Path), local shadow, non-loop post-writes, and -LiteralPath' -Test {
+        It -Name 'Allows native non-alias ls, -OlderThan with constant path, safe and ordered array splats, unconditional Remove(Path), foreach enumerables, loop resets, inherited safe mutations, and -LiteralPath' -Test {
             @(Get-LiteralPathViolation -Source 'ls $file' -Path 'Fixture.ps1' -AliasMap @{}) | Should -BeNullOrEmpty
 
             $valid = @'
@@ -873,6 +1187,8 @@ $files = Get-ChildItem -Path '*.ps1'
 $hasTestDrive = Test-Path -Path 'TestDrive:\'
 $safeArr = @('safe.txt')
 Get-Content @safeArr
+$destArr = @($dest)
+Copy-Item 'safe.txt' @destArr
 $removed = @{ Path = $file }
 $removed.Remove('Path')
 $removed.LiteralPath = $file
@@ -880,12 +1196,27 @@ Get-Content @removed
 $once = @{ Path = 'safe.txt' }
 Get-Content @once
 $once.Path = $file
+$fe = @{ Path = 'safe.txt' }
+foreach ($i in (Get-Content @fe)) {
+    $fe.Path = $file
+}
+foreach ($i in 1, 2) {
+    $lr = @{ Path = 'safe.txt' }
+    Get-Content @lr
+    $lr.Path = $file
+}
 $outer = @{ Path = $file }
 function Read-Shadowed {
     $outer = @{ LiteralPath = $file }
     Get-Content @outer
 }
 Read-Shadowed
+$mutOuter = @{ Path = $file }
+function Read-ClearedMut {
+    $mutOuter.Path = 'safe.txt'
+    Get-Content @mutOuter
+}
+Read-ClearedMut
 $s = @{ Path = $missing }
 Get-Content @s -Path 'safe.txt'
 '@
