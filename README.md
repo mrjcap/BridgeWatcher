@@ -1,4 +1,4 @@
-﻿# BridgeWatcher: παρακολούθηση γεφυρών Ισθμού
+# BridgeWatcher: παρακολούθηση γεφυρών Ισθμού
 
 [![Κατάσταση CI](https://github.com/mrjcap/BridgeWatcher/actions/workflows/ci.yml/badge.svg)](https://github.com/mrjcap/BridgeWatcher/actions/workflows/ci.yml)
 [![Κάλυψη Κώδικα](https://img.shields.io/codecov/c/github/mrjcap/BridgeWatcher?logo=codecov)](https://codecov.io/gh/mrjcap/BridgeWatcher)
@@ -137,7 +137,7 @@ class node_operator,node_bridge_source,node_vision,node_pushover toneIndigo
 
 ### Απαιτήσεις συστήματος
 
-- PowerShell 5.1 ή νεότερο, συνιστάται PowerShell Core 7 και νεότερο
+- PowerShell 7.0 ή νεότερο
 - Windows, macOS ή Linux
 - Σύνδεση στο διαδίκτυο
 
