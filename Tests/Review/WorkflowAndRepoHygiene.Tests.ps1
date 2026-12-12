@@ -124,7 +124,7 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                 return
             }
             $State.InRun = $false
-            if ($Line -match '^\s+shell:\s*([^\s#]+)') { $step.Shell = $Matches[1].Trim("'", '"') }
+            if ($Line -match '^\s*(?:-\s+)?shell:\s*([^\s#]+)') { $step.Shell = $Matches[1].Trim("'", '"') }
             if ($Line -match '^\s*(?:-\s+)?uses:\s*([^\s#]+)') { $step.Uses = $Matches[1].Trim("'", '"') }
             if ($Line -match '^(\s*(?:-\s+)?)run:\s*[|>][+-]?\d*[+-]?\s*(?:#.*)?$') {
                 $State.InRun = $true
@@ -155,7 +155,7 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             $state = @{ Current = $null; InRun = $false; RunIndent = -1 }
             for ($i = 0; $i -lt $lines.Count; $i++) {
                 $line = $lines[$i]
-                if (-not (Test-IsRunBlockBodyLine -Line $line -State $state) -and $line -match '^(\s*)-\s+(name|id|uses|run|if):\s*(.*)$') {
+                if (-not (Test-IsRunBlockBodyLine -Line $line -State $state) -and $line -match '^(\s*)-\s+(name|id|uses|run|shell|if):\s*(.*)$') {
                     if ($null -ne $state.Current) { $steps.Add($state.Current) }
                     $state.Current = [PSCustomObject]@{
                         StartLine = $i + 1
@@ -391,30 +391,32 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
         <#
         .SYNOPSIS
-        Checks whether every git rev-parse or git diff --quiet invocation in a pwsh run block handles its own LASTEXITCODE.
+        Reports an unchecked PowerShell step or a Git query with an unhandled result.
         .DESCRIPTION
-        Parses the pwsh step AST and ensures each git query command is followed by active LASTEXITCODE handling before any subsequent native command.
+        Replaces Actions expressions with a scalar valid both inside and outside quotes.
+        A parse failure cannot establish that the step handles each query's LASTEXITCODE.
         .PARAMETER RunText
         Raw PowerShell script body from a shell: pwsh workflow step.
         #>
-        function Test-PwshStepHandlesGitQuery {
+        function Get-PwshGitQueryProblem {
             [CmdletBinding()]
-            [OutputType([bool])]
+            [OutputType([string])]
             param (
                 [Parameter(Mandatory)][AllowEmptyString()][string]$RunText
             )
-            $sanitized = $RunText -replace '\$\{\{.*?\}\}', "'__GHA_EXPR__'"
+            $sanitized = $RunText -replace '\$\{\{.*?\}\}', '0'
             $parseErrors = $null
             $ast = [Parser]::ParseInput($sanitized, [ref]$null, [ref]$parseErrors)
-            if ($parseErrors -and $parseErrors.Count -gt 0) { return $true }
+            if ($parseErrors.Count) { return "could not parse PowerShell ($($parseErrors[0].ErrorId)); Git queries unchecked." }
             $gitQueries = @($ast.FindAll({
                 param($n)
                 $n -is [CommandAst] -and (Test-IsPwshGitQueryCommand -Command $n)
             }, $true))
             foreach ($q in $gitQueries) {
-                if (-not (Test-SingleGitQueryHandled -QueryCmd $q)) { return $false }
+                if (-not (Test-SingleGitQueryHandled -QueryCmd $q)) {
+                    return 'runs git query without handling $LASTEXITCODE for that invocation.'
+                }
             }
-            return $true
         }
 
         <#
@@ -464,7 +466,8 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                 $indent = $Matches[1].Length
                 if ($keyIndent -lt 0) { $keyIndent = $indent }
                 if ($indent -eq $keyIndent -and $line -match '^\s+([A-Za-z0-9_-]+):\s*(.*)$') {
-                    $map[$Matches[1]] = $Matches[2].Trim()
+                    $value = $Matches[2] -replace '(?:^|\s+)#.*$', ''
+                    $map[$Matches[1]] = $value.Trim().Trim("'", '"').Trim()
                 }
             }
             return $map
@@ -492,13 +495,13 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             )
             $violations = [System.Collections.Generic.List[string]]::new()
             $withKeys = Get-WorkflowStepWithKeyMap -RawLines $Step.RawLines.ToArray()
-            if ($WorkflowContent -match 'secrets\.RELEASE_TOKEN' -and -not $withKeys.ContainsKey('token')) {
+            if ($WorkflowContent -match 'secrets\.RELEASE_TOKEN' -and [string]::IsNullOrWhiteSpace($withKeys['token'])) {
                 $violations.Add("${Path}:$($Step.StartLine) [M6.5] softprops/action-gh-release must pass explicit with.token when secrets.RELEASE_TOKEN is in scope.")
             }
             if ($withKeys.ContainsKey('body') -and ($withKeys['generate_release_notes'] -notmatch '^false(?:\s*#.*)?$')) {
                 $violations.Add("${Path}:$($Step.StartLine) [M6.5] softprops/action-gh-release with body must set generate_release_notes: false.")
             }
-            if (-not $withKeys.ContainsKey('target_commitish')) {
+            if ([string]::IsNullOrWhiteSpace($withKeys['target_commitish'])) {
                 $violations.Add("${Path}:$($Step.StartLine) [M6.5] softprops/action-gh-release must pin target_commitish.")
             }
             return $violations.ToArray()
@@ -526,6 +529,11 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             )
             $violations = [System.Collections.Generic.List[string]]::new()
             $runText = $Step.RunLines -join "`n"
+            $commands = $runText -replace '(?m)^[ \t]*#.*$', ''
+            $compare = $commands.IndexOf('origin/$REF_NAME..HEAD', [StringComparison]::Ordinal)
+            if ($compare -ge 0 -and $commands.Substring(0, $compare) -notmatch '(?m)^[ \t]*git[ \t]+fetch[ \t]+origin(?=\s|$)') {
+                $violations.Add("${Path}:$($Step.StartLine) [M6.5] Workflow compares origin/`$REF_NAME..HEAD without fetching origin first.")
+            }
             if ($Step.Shell -ne 'pwsh') {
                 foreach ($runLine in $Step.RunLines) {
                     if (Test-LineHasShellBacktick -Line $runLine) {
@@ -534,8 +542,9 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                     }
                 }
             }
-            if ($Step.Shell -eq 'pwsh' -and -not (Test-PwshStepHandlesGitQuery -RunText $runText)) {
-                $violations.Add("${Path}:$($Step.StartLine) [M6.4] shell: pwsh step runs git query without handling `$LASTEXITCODE for that invocation.")
+            if ($Step.Shell -eq 'pwsh') {
+                $problem = Get-PwshGitQueryProblem -RunText $runText
+                if ($problem) { $violations.Add("${Path}:$($Step.StartLine) [M6.4] shell: pwsh step $problem") }
             }
             if ($Step.Uses -like 'softprops/action-gh-release*') {
                 foreach ($v in @(Get-GhReleaseStepViolation -Step $Step -WorkflowContent $WorkflowContent -Path $Path)) {
@@ -562,13 +571,17 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                 [Parameter(Mandatory)][string]$Token,
                 [Parameter(Mandatory)][string]$NormLintPattern
             )
-            if ($Token -in @('.', '-A', '--all') -or $Token -eq $NormLintPattern) { return $true }
+            if ($Token -cin @('.', '-A', '--all') -or $Token -ceq $NormLintPattern) { return $true }
             if ($Token -notmatch '[\*\?\[]') {
                 return $NormLintPattern.StartsWith("$($Token.TrimEnd('/'))/", [System.StringComparison]::Ordinal)
             }
-            if ($Token -match '^(.*?)/\*\*(?:/\*\.[A-Za-z0-9]+)?$') {
-                $prefix = $Matches[1].TrimEnd('/')
-                return ([string]::IsNullOrEmpty($prefix) -or $NormLintPattern.StartsWith("$prefix/", [System.StringComparison]::Ordinal))
+            if ($Token -match '^(.+?)/\*\*(?:/\*(\.[A-Za-z0-9]+))?$') {
+                $prefix = $Matches[1] + '/'
+                $extension = $Matches[2]
+                if (-not $NormLintPattern.StartsWith($prefix, [StringComparison]::Ordinal)) { return $false }
+                if (-not $extension) { return $true }
+                return $NormLintPattern.Substring($prefix.Length).Contains('/') -and
+                    $NormLintPattern.EndsWith($extension, [StringComparison]::Ordinal)
             }
             return $false
         }
@@ -615,7 +628,7 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                 [Parameter(Mandatory)][AllowEmptyString()][string]$Content
             )
             $stagedArgs = [System.Collections.Generic.List[string]]::new()
-            foreach ($addMatch in [regex]::Matches($Content, '(?m)^\s*git\s+add\s+([^\r\n|&;#]+)')) {
+            foreach ($addMatch in [regex]::Matches($Content, '(?m)^[ \t]*(?:-\s+)?(?:run:[ \t]*)?git\s+add\s+([^\r\n|&;#]+)')) {
                 foreach ($tok in ($addMatch.Groups[1].Value.Trim() -split '\s+')) {
                     if (-not [string]::IsNullOrWhiteSpace($tok)) { $stagedArgs.Add($tok) }
                 }
@@ -625,9 +638,9 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
         <#
         .SYNOPSIS
-        Checks workflow-wide markdownlint staging parity and ref-freshness rules.
+        Checks staging parity for workflow Markdown auto-fixes.
         .DESCRIPTION
-        Ensures origin/$REF_NAME..HEAD comparisons run git fetch origin first and git add covers every complete path or glob linted by markdownlint-cli2.
+        Requires a subsequent git add covering each generator target. Validation-only runs need no staging.
         .PARAMETER Content
         Raw workflow YAML text.
         .PARAMETER Path
@@ -641,17 +654,14 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                 [Parameter(Mandatory)][string]$Path
             )
             $violations = [System.Collections.Generic.List[string]]::new()
-            if ($Content -match 'origin/\$REF_NAME\.\.HEAD' -and $Content -notmatch 'git\s+fetch\s+origin') {
-                $violations.Add("${Path}:1 [M6.5] Workflow compares origin/`$REF_NAME..HEAD without fetching origin first.")
-            }
-            $lintMatches = [regex]::Matches($Content, 'markdownlint-cli2\s+([^\r\n|&;]+)')
-            if ($lintMatches.Count -eq 0 -or $Content -notmatch '\bgit\s+add\b') {
-                return $violations.ToArray()
-            }
-            $stagedArgs = @(Get-WorkflowGitAddArg -Content $Content)
+            $lintMatches = [regex]::Matches($Content, '(?m)^[ \t]*(?:-[ \t]+)?(?:run:[ \t]*)?(?:\S*/)?markdownlint-cli2[ \t]+([^\r\n|&;#]+)')
             foreach ($m in $lintMatches) {
-                $patterns = @([regex]::Matches($m.Groups[1].Value, '"([^"]+)"') | ForEach-Object -Process { $_.Groups[1].Value })
-                foreach ($g in $patterns) {
+                $tokens = [regex]::Matches($m.Groups[1].Value, '"[^"]+"|''[^'']+''|\S+') |
+                    ForEach-Object -Process { $_.Value.Trim('"', "'") }
+                if ($tokens -cnotcontains '--fix') { continue }
+                $stagedArgs = @(Get-WorkflowGitAddArg -Content $Content.Substring($m.Index + $m.Length))
+                foreach ($g in $tokens) {
+                    if ($g.StartsWith('-')) { continue }
                     if (-not (Test-GitAddCoversLintPattern -LintPattern $g -StagedArgs $stagedArgs)) {
                         $violations.Add("${Path}:1 [M6.6] markdownlint-cli2 lints '$g' but git add does not stage full coverage for '$g'.")
                     }
@@ -727,28 +737,31 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
         <#
         .SYNOPSIS
-        Extracts direct string constant elements from a newline-separated ArrayExpressionAst without descending into nested arrays.
+        Collects string arguments emitted directly by an array subexpression.
         .DESCRIPTION
-        Inspects direct CommandExpressionAst statements inside ArrayExpressionAst.SubExpression so newline-separated @('log' \n '--name-only') arrays are checked independently without merging unrelated nested arrays.
+        A standalone nested @() emits its elements. A comma group emits its immediate
+        elements, so an array retained with a unary comma does not supply individual flags.
         .PARAMETER ArrayExpr
-        ArrayExpressionAst to inspect.
+        Argument expression or comma group to inspect.
         #>
         function Get-DirectArrayExpressionStringValue {
             [CmdletBinding()]
             [OutputType([string[]])]
             param (
-                [Parameter(Mandatory)][ArrayExpressionAst]$ArrayExpr
+                [Parameter(Mandatory)][Ast]$ArrayExpr
             )
-            $vals = [System.Collections.Generic.List[string]]::new()
-            foreach ($stmt in $ArrayExpr.SubExpression.Statements) {
-                if ($stmt -isnot [PipelineAst]) { continue }
-                $expr = $stmt.GetPureExpression()
-                $elements = if ($expr -is [ArrayLiteralAst]) { $expr.Elements } else { $expr }
-                foreach ($element in $elements) {
-                    if ($element -is [StringConstantExpressionAst]) { $vals.Add($element.Value) }
+            if ($ArrayExpr -is [ArrayExpressionAst]) {
+                foreach ($stmt in $ArrayExpr.SubExpression.Statements) {
+                    if ($stmt -isnot [PipelineAst]) { continue }
+                    $expr = $stmt.GetPureExpression()
+                    if ($null -ne $expr) { Get-DirectArrayExpressionStringValue -ArrayExpr $expr }
                 }
+                return
             }
-            return $vals.ToArray()
+            $elements = if ($ArrayExpr -is [ArrayLiteralAst]) { $ArrayExpr.Elements } else { $ArrayExpr }
+            foreach ($element in $elements) {
+                if ($element -is [StringConstantExpressionAst]) { $element.Value }
+            }
         }
 
         <#
@@ -780,18 +793,15 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                     $violations.Add("${Path}:$($cmd.Extent.StartLineNumber) [M6.7] git log --name-only must use -z and --encoding=UTF-8.")
                 }
             }
-            $standaloneArrays = $ast.FindAll({
+            $argumentArrays = $ast.FindAll({
                 param($n)
-                $n -is [ArrayLiteralAst] -and $n.Parent.Parent.Parent.Parent -isnot [ArrayExpressionAst]
+                ($n -is [ArrayLiteralAst] -or $n -is [ArrayExpressionAst]) -and
+                    -not ($n.Parent -is [CommandExpressionAst] -and $n.Parent.Parent.Parent.Parent -is [ArrayExpressionAst])
             }, $true)
-            foreach ($arr in $standaloneArrays) {
-                if (Test-IsUnsafeGitLogNameOnlyArgList -Values @(Get-AstStringConstantValue -Node $arr)) {
+            foreach ($arr in $argumentArrays) {
+                $values = @(Get-DirectArrayExpressionStringValue -ArrayExpr $arr)
+                if (Test-IsUnsafeGitLogNameOnlyArgList -Values $values) {
                     $violations.Add("${Path}:$($arr.Extent.StartLineNumber) [M6.7] ProcessStartInfo git log --name-only argument array must include -z and --encoding=UTF-8.")
-                }
-            }
-            foreach ($expr in @($ast.FindAll({ param($n) $n -is [ArrayExpressionAst] }, $true))) {
-                if (Test-IsUnsafeGitLogNameOnlyArgList -Values @(Get-DirectArrayExpressionStringValue -ArrayExpr $expr)) {
-                    $violations.Add("${Path}:$($expr.Extent.StartLineNumber) [M6.7] ProcessStartInfo git log --name-only argument array must include -z and --encoding=UTF-8.")
                 }
             }
             return $violations.ToArray()
@@ -933,12 +943,98 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
     }
 
     Context -Name 'Rule Checker Adversarial Verification' -Fixture {
+        It -Name 'Starts a separate shell-first step and checks its own run block' -Test {
+            $workflow = "- run: echo ok`n- shell: pwsh`n  run: |`n    git diff --quiet"
+            $steps = @(Get-WorkflowStepBlock -Content $workflow)
+            $steps.Count | Should -Be -ExpectedValue 2
+            $steps[1].Shell | Should -Be -ExpectedValue 'pwsh'
+            $steps[1].RunLines[0].Trim() | Should -Be -ExpectedValue 'git diff --quiet'
+            @(Get-WorkflowHygieneViolation -Content $workflow -Path 'shell.yml') | Should -Match -RegularExpression 'shell.yml:2 \[M6\.4\]'
+        }
+
+        It -Name 'Audits PowerShell workflow expressions: <Case>' -ForEach @(
+            @{ Case = 'single quotes'; Code = '$tag = ''${{ inputs.tag }}''; git diff --quiet'; Reason = 'without handling' }
+            @{ Case = 'double quotes'; Code = '$tag = "${{ inputs.tag }}"; git diff --quiet'; Reason = 'without handling' }
+            @{ Case = 'handled'; Code = '$tag = ''${{ inputs.tag }}''; git diff --quiet; if ($LASTEXITCODE) { throw "diff" }'; Reason = '' }
+            @{ Case = 'invalid syntax'; Code = 'if ( { git diff --quiet'; Reason = 'could not parse' }
+        ) -Test {
+            $wf = "- name: Tag`n  shell: pwsh`n  run: |`n    $Code"
+            $issues = @(Get-WorkflowHygieneViolation -Content $wf -Path 'tag.yml')
+            if ($Reason) { $issues | Should -Match -RegularExpression "\[M6\.4\].*$Reason" }
+            else { $issues | Should -BeNullOrEmpty }
+        }
+
+        It -Name 'Checks the release target after scalar normalization: <Case>' -ForEach @(
+            @{ Case = 'empty'; Target = "''"; Count = 1 }
+            @{ Case = 'spaces'; Target = '"   " # empty'; Count = 1 }
+            @{ Case = 'comment'; Target = '# unset'; Count = 1 }
+            @{ Case = 'commit reference'; Target = '${{ steps.push_changes.outputs.commit_sha }}'; Count = 0 }
+        ) -Test {
+            $wf = "- uses: softprops/action-gh-release@sha`n  with:`n    target_commitish: $Target"
+            $issues = @(Get-WorkflowHygieneViolation -Content $wf -Path 'release.yml')
+            $issues.Count | Should -Be -ExpectedValue $Count
+            if ($Count) { $issues[0] | Should -Match -RegularExpression '\[M6\.5\].*target_commitish' }
+        }
+
+        It -Name 'Checks fetch order within the comparing step: <Case>' -ForEach @(
+            @{ Case = 'publish order'; First = $true; Split = $false; Count = 0 }
+            @{ Case = 'reversed'; First = $false; Split = $false; Count = 1 }
+            @{ Case = 'unrelated step'; First = $true; Split = $true; Count = 1 }
+        ) -Test {
+            $fetch = 'git fetch origin "$REF_NAME"'
+            $compare = 'AHEAD_COUNT=$(git rev-list --count "origin/$REF_NAME..HEAD")'
+            $separator = if ($Split) { "`n- run: |`n    " } else { "`n    " }
+            $commands = if ($First) { $fetch, $compare } else { $compare, $fetch }
+            $wf = "- run: |`n    " + ($commands -join $separator)
+            $issues = @(Get-WorkflowHygieneViolation -Content $wf -Path 'publish.yml')
+            $issues.Count | Should -Be -ExpectedValue $Count
+            if ($Count) { $issues[0] | Should -Match -RegularExpression '\[M6\.5\].*fetching origin' }
+        }
+
+        It -Name 'Checks staging for Markdown generators: <Case>' -ForEach @(
+            @{ Case = 'no staging'; Flags = '--fix'; Stage = ''; Count = 1 }
+            @{ Case = 'wrong extension'; Flags = '--fix'; Stage = "git add 'docs/**/*.txt'"; Count = 1 }
+            @{ Case = 'wrong directory'; Flags = '--fix'; Stage = 'git add elsewhere/**/*.md'; Count = 1 }
+            @{ Case = 'recursive'; Flags = '--fix'; Stage = "git add 'docs/**/*.md'"; Count = 0 }
+            @{ Case = 'exact'; Flags = '--fix'; Stage = 'git add docs/cmdlets/*.md'; Count = 0 }
+            @{ Case = 'parent'; Flags = '--fix'; Stage = 'git add docs/'; Count = 0 }
+            @{ Case = 'validation only'; Flags = ''; Stage = 'git add CHANGELOG.md'; Count = 0 }
+        ) -Test {
+            $wf = "- run: |`n    markdownlint-cli2 `"docs/cmdlets/*.md`" $Flags`n    $Stage"
+            $issues = @(Get-WorkflowHygieneViolation -Content $wf -Path 'docs.yml')
+            $issues.Count | Should -Be -ExpectedValue $Count
+            if ($Count) { $issues[0] | Should -Match -RegularExpression '\[M6\.6\].*docs/cmdlets/\*\.md' }
+        }
+
         It -Name 'Keeps shell metadata outside a run-first scalar and body text inside it' -Test {
             $workflow = "      - run: |`n          git diff --quiet`n        shell: pwsh"
             $steps = @(Get-WorkflowStepBlock -Content $workflow)
             $steps[0].Shell | Should -Be -ExpectedValue 'pwsh'
             $steps[0].RunLines.Count | Should -Be -ExpectedValue 1
             @(Get-WorkflowHygieneViolation -Content $workflow -Path 'run.yml') | Should -Match -RegularExpression '\[M6\.4\]'
+        }
+
+        It -Name 'Does not let a recursive Git glob claim files at the directory root' -Test {
+            Test-GitAddCoversLintPattern -LintPattern 'docs/*.md' -StagedArgs 'docs/**/*.md' | Should -BeFalse
+            Test-GitAddCoversLintPattern -LintPattern 'docs/*.md' -StagedArgs 'docs/**' | Should -BeTrue
+        }
+
+        It -Name 'Checks staging after the fix and accepts single-quoted globs' -Test {
+            $wf = "- run: |`n    git add docs/`n    markdownlint-cli2 --fix 'docs/cmdlets/*.md'"
+            @(Get-WorkflowHygieneViolation -Content $wf -Path 'docs.yml') | Should -Match -RegularExpression '\[M6\.6\].*docs/cmdlets'
+        }
+
+        It -Name 'Requires a nonempty release token when the workflow supplies one' -Test {
+            $wf = @'
+env:
+  RELEASE: ${{ secrets.RELEASE_TOKEN }}
+steps:
+  - uses: softprops/action-gh-release@sha
+    with:
+      target_commitish: main
+      token: '' # empty
+'@
+            @(Get-WorkflowHygieneViolation -Content $wf -Path 'token.yml') | Should -Match -RegularExpression '\[M6\.5\].*with.token'
         }
 
         It -Name 'Tracks the git result through <Case>' -ForEach @(
@@ -950,14 +1046,20 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             @{ Case = 'switch with break'; Code = 'switch ($items) { 1 { git diff --quiet; break } 1 { git status } }'; Valid = $true }
             @{ Case = 'single switch value'; Code = 'switch (1) { 1 { git diff --quiet } 1 { Write-Verbose done } }'; Valid = $true }
         ) -Test {
-            Test-PwshStepHandlesGitQuery -RunText ($Code + '; if ($LASTEXITCODE) { throw "failed" }') | Should -Be -ExpectedValue $Valid
+            $problem = Get-PwshGitQueryProblem -RunText ($Code + '; if ($LASTEXITCODE) { throw "failed" }')
+            if ($Valid) { $problem | Should -BeNullOrEmpty }
+            else { $problem | Should -Match -RegularExpression 'without handling' }
         }
 
         It -Name 'Collects direct Git argument groups: <Case>' -ForEach @(
             @{ Case = 'comma flags'; ArgsText = "'log'`n'--name-only'`n'-z', '--encoding=UTF-8'"; Count = 0 }
             @{ Case = 'comma command'; ArgsText = "'log', '--name-only'`n'-z'`n'--encoding=UTF-8'"; Count = 0 }
             @{ Case = 'missing flag'; ArgsText = "'log', '-z'`n'--name-only'"; Count = 1 }
-            @{ Case = 'unrelated nested flags'; ArgsText = "'log'`n'--name-only'`n@('-z', '--encoding=UTF-8')"; Count = 1 }
+            @{ Case = 'direct nested flags'; ArgsText = "'log'`n'--name-only'`n@('-z', '--encoding=UTF-8')"; Count = 0 }
+            @{ Case = 'direct nested command'; ArgsText = "@('log', '--name-only')`n'-z', '--encoding=UTF-8'"; Count = 0 }
+            @{ Case = 'nested command missing z'; ArgsText = "@('log', '--name-only')`n'--encoding=UTF-8'"; Count = 1 }
+            @{ Case = 'retained nested object'; ArgsText = "'log'`n'--name-only'`n,@('-z', '--encoding=UTF-8')"; Count = 1 }
+            @{ Case = 'missing flag in nested group'; ArgsText = "'log'`n'--name-only'`n@('--encoding=UTF-8')"; Count = 1 }
         ) -Test {
             $issues = @(Get-ScriptGitCliViolation -Content ('$gitArgs = @(' + $ArgsText + ')') -Path 'query.ps1')
             $issues.Count | Should -Be -ExpectedValue $Count
@@ -1004,7 +1106,7 @@ jobs:
             token: fake
       - name: Lint partial
         run: |
-          markdownlint-cli2 "docs/*.md" "docs/cmdlets/*.md"
+          markdownlint-cli2 "docs/*.md" "docs/cmdlets/*.md" --fix
           git add docs/*.md
 '@
             $v = @(Get-WorkflowHygieneViolation -Content $badWf -Path 'bad.yml')
@@ -1046,7 +1148,7 @@ jobs:
     steps:
       - name: Lint and stage parent dir
         run: |
-          markdownlint-cli2 "docs/*.md" "docs/cmdlets/*.md"
+          markdownlint-cli2 "docs/*.md" "docs/cmdlets/*.md" --fix
           git add docs/
       - name: Handled pwsh git query after conditional
         shell: pwsh

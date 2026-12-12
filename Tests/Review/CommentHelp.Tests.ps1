@@ -221,28 +221,30 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
 
         <#
         .SYNOPSIS
-        Records an assignment completion offset into CompletedByVar when it completes earlier than any previous record.
+        Captures the arguments supplied by a literal example splat.
         .DESCRIPTION
-        Updates CompletedByVar keyed by lowercase variable name with the earliest completion offset.
-        .PARAMETER CompletedByVar
-        Mutable map of variable names to earliest completion offsets.
-        .PARAMETER VariableName
-        Variable name without leading dollar sign.
-        .PARAMETER EndOffset
-        Completion offset of the initializing statement or dot-sourced call.
+        A hashtable reads its variables when built, not when passed to the cmdlet.
+        Keep the visible names at that point. A replacement discards the old keys.
+        .PARAMETER Statement
+        Completed variable assignment in the example.
+        .PARAMETER Bindings
+        Variables initialized before the assignment.
         #>
-        function Add-CompletedAssignmentOffset {
+        function Get-ExampleSplatArgument {
             [CmdletBinding()]
-            [OutputType([void])]
+            [OutputType([hashtable])]
             param (
-                [Parameter(Mandatory)][hashtable]$CompletedByVar,
-                [Parameter(Mandatory)][string]$VariableName,
-                [Parameter(Mandatory)][int]$EndOffset
+                [Parameter(Mandatory)][AssignmentStatementAst]$Statement,
+                [Parameter(Mandatory)][hashtable]$Bindings
             )
-            $key = $VariableName.ToLowerInvariant()
-            if (-not $CompletedByVar.ContainsKey($key) -or $EndOffset -lt $CompletedByVar[$key]) {
-                $CompletedByVar[$key] = $EndOffset
+            $entries = @{}
+            if ($Statement.Right -isnot [CommandExpressionAst] -or $Statement.Right.Expression -isnot [HashtableAst]) { return $entries }
+            $defined = @($Bindings.Keys)
+            foreach ($pair in $Statement.Right.Expression.KeyValuePairs) {
+                if ($pair.Item1 -isnot [StringConstantExpressionAst] -or $pair.Item2 -isnot [PipelineAst]) { continue }
+                $entries[$pair.Item1.Value] = @{ Argument = $pair.Item2.GetPureExpression(); Defined = $defined }
             }
+            return $entries
         }
 
         <#
@@ -282,10 +284,10 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
         Example or invoked script body.
         .PARAMETER Functions
         Function definitions visible so far.
-        .PARAMETER CompletedByVar
-        First completion offset for each initialized variable.
-        .PARAMETER CallEnd
-        Completion offset of the outermost dot call, or zero for direct statements.
+        .PARAMETER Bindings
+        Maps each initialized name to its literal splat entries, if any.
+        .PARAMETER Before
+        Only statements completed before this command offset are visible.
         .PARAMETER Active
         Bodies currently being visited.
         #>
@@ -295,49 +297,50 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             param (
                 [Parameter(Mandatory)][ScriptBlockAst]$Body,
                 [Parameter(Mandatory)][hashtable]$Functions,
-                [Parameter(Mandatory)][hashtable]$CompletedByVar,
-                [int]$CallEnd = 0,
+                [Parameter(Mandatory)][hashtable]$Bindings,
+                [Parameter(Mandatory)][int]$Before,
                 [ScriptBlockAst[]]$Active = @()
             )
             if ($Body -in $Active -or $null -eq $Body.EndBlock) { return }
             foreach ($stmt in $Body.EndBlock.Statements) {
+                if ($stmt.Extent.EndOffset -gt $Before) { break }
                 if ($stmt.GetType() -in @([ReturnStatementAst], [ThrowStatementAst], [ExitStatementAst])) { break }
                 if ($stmt -is [FunctionDefinitionAst]) {
                     $Functions[$stmt.Name] = $stmt
                     continue
                 }
-                $end = $CallEnd ? $CallEnd : $stmt.Extent.EndOffset
                 if ($stmt -is [AssignmentStatementAst] -and $stmt.Left -is [VariableExpressionAst]) {
-                    Add-CompletedAssignmentOffset -CompletedByVar $CompletedByVar -VariableName $stmt.Left.VariablePath.UserPath -EndOffset $end
+                    $Bindings[$stmt.Left.VariablePath.UserPath] = Get-ExampleSplatArgument -Statement $stmt -Bindings $Bindings
                     continue
                 }
                 $nested = Resolve-DotSourcedTargetBody -Statement $stmt -FunctionByName $Functions
                 if ($null -ne $nested) {
-                    Add-ExampleInitialization -Body $nested -Functions $Functions -CompletedByVar $CompletedByVar -CallEnd $end -Active ($Active + $Body)
+                    Add-ExampleInitialization -Body $nested -Functions $Functions -Bindings $Bindings -Before $Before -Active ($Active + $Body)
                 }
             }
         }
 
         <#
         .SYNOPSIS
-        Collects earliest completion offsets of variable assignments visible to a specific call scope.
+        Resolves explicit and splatted arguments of a help example command.
         .DESCRIPTION
-        Excludes assignments inside uncalled nested functions or unexecuted scriptblocks, credits preceding dot-sourced functions/scriptblocks, and records completion EndOffset so self-referential assignments do not satisfy mandatory argument checks.
+        Walks visible scopes up to the call, excluding incomplete and deferred assignments.
+        Explicit parameters take precedence over values supplied by a splat.
         .PARAMETER RootAst
         Root AST of the parsed example code.
-        .PARAMETER CallScope
-        Enclosing function or scriptblock scope (or root AST) of the command call being validated.
+        .PARAMETER Call
+        Command in the example being checked.
         #>
-        function Get-VisibleCompletedAssignmentEndMap {
+        function Get-ExampleCallArgument {
             [CmdletBinding()]
             [OutputType([hashtable])]
             param (
                 [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$RootAst,
-                [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$CallScope
+                [Parameter(Mandatory)][CommandAst]$Call
             )
-            $completedByVar = @{}
+            $bindings = @{}
             $bodies = @()
-            $scope = $CallScope
+            $scope = Get-ExampleEnclosingFunctionScope -Node $Call -RootAst $RootAst
             while ($scope -ne $RootAst) {
                 $body = if ($scope -is [FunctionDefinitionAst]) { $scope.Body } else { $scope.ScriptBlock }
                 $bodies = @($body) + $bodies
@@ -345,9 +348,21 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             }
             $functions = @{}
             foreach ($body in (@($RootAst) + $bodies)) {
-                Add-ExampleInitialization -Body $body -Functions $functions -CompletedByVar $completedByVar
+                Add-ExampleInitialization -Body $body -Functions $functions -Bindings $bindings -Before $Call.Extent.StartOffset
             }
-            return $completedByVar
+            $result = @{}
+            foreach ($el in $Call.CommandElements) {
+                if ($el -isnot [VariableExpressionAst] -or -not $el.Splatted) { continue }
+                $entries = $bindings[$el.VariablePath.UserPath]
+                foreach ($key in $entries.Keys) { $result[$key] = $entries[$key] }
+            }
+            for ($i = 1; $i -lt $Call.CommandElements.Count; $i++) {
+                $el = $Call.CommandElements[$i]
+                if ($el -isnot [CommandParameterAst]) { continue }
+                $arg = $el.Argument ?? $Call.CommandElements[$i + 1]
+                $result[$el.ParameterName] = @{ Argument = $arg; Defined = $bindings.Keys }
+            }
+            return $result
         }
 
         <#
@@ -377,21 +392,21 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
                 [Parameter()][AllowEmptyCollection()][string[]]$MandatoryParams = @()
             )
             $violations = [System.Collections.Generic.List[string]]::new()
-            $callScope = Get-ExampleEnclosingFunctionScope -Node $Call -RootAst $RootAst
-            $completedBefore = Get-VisibleCompletedAssignmentEndMap -RootAst $RootAst -CallScope $callScope
-            for ($i = 1; $i -lt $Call.CommandElements.Count; $i++) {
-                $el = $Call.CommandElements[$i]
-                if ($el -isnot [System.Management.Automation.Language.CommandParameterAst] -or $el.ParameterName -notin $MandatoryParams) { continue }
-                $arg = if ($null -ne $el.Argument) { $el.Argument } elseif (($i + 1) -lt $Call.CommandElements.Count) { $Call.CommandElements[$i + 1] } else { $null }
-                if ($arg -isnot [System.Management.Automation.Language.VariableExpressionAst]) { continue }
-                $refName = $arg.VariablePath.UserPath.ToLowerInvariant()
-                if (-not $completedBefore.ContainsKey($refName) -or $completedBefore[$refName] -gt $Call.Extent.StartOffset) {
-                    $violations.Add("${FunctionName} [M5b] .EXAMPLE passes undefined variable `$$($arg.VariablePath.UserPath) to mandatory -$($el.ParameterName).")
+            $params = Get-ExampleCallArgument -RootAst $RootAst -Call $Call
+            foreach ($name in $MandatoryParams) {
+                $arg = $params[$name].Argument
+                if ($arg -isnot [VariableExpressionAst] -or $arg.Splatted) { continue }
+                if ($arg.VariablePath.UserPath -notin $params[$name].Defined) {
+                    $violations.Add("${FunctionName} [M5b] .EXAMPLE passes undefined variable `$$($arg.VariablePath.UserPath) to mandatory -$name.")
                 }
             }
+            $action = $params['Action'].Argument
+            $callsUpdate = $action -is [ScriptBlockExpressionAst] -and $null -ne $action.ScriptBlock.Find({
+                param($n)
+                $n -is [CommandAst] -and $n.GetCommandName() -eq 'Update-BridgeStatus'
+            }, $false)
             $isUndisclosedAction = ($FunctionName -eq 'Get-BridgeStatusMonitor') -and
-                ($Call.Extent.Text -match '-Action\b') -and
-                ($Call.Extent.Text -notmatch 'Update-BridgeStatus') -and
+                $params.ContainsKey('Action') -and -not $callsUpdate -and
                 ($Example.Remarks -notmatch '(?i)(illustrative|logging-only|does not call Update-BridgeStatus|no-op)')
             if ($isUndisclosedAction) {
                 $violations.Add("${FunctionName} [M5c] Custom -Action .EXAMPLE omits Update-BridgeStatus without disclosing it is logging-only/illustrative.")
@@ -422,6 +437,9 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             $violations = [System.Collections.Generic.List[string]]::new()
             if ($Example.Raw -match '\{\{.*?\}\}') {
                 $violations.Add("${FunctionName} [M5a] .EXAMPLE contains an unfilled PlatyPS placeholder.")
+            } elseif ([string]::IsNullOrWhiteSpace($Example.Code)) {
+                $violations.Add("${FunctionName} [M5a] .EXAMPLE has empty code.")
+                return $violations.ToArray()
             }
             $parseErrors = $null
             $ast = [System.Management.Automation.Language.Parser]::ParseInput($Example.Code, [ref]$null, [ref]$parseErrors)
@@ -526,6 +544,44 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
     }
 
     Context -Name 'Rule Checker Adversarial Verification' -Fixture {
+        It -Name 'Checks mandatory variables where the literal splat reads them: <Case>' -ForEach @(
+            @{ Case = 'missing initializer'; Setup = '$updateParams = @{ Configuration = $config }'; Count = 1 }
+            @{ Case = 'initialized'; Setup = '$config = New-BridgeConfiguration; $updateParams = @{ Configuration = $config }'; Count = 0 }
+            @{ Case = 'initialized too late'; Setup = '$updateParams = @{ Configuration = $config }; $config = 1'; Count = 1 }
+            @{ Case = 'replaced table'; Setup = '$updateParams = @{ Configuration = $config }; $updateParams = @{ Configuration = 1 }'; Count = 0 }
+            @{ Case = 'quoted key'; Setup = '$updateParams = @{ "Configuration" = $config }'; Count = 1 }
+            @{ Case = 'optional key'; Setup = '$updateParams = @{ Optional = $config }'; Count = 0 }
+        ) -Test {
+            $code = $Setup + '; Update-BridgeStatus @updateParams'
+            $example = [pscustomobject]@{ Raw = $code; Code = $code; Remarks = '' }
+            $issues = @(Get-SingleExampleViolation -FunctionName 'Update-BridgeStatus' -Example $example -MandatoryParams 'Configuration')
+            $issues.Count | Should -Be -ExpectedValue $Count
+            if ($Count) { $issues[0] | Should -Match -RegularExpression '\[M5b\].*undefined variable \$config to mandatory -Configuration' }
+        }
+
+        It -Name 'Checks the action command, not text mentioning it: <Case>' -ForEach @(
+            @{ Case = 'log message'; Action = '{ Write-Verbose "Update-BridgeStatus" }'; Count = 1 }
+            @{ Case = 'actual call'; Action = '{ Update-BridgeStatus @params }'; Count = 0 }
+            @{ Case = 'similar name'; Action = '{ Update-BridgeStatusLog }'; Count = 1 }
+        ) -Test {
+            $code = 'Get-BridgeStatusMonitor -Action ' + $Action
+            $example = [pscustomobject]@{ Raw = $code; Code = $code; Remarks = '' }
+            $issues = @(Get-SingleExampleViolation -FunctionName 'Get-BridgeStatusMonitor' -Example $example)
+            $issues.Count | Should -Be -ExpectedValue $Count
+            if ($Count) { $issues[0] | Should -Match -RegularExpression '\[M5c\]' }
+        }
+
+        It -Name 'Requires code under .EXAMPLE: <Case>' -ForEach @(
+            @{ Case = 'blank'; Snippet = '   '; Count = 1 }
+            @{ Case = 'executable'; Snippet = 'New-BridgeConfiguration'; Count = 0 }
+        ) -Test {
+            $examples = @(Get-HelpExampleBlock -BlockText "<#`n.EXAMPLE`n$Snippet`n#>")
+            $examples.Count | Should -Be -ExpectedValue 1
+            $issues = @(Get-SingleExampleViolation -FunctionName 'New-BridgeConfiguration' -Example $examples[0])
+            $issues.Count | Should -Be -ExpectedValue $Count
+            if ($Count) { $issues[0] | Should -Match -RegularExpression '\[M5a\].*empty' }
+        }
+
         It -Name 'Checks initialization at the dot call: <Case>' -ForEach @(
             @{ Case = 'later definition'; Setup = 'function Init {}; . Init; function Init { $config = 1 }'; Missing = 1 }
             @{ Case = 'hidden definition'; Setup = 'function Init {}; function Other { function Init { $config = 1 } }; . Init'; Missing = 1 }
