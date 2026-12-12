@@ -334,7 +334,9 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
         Resolves explicit and splatted arguments of a help example command.
         .DESCRIPTION
         Walks visible scopes up to the call, excluding incomplete and deferred assignments.
-        PowerShell binds positional and abbreviated arguments without running the example. Explicit values override splats.
+        Resolves literal splats separately because the static binder can mistake
+        them for positional arguments. Returns binding errors alongside the
+        merged arguments. Explicit values override splats.
         .PARAMETER RootAst
         Root AST of the parsed example code.
         .PARAMETER Call
@@ -342,7 +344,7 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
         #>
         function Get-ExampleCallArgument {
             [CmdletBinding()]
-            [OutputType([hashtable])]
+            [OutputType([PSCustomObject])]
             param (
                 [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$RootAst,
                 [Parameter(Mandatory)][CommandAst]$Call
@@ -360,21 +362,27 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
                 Add-ExampleInitialization -Body $body -Functions $functions -Bindings $bindings -Before $Call.Extent.StartOffset
             }
             $result = @{}
+            $explicit = [System.Collections.Generic.List[CommandElementAst]]::new()
             foreach ($el in $Call.CommandElements) {
-                if ($el -isnot [VariableExpressionAst] -or -not $el.Splatted) { continue }
+                if ($el -isnot [VariableExpressionAst] -or -not $el.Splatted) {
+                    $explicit.Add($el.Copy())
+                    continue
+                }
                 $entries = $bindings[$el.VariablePath.UserPath]
                 foreach ($key in $entries.Keys) { $result[$key] = $entries[$key] }
             }
-            $bound = [StaticParameterBinder]::BindCommand($Call, $true)
+            $command = [CommandAst]::new($Call.Extent, $explicit, $Call.InvocationOperator, $null)
+            $pipeline = [PipelineAst]::new($Call.Extent, $command)
+            $bound = [StaticParameterBinder]::BindCommand($pipeline.PipelineElements[0], $true)
             foreach ($entry in $bound.BoundParameters.GetEnumerator()) {
                 $result[$entry.Key] = @{ Argument = $entry.Value.Value; Defined = $bindings.Keys }
             }
-            return $result
+            return [pscustomobject]@{ Arguments = $result; BindingExceptions = $bound.BindingExceptions }
         }
 
         <#
         .SYNOPSIS
-        Checks one cmdlet invocation inside an .EXAMPLE block for undefined mandatory parameter variables and undisclosed custom -Action blocks.
+        Checks a help example command for binding errors, undefined mandatory variables and undisclosed custom actions.
         .DESCRIPTION
         Verifies that every variable passed to a mandatory parameter has a completed same-or-ancestor-scope assignment preceding the call, and enforces logging-only disclosure for Get-BridgeStatusMonitor -Action blocks.
         .PARAMETER Call
@@ -396,7 +404,12 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
                 [Parameter(Mandatory)][PSCustomObject]$Example
             )
             $violations = [System.Collections.Generic.List[string]]::new()
-            $params = Get-ExampleCallArgument -RootAst $RootAst -Call $Call
+            $binding = Get-ExampleCallArgument -RootAst $RootAst -Call $Call
+            foreach ($failure in $binding.BindingExceptions.GetEnumerator()) {
+                $exception = $failure.Value.BindingException
+                $violations.Add("${FunctionName} [M5b] .EXAMPLE $($exception.ErrorId) for $($failure.Key): $($exception.Message)")
+            }
+            $params = $binding.Arguments
             foreach ($name in (Get-MandatoryParameterName -FunctionName $FunctionName -Arguments $params)) {
                 if (-not $params.ContainsKey($name)) {
                     $violations.Add("${FunctionName} [M5b] .EXAMPLE is missing mandatory -$name.")
@@ -560,6 +573,12 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
         }
 
         It -Name 'Checks exported example arguments: <Case>' -ForEach @(
+            @{ Case = 'single configuration'; Call = '-InputFile snap -Configuration $cfg'; ErrorText = '' }
+            @{ Case = 'duplicate'; Call = '-InputFile snap -Configuration $cfg -Configuration $missing'; ErrorText = 'ParameterAlreadyBound.*Configuration' }
+            @{ Case = 'duplicate abbreviation'; Call = '-InputFile snap -Configuration $cfg -Conf $missing'; ErrorText = 'ParameterAlreadyBound.*Conf' }
+            @{ Case = 'unknown name'; Call = '-InputFile snap -Configuration $cfg -JsonLimit 4'; ErrorText = 'NamedParameterNotFound.*JsonLimit' }
+            @{ Case = 'missing value'; Call = '-InputFile snap -Configuration $cfg -JsonDepth'; ErrorText = 'MissingArgument' }
+            @{ Case = 'extra positional'; Call = '-InputFile snap -JsonDepth 10 -Configuration $cfg extra'; ErrorText = 'PositionalParameterNotFound.*extra' }
             @{ Case = 'positional'; Call = '$missing -Configuration $cfg'; ErrorText = 'undefined variable \$missing to mandatory -InputFile' }
             @{ Case = 'positional literal'; Call = '"snap" -Configuration $cfg'; ErrorText = '' }
             @{ Case = 'abbreviated'; Call = '-InputFile snap -Conf $missing'; ErrorText = 'undefined variable \$missing to mandatory -Configuration' }
@@ -584,6 +603,18 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             $issues = @(Get-SingleExampleViolation -FunctionName 'Invoke-BridgeStatusComparison' -Example $example)
             $issues.Count | Should -Be -ExpectedValue $Count
             if ($Count) { $issues[0] | Should -Match -RegularExpression 'Get-BridgePreviousStatus \[M5b\].*undefined variable \$missing' }
+        }
+
+        It -Name 'Binds explicit arguments separately from the monitor splat: <Case>' -ForEach @(
+            @{ Case = 'table alone'; Suffix = ''; Count = 0 }
+            @{ Case = 'one override'; Suffix = '-OutputFile other'; Count = 0 }
+            @{ Case = 'duplicate override'; Suffix = '-OutputFile other -OutputFile snap'; Count = 1 }
+        ) -Test {
+            $code = '$monitorParams = @{ Configuration = 1; OutputFile = "snap"; Action = { Update-BridgeStatus @params } }; Get-BridgeStatusMonitor @monitorParams ' + $Suffix
+            $example = [pscustomobject]@{ Raw = $code; Code = $code; Remarks = '' }
+            $issues = @(Get-SingleExampleViolation -FunctionName 'Get-BridgeStatusMonitor' -Example $example)
+            $issues.Count | Should -Be -ExpectedValue $Count
+            if ($Count) { $issues[0] | Should -Match -RegularExpression '\[M5b\].*ParameterAlreadyBound.*OutputFile' }
         }
 
         It -Name 'Uses the monitor parameter set for required example arguments: <Case>' -ForEach @(

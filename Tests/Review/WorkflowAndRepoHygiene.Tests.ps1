@@ -685,6 +685,34 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
         <#
         .SYNOPSIS
+        Reads Markdown lint and staging commands in documentation workflows.
+        .DESCRIPTION
+        Matches escaped character pairs and backslash-newline continuations in
+        the original source. Joins only the arguments so End stays a raw offset.
+        .PARAMETER Content
+        Workflow YAML text.
+        .PARAMETER Command
+        Command whose quoted or unquoted arguments to collect.
+        #>
+        function Get-WorkflowDocumentCommand {
+            [CmdletBinding()]
+            [OutputType([PSCustomObject[]])]
+            param (
+                [Parameter(Mandatory)][AllowEmptyString()][string]$Content,
+                [Parameter(Mandatory)][ValidateSet('markdownlint-cli2', 'git add')][string]$Command
+            )
+            $name = if ($Command -eq 'git add') { 'git[ \t]+add' } else { '(?:\S*/)?markdownlint-cli2' }
+            $pattern = '(?m)^[ \t]*(?:-[ \t]+)?(?:run:[ \t]*)?' + $name + '[ \t]+((?:\\(?:\r?\n|[^\r\n])|[^\\\r\n|&;#])+)'
+            foreach ($m in [regex]::Matches($Content, $pattern)) {
+                $options = $m.Groups[1].Value -replace '\\\r?\n', ''
+                $tokens = @([regex]::Matches($options, '"[^"]+"|''[^'']+''|\S+') |
+                    ForEach-Object -Process { $_.Value.Trim('"', "'") })
+                [pscustomobject]@{ Arguments = $tokens; End = $m.Index + $m.Length }
+            }
+        }
+
+        <#
+        .SYNOPSIS
         Extracts a Markdown generator's targets and command boundary.
         .DESCRIPTION
         Reads single-quoted, double-quoted and unquoted options. Validation-only
@@ -696,13 +724,8 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             [CmdletBinding()]
             [OutputType([PSCustomObject[]])]
             param ([Parameter(Mandatory)][AllowEmptyString()][string]$Content)
-            $lintMatches = [regex]::Matches($Content, '(?m)^[ \t]*(?:-[ \t]+)?(?:run:[ \t]*)?(?:\S*/)?markdownlint-cli2[ \t]+([^\r\n|&;#]+)')
-            foreach ($m in $lintMatches) {
-                $tokens = [regex]::Matches($m.Groups[1].Value, '"[^"]+"|''[^'']+''|\S+') |
-                    ForEach-Object -Process { $_.Value.Trim('"', "'") }
-                if ($tokens -cnotcontains '--fix') { continue }
-                [pscustomobject]@{ Arguments = $tokens; End = $m.Index + $m.Length }
-            }
+            Get-WorkflowDocumentCommand -Content $Content -Command 'markdownlint-cli2' |
+                Where-Object -FilterScript { $_.Arguments -ccontains '--fix' }
         }
 
         <#
@@ -720,9 +743,8 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                 [Parameter(Mandatory)][AllowEmptyString()][string]$Content
             )
             $stagedArgs = [System.Collections.Generic.List[string]]::new()
-            foreach ($addMatch in [regex]::Matches($Content, '(?m)^[ \t]*(?:-\s+)?(?:run:[ \t]*)?git\s+add\s+([^\r\n|&;#]+)')) {
-                $tokens = @([regex]::Matches($addMatch.Groups[1].Value, '"[^"]+"|''[^'']+''|\S+') |
-                    ForEach-Object -Process { $_.Value.Trim('"', "'") })
+            foreach ($add in (Get-WorkflowDocumentCommand -Content $Content -Command 'git add')) {
+                $tokens = $add.Arguments
                 if ($tokens -ccontains '-n' -or $tokens -ccontains '--dry-run') { continue }
                 $stagedArgs.AddRange([string[]]$tokens)
             }
@@ -1051,6 +1073,39 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             Test-GeneratorMarkdownFix -Content "- run: ./node_modules/.bin/markdownlint-cli2 $Options" | Should -Be -ExpectedValue $Fix
         }
 
+        It -Name 'Keeps continued Markdown arguments and their original boundary: <Ending>' -ForEach @(
+            @{ Ending = 'LF'; Eol = "`n" }
+            @{ Ending = 'CRLF'; Eol = "`r`n" }
+        ) -Test {
+            $command = "- run: |$Eol    ./node_modules/.bin/markdownlint-cli2 \$Eol      " + '"docs/*.md" "docs/cmdlets/*.md" --fix'
+            $workflow = $command + ' || EXIT_CODE=$?' + $Eol + '    git add docs/*.md docs/cmdlets/*.md'
+            Test-GeneratorMarkdownFix -Content $workflow | Should -BeTrue
+            $fix = Get-WorkflowMarkdownFix -Content $workflow
+            $fix.End | Should -Be -ExpectedValue ($command.Length + 1)
+            $fix.Arguments | Should -Be -ExpectedValue @('docs/*.md', 'docs/cmdlets/*.md', '--fix')
+            @(Get-WorkflowDocumentViolation -Content $workflow -Path 'docs.yml') | Should -BeNullOrEmpty
+        }
+
+        It -Name 'Checks all continued Markdown and staging arguments: <Case>' -ForEach @(
+            @{ Case = 'missing target'; Stage = 'git add docs/*.md'; Count = 1 }
+            @{ Case = 'staged on next line'; Stage = "git add docs/*.md \`n      docs/cmdlets/*.md"; Count = 0 }
+            @{ Case = 'dry run on next line'; Stage = "git add docs/ \`n      --dry-run"; Count = 2 }
+        ) -Test {
+            $workflow = "- run: |`n    git add docs/`n    markdownlint-cli2 --fix \`n      'docs/*.md' \`n      'docs/cmdlets/*.md'`n    $Stage"
+            $issues = @(Get-WorkflowDocumentViolation -Content $workflow -Path 'docs.yml')
+            $issues.Count | Should -Be -ExpectedValue $Count
+            if ($Count) { ($issues -join "`n") | Should -Match -RegularExpression '\[M6\.6\].*docs/cmdlets/\*\.md' }
+        }
+
+        It -Name 'Does not read --fix across a shell boundary: <Case>' -ForEach @(
+            @{ Case = 'trailing space'; End = '\ ' }
+            @{ Case = 'escaped backslash'; End = '\\' }
+            @{ Case = 'comment'; End = '# \' }
+            @{ Case = 'other command'; End = '|| echo \' }
+        ) -Test {
+            Test-GeneratorMarkdownFix -Content "- run: |`n    markdownlint-cli2 docs/*.md $End`n      --fix" | Should -BeFalse
+        }
+
         It -Name 'Checks the release tag lookup: <Case>' -ForEach @(
             @{ Case = 'without guard'; Guard = ''; Count = 1 }
             @{ Case = 'guarded'; Guard = 'if ($LASTEXITCODE -ne 0) { throw "tag lookup failed" }'; Count = 0 }
@@ -1140,6 +1195,8 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             @{ Case = 'wrong directory'; Flags = '--fix'; Stage = 'git add elsewhere/**/*.md'; Count = 1 }
             @{ Case = 'recursive'; Flags = '--fix'; Stage = "git add 'docs/**/*.md'"; Count = 0 }
             @{ Case = 'exact'; Flags = '--fix'; Stage = 'git add docs/cmdlets/*.md'; Count = 0 }
+            @{ Case = 'continued staging'; Flags = '--fix'; Stage = "git add docs/*.md \`n      docs/cmdlets/*.md"; Count = 0 }
+            @{ Case = 'continued dry run'; Flags = '--fix'; Stage = "git add docs/ \`n      -n"; Count = 1 }
             @{ Case = 'parent'; Flags = '--fix'; Stage = 'git add docs/'; Count = 0 }
             @{ Case = 'validation only'; Flags = ''; Stage = 'git add CHANGELOG.md'; Count = 0 }
         ) -Test {
