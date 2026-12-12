@@ -9,6 +9,16 @@
 
 ### ✨ Χαρακτηριστικά
 
+### 🐛 Διορθώσεις
+
+### 🔒 Ασφάλεια
+
+### 🔄 Αλλαγές
+
+## [1.0.105] - 2026-12-12
+
+### ✨ Χαρακτηριστικά
+
 - Προσθήκη των ρυθμιζόμενων προεπιλογών `ScheduledReopenConfirmPolls` (προεπιλογή `2`),
   `UnreadableScheduleReopenPolls` (προεπιλογή `3`) και `PendingCheckpointDirectory` στη `New-BridgeConfiguration`,
   καθώς και της μεταβλητής περιβάλλοντος `BRIDGEWATCHER_PENDING_DIR` με μόνιμο τόμο `/app/checkpoints` στα
