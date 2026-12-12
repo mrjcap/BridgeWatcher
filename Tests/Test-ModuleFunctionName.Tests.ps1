@@ -221,6 +221,26 @@ Describe -Name 'Module function name guardrails' -Fixture {
         $result.ExitCode | Should -Not -Be -ExpectedValue 0 -Because 'pre-commit must check MERGE_HEAD as well as HEAD'
     }
 
+    It -Name 'pre-push checks the outgoing content: <Case>' -ForEach @(
+        @{ Case = 'clean match'; Ref = 'HEAD'; Dirty = $false; ExitCode = 0; Expected = 'fixture gate ran' }
+        @{ Case = 'different tree'; Ref = 'HEAD^'; Dirty = $false; ExitCode = 1; Expected = 'outgoing tree' }
+        @{ Case = 'dirty checkout'; Ref = 'HEAD'; Dirty = $true; ExitCode = 1; Expected = 'working tree' }
+        @{ Case = 'deletion only'; Ref = ''; Dirty = $true; ExitCode = 0; Expected = '^$' }
+    ) -Test {
+        $gate = Join-Path -Path $script:FixtureDir -ChildPath 'gate.ps1'
+        Copy-Item -LiteralPath (Join-Path -Path $script:RepoRoot -ChildPath '.githooks/pre-push') -Destination (Join-Path -Path $script:FixtureDir -ChildPath '.githooks/pre-push')
+        New-FixtureCommit -RepoDir $script:FixtureDir -StagePath '.' -Message 'initial hook'
+        Set-Content -LiteralPath $gate -Value 'Write-Output -InputObject "fixture gate ran"'
+        New-FixtureCommit -RepoDir $script:FixtureDir -StagePath 'gate.ps1' -Message 'add gate'
+        if ($Dirty) { Add-Content -LiteralPath $gate -Value 'exit 0' }
+        $oid = if ($Ref) { (Invoke-IsolatedGit -RepoDir $script:FixtureDir -Arguments @('rev-parse', $Ref)).Output } else { '0' * 40 }
+        $inputPath = Join-Path -Path $script:FixtureDir -ChildPath '.git/push-input'
+        [IO.File]::WriteAllText($inputPath, "refs/heads/main $oid refs/heads/main $('0' * 40)`n")
+        $result = Invoke-FixtureBash -WorkingDirectory $script:FixtureDir -Arguments @('-c', 'bash .githooks/pre-push < .git/push-input')
+        $result.ExitCode | Should -Be -ExpectedValue $ExitCode
+        $result.Output | Should -Match -RegularExpression $Expected
+    }
+
     It -Name 'reports PRE-COMMIT FAILED when pwsh is missing from PATH' -Test {
         $baseFile = Join-Path -Path $script:FixtureDir -ChildPath 'BridgeWatcher/Private/Base.ps1'
         Set-Content -LiteralPath $baseFile -Value 'function Get-Base {}'

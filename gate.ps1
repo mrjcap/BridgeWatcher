@@ -51,6 +51,74 @@ if (-not $commentCheck.Passed) {
     foreach ($v in $commentCheck.Violations) { $staticFailures.Add($v) }
 }
 
+<#
+.SYNOPSIS
+Executes one optional external linter binary if it is installed on PATH.
+.DESCRIPTION
+Looks up CommandName as an application on PATH, runs it with Arguments when present, and appends FailureMessage to StaticFailures on nonzero exit.
+.PARAMETER CommandName
+Executable name to look up on PATH.
+.PARAMETER Arguments
+Argument list to pass to the executable.
+.PARAMETER FailureMessage
+Message recorded in StaticFailures if the linter exits nonzero.
+.PARAMETER StaticFailures
+Mutable list collecting gate static failure messages.
+#>
+function Invoke-ExternalLinterCommand {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][string]$CommandName,
+        [Parameter()][AllowEmptyCollection()][string[]]$Arguments = @(),
+        [Parameter(Mandatory)][string]$FailureMessage,
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$StaticFailures
+    )
+    $cmd = Get-Command -Name $CommandName -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $cmd) { return }
+    & $cmd.Source @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        $StaticFailures.Add($FailureMessage)
+    }
+}
+
+<#
+.SYNOPSIS
+Runs optional non-PowerShell linters when available on PATH.
+.DESCRIPTION
+Invokes shellcheck, hadolint (with narrowly scoped --ignore DL3066 for Docker/Dockerfile USER appuser), ruff, and markdownlint-cli2 against matching tracked repository files whenever each binary is installed.
+.PARAMETER RepositoryRoot
+Absolute path to the repository root directory.
+.PARAMETER StaticFailures
+Mutable list collecting gate static failure messages.
+#>
+function Invoke-OptionalExternalLinter {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][string]$RepositoryRoot,
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$StaticFailures
+    )
+    $shFiles = @(Get-TrackedGitPath -RepositoryRoot $RepositoryRoot -PathSpecs @('*.sh', '.githooks/pre-commit', '.githooks/pre-push') |
+        ForEach-Object -Process { Join-Path -Path $RepositoryRoot -ChildPath $_ })
+    if ($shFiles.Count -gt 0) {
+        Invoke-ExternalLinterCommand -CommandName 'shellcheck' -Arguments $shFiles -FailureMessage 'shellcheck found issues in tracked shell scripts.' -StaticFailures $StaticFailures
+    }
+    $dockerfilePath = Join-Path -Path $RepositoryRoot -ChildPath 'Docker/Dockerfile'
+    if (Test-Path -LiteralPath $dockerfilePath) {
+        Invoke-ExternalLinterCommand -CommandName 'hadolint' -Arguments @('--ignore', 'DL3066', $dockerfilePath) -FailureMessage 'hadolint found Dockerfile issues.' -StaticFailures $StaticFailures
+    }
+    $pyFiles = @(Get-TrackedGitPath -RepositoryRoot $RepositoryRoot -PathSpecs @('*.py') |
+        ForEach-Object -Process { Join-Path -Path $RepositoryRoot -ChildPath $_ })
+    if ($pyFiles.Count -gt 0) {
+        Invoke-ExternalLinterCommand -CommandName 'ruff' -Arguments (@('check') + $pyFiles) -FailureMessage 'ruff found Python issues.' -StaticFailures $StaticFailures
+    }
+    Invoke-ExternalLinterCommand -CommandName 'markdownlint-cli2' -Arguments @('README.md', 'CHANGELOG.md', 'docs/*.md', 'docs/cmdlets/*.md') -FailureMessage 'markdownlint-cli2 found Markdown lint issues.' -StaticFailures $StaticFailures
+}
+
+Write-Output -InputObject 'Running optional non-PowerShell linters (when installed)...'
+Invoke-OptionalExternalLinter -RepositoryRoot $repoRoot -StaticFailures $staticFailures
+
 if ($staticFailures.Count -gt 0) {
     foreach ($msg in $staticFailures) { Write-Output -InputObject $msg }
     throw 'GATE FAILED: Static checks failed.'

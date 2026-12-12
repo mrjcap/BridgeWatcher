@@ -1,4 +1,3 @@
-fix: true
 config:
   MD024:
     siblings_only: true

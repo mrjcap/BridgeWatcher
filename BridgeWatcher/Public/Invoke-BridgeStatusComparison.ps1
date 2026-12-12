@@ -503,6 +503,9 @@ function Test-BridgeScheduledOpening {
     [PSCustomObject[]]
 
     .EXAMPLE
+    $config = New-BridgeConfiguration
+    $prev = Get-BridgePreviousStatus -InputFile 'C:\Logs\status.json' -Configuration $config
+    $curr = Get-BridgeStatus -Configuration $config
     Invoke-BridgeStatusComparison -PreviousState $prev -CurrentState $curr -Configuration $config
 
     .NOTES

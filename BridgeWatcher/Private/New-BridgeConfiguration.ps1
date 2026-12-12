@@ -240,6 +240,11 @@ function Import-BridgeConfigurationOverride {
 .OUTPUTS
 [PSCustomObject] - Αντικείμενο διαμόρφωσης με Urls, Defaults, Statuses και υπο-αντικείμενα μηνυμάτων.
 
+.EXAMPLE
+$config = New-BridgeConfiguration -LogDirectory './logs'
+
+Creates a configuration object with a custom log directory.
+
 .NOTES
 Αυτή η συνάρτηση δημιουργεί μόνο ένα configuration object στη μνήμη και δεν αλλάζει την κατάσταση του συστήματος.
 #>
