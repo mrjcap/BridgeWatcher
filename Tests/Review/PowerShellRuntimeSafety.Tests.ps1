@@ -577,6 +577,8 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
         Target splat variable user path.
         .PARAMETER KeyName
         Hashtable key name to match.
+        .PARAMETER KnownKeys
+        Optional set to record all keys written on this splat.
         #>
         function Test-IsSplatKeyTarget {
             [CmdletBinding()]
@@ -584,15 +586,19 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
             param (
                 [Parameter(Mandatory)][Ast]$LeftAst,
                 [Parameter(Mandatory)][string]$SplatName,
-                [Parameter(Mandatory)][string]$KeyName
+                [Parameter(Mandatory)][string]$KeyName,
+                [hashtable]$KnownKeys
             )
             if ($LeftAst -is [IndexExpressionAst] -and $LeftAst.Target -is [VariableExpressionAst] -and
                 $LeftAst.Target.VariablePath.UserPath -eq $SplatName) {
-                return ((Get-ConstantKeyString -KeyAst $LeftAst.Index) -eq $KeyName)
+                $key = Get-ConstantKeyString -KeyAst $LeftAst.Index
+                if ($null -ne $KnownKeys -and $null -ne $key) { $KnownKeys[$key] = $true }
+                return ($key -eq $KeyName)
             }
             if ($LeftAst -is [MemberExpressionAst] -and $LeftAst.Expression -is [VariableExpressionAst] -and
                 $LeftAst.Expression.VariablePath.UserPath -eq $SplatName -and
                 $LeftAst.Member -is [StringConstantExpressionAst]) {
+                if ($null -ne $KnownKeys) { $KnownKeys[$LeftAst.Member.Value] = $true }
                 return ($LeftAst.Member.Value -eq $KeyName)
             }
             return $false
@@ -708,6 +714,36 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
 
         <#
         .SYNOPSIS
+        Checks a NoEnumerate guard in the direction required by its consumer.
+        .DESCRIPTION
+        A guarded call only needs to imply support. For a later splat, support must
+        also imply the write, except on the module's explicit legacy fallback.
+        .PARAMETER Node
+        Guard or saved capability expression.
+        .PARAMETER PredicateCheck
+        Recognizes an exact probe or a known probe variable.
+        .PARAMETER RequireWrite
+        Require the guard to run whenever the capability exists.
+        #>
+        function Test-NoEnumerateCondition {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][Ast]$Node,
+                [Parameter(Mandatory)][scriptblock]$PredicateCheck,
+                [bool]$RequireWrite
+            )
+            if (-not $RequireWrite) { return (Test-ExprImpliesPositive -Node $Node -PredicateCheck $PredicateCheck) }
+            $expr = Get-UnwrappedAstExpression -Node $Node
+            if ($expr -is [BinaryExpressionAst] -and $expr.Operator -eq [TokenKind]::And) {
+                if ($expr.Left.Extent.Text -notmatch '^(?:-not\s+|!\s*)\$isLegacyPowerShell$') { return $false }
+                $expr = Get-UnwrappedAstExpression -Node $expr.Right
+            }
+            return (& $PredicateCheck $expr)
+        }
+
+        <#
+        .SYNOPSIS
         Resolves ConvertFrom-Json command variables and NoEnumerate probe variables valid at TargetNode in ScopeAst.
         .DESCRIPTION
         Tracks dominating assignments preceding TargetNode so later writes inside a branch cannot retroactively validate an earlier if condition.
@@ -715,13 +751,16 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
         AST node at which active variables are resolved (such as an if condition).
         .PARAMETER ScopeAst
         The enclosing function or root AST.
+        .PARAMETER RequireWrite
+        Require support to guarantee a subsequent splat write.
         #>
         function Get-NoEnumerateProbeContextAtNode {
             [CmdletBinding()]
             [OutputType([hashtable])]
             param (
                 [Parameter(Mandatory)][Ast]$TargetNode,
-                [Parameter(Mandatory)][Ast]$ScopeAst
+                [Parameter(Mandatory)][Ast]$ScopeAst,
+                [bool]$RequireWrite
             )
             $cmdVars = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
             $probeVars = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -737,7 +776,7 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 $dominates = ($assign.Operator -eq [TokenKind]::Equals) -and
                     (Test-StatementDominatesTarget -StatementNode $assign -TargetNode $TargetNode -ScopeAst $ScopeAst)
                 $isCmd = $dominates -and (Test-AstIsGetCommandConvertFromJson -Node $assign.Right)
-                $isProbe = $dominates -and (Test-ExprImpliesPositive -Node $assign.Right -PredicateCheck $probePredicate)
+                $isProbe = $dominates -and (Test-NoEnumerateCondition -Node $assign.Right -PredicateCheck $probePredicate -RequireWrite $RequireWrite)
                 Sync-TrackedVarMembership -Set $cmdVars -Name $vName -Include $isCmd
                 Sync-TrackedVarMembership -Set $probeVars -Name $vName -Include $isProbe
             }
@@ -758,6 +797,8 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
         AST node that must sit inside Clause.Item2.
         .PARAMETER ScopeAst
         The enclosing function or root AST.
+        .PARAMETER RequireWrite
+        Require support to guarantee a subsequent splat write.
         #>
         function Test-IfClauseMatchesNoEnumerateProbe {
             [CmdletBinding()]
@@ -765,13 +806,14 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
             param (
                 [Parameter(Mandatory)][object]$Clause,
                 [Parameter(Mandatory)][Ast]$TargetNode,
-                [Parameter(Mandatory)][Ast]$ScopeAst
+                [Parameter(Mandatory)][Ast]$ScopeAst,
+                [bool]$RequireWrite
             )
             $body = $Clause.Item2
             if ($body.Extent.StartOffset -gt $TargetNode.Extent.StartOffset -or $TargetNode.Extent.EndOffset -gt $body.Extent.EndOffset) {
                 return $false
             }
-            $ctx = Get-NoEnumerateProbeContextAtNode -TargetNode $Clause.Item1 -ScopeAst $ScopeAst
+            $ctx = Get-NoEnumerateProbeContextAtNode -TargetNode $Clause.Item1 -ScopeAst $ScopeAst -RequireWrite $RequireWrite
             $cmdList = $ctx.CommandVars
             $probeList = $ctx.ProbeVars
             $probePredicate = {
@@ -779,7 +821,7 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 (Test-IsNoEnumerateProbeNode -Node $n -CommandVars $cmdList) -or
                 ($n -is [VariableExpressionAst] -and ($n.VariablePath.UserPath -in $probeList))
             }
-            return (Test-ExprImpliesPositive -Node $Clause.Item1 -PredicateCheck $probePredicate)
+            return (Test-NoEnumerateCondition -Node $Clause.Item1 -PredicateCheck $probePredicate -RequireWrite $RequireWrite)
         }
 
         <#
@@ -791,13 +833,16 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
         AST node that must sit inside a positive capability-probe branch.
         .PARAMETER ScopeAst
         The enclosing function or root AST.
+        .PARAMETER RequireWrite
+        Require support to guarantee a subsequent splat write.
         #>
         function Get-EnclosingNoEnumerateProbeIf {
             [CmdletBinding()]
             [OutputType([PSCustomObject])]
             param (
                 [Parameter(Mandatory)][Ast]$TargetNode,
-                [Parameter(Mandatory)][Ast]$ScopeAst
+                [Parameter(Mandatory)][Ast]$ScopeAst,
+                [bool]$RequireWrite
             )
             $cursor = $TargetNode.Parent
             while ($null -ne $cursor -and $cursor -ne $ScopeAst) {
@@ -807,7 +852,7 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 if ($current -is [ScriptBlockExpressionAst] -and -not (Test-IsImmediateScriptBlock -ScriptBlockExpr $current)) { return $null }
                 if ($current -isnot [IfStatementAst]) { continue }
                 foreach ($clause in $current.Clauses) {
-                    if (Test-IfClauseMatchesNoEnumerateProbe -Clause $clause -TargetNode $TargetNode -ScopeAst $ScopeAst) {
+                    if (Test-IfClauseMatchesNoEnumerateProbe -Clause $clause -TargetNode $TargetNode -ScopeAst $ScopeAst -RequireWrite $RequireWrite) {
                         return [PSCustomObject]@{ IfStatement = $current; ClauseBody = $clause.Item2 }
                     }
                 }
@@ -838,8 +883,8 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
             if (Test-StatementDominatesTarget -StatementNode $Assignment -TargetNode $Call -ScopeAst $ScopeAst) {
                 return $true
             }
-            $probeGuard = Get-EnclosingNoEnumerateProbeIf -TargetNode $Assignment -ScopeAst $ScopeAst
-            if ($null -eq $probeGuard) { return $false }
+            $probeGuard = Get-EnclosingNoEnumerateProbeIf -TargetNode $Assignment -ScopeAst $ScopeAst -RequireWrite $true
+            if ($null -eq $probeGuard -or $probeGuard.ClauseBody -ne $probeGuard.IfStatement.Clauses[0].Item2) { return $false }
             $unconditionalInGuard = Test-StatementDominatesTarget -StatementNode $Assignment -TargetNode $probeGuard.ClauseBody -ScopeAst $probeGuard.ClauseBody
             if (-not $unconditionalInGuard) { return $false }
             return (Test-StatementDominatesTarget -StatementNode $probeGuard.IfStatement -TargetNode $Call -ScopeAst $ScopeAst)
@@ -1028,20 +1073,23 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
         Resolves abbreviated Select-Object parameters against real cmdlet metadata, verifies -First is the integer literal 1, and rejects splats, unresolved parameters, or multi-item selectors (-Last, -Index, -ExpandProperty).
         .PARAMETER SelectCmd
         Select-Object CommandAst to inspect.
+        .PARAMETER AlreadyLimited
+        True if an earlier stage already bounded the input to one object.
         #>
         function Test-SelectCommandLimitsToOne {
             [CmdletBinding()]
             [OutputType([bool])]
             param (
-                [Parameter(Mandatory)][CommandAst]$SelectCmd
+                [Parameter(Mandatory)][CommandAst]$SelectCmd,
+                [bool]$AlreadyLimited
             )
-            $hasFirstOne = $false
+            $hasFirstOne = $AlreadyLimited
             for ($i = 1; $i -lt $SelectCmd.CommandElements.Count; $i++) {
                 $el = $SelectCmd.CommandElements[$i]
                 if ($el -is [VariableExpressionAst] -and $el.Splatted) { return $false }
                 if ($el -isnot [CommandParameterAst]) { continue }
                 $resolved = Resolve-CmdletParameterName -ParameterMap $script:SelectObjectParameters -ParameterName $el.ParameterName
-                if ([string]::IsNullOrEmpty($resolved) -or $resolved -in @('Last', 'Index', 'ExpandProperty')) { return $false }
+                if ([string]::IsNullOrEmpty($resolved) -or $resolved -in @('Last', 'Index', 'ExpandProperty', 'InputObject')) { return $false }
                 if ($resolved -ne 'First') { continue }
                 if (-not (Test-IsOneIntegerAst -Node (Get-CommandParameterValueAst -Command $SelectCmd -Index $i))) { return $false }
                 $hasFirstOne = $true
@@ -1066,7 +1114,7 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
             $limited = $false
             foreach ($elem in $Pipeline.PipelineElements) {
                 if ($elem -is [CommandAst] -and $elem.GetCommandName() -in @('Select-Object', 'select')) {
-                    $limited = Test-SelectCommandLimitsToOne -SelectCmd $elem
+                    $limited = Test-SelectCommandLimitsToOne -SelectCmd $elem -AlreadyLimited $limited
                     continue
                 }
                 if ($limited) {
@@ -1265,6 +1313,43 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
 
         <#
         .SYNOPSIS
+        Tracks possible keys and rejects unprovable request-table merges.
+        .DESCRIPTION
+        Checks all constant keys across plus operands and prior additions. Only an
+        unconditional replacement discards the previous set of possible keys.
+        .PARAMETER Assignment
+        Whole-table assignment or addition.
+        .PARAMETER Dominates
+        True if this statement always executes before the request.
+        .PARAMETER KnownKeys
+        Case-insensitive key set reaching this statement.
+        #>
+        function Test-RedirectTableMerge {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][AssignmentStatementAst]$Assignment,
+                [Parameter(Mandatory)][bool]$Dominates,
+                [Parameter(Mandatory)][hashtable]$KnownKeys
+            )
+            if (-not (Test-AstIsPureHashtableExpr -Node $Assignment.Right)) { return $false }
+            $adding = $Assignment.Operator -eq [TokenKind]::PlusEquals
+            $incoming = @{}
+            foreach ($table in @(Get-TopLevelHashtableNode -Node $Assignment.Right)) {
+                foreach ($pair in $table.KeyValuePairs) {
+                    $key = Get-ConstantKeyString -KeyAst $pair.Item1
+                    if ($null -eq $key -or $incoming.ContainsKey($key)) { return $false }
+                    if ($adding -and $KnownKeys.ContainsKey($key)) { return $false }
+                    $incoming[$key] = $true
+                }
+            }
+            if ($Dominates -and -not $adding) { $KnownKeys.Clear() }
+            foreach ($key in $incoming.Keys) { $KnownKeys[$key] = $true }
+            return $true
+        }
+
+        <#
+        .SYNOPSIS
         Evaluates one assignment's effect on the MaximumRedirection state of SplatName reaching CommandNode.
         .DESCRIPTION
         Tracks Unknown, Absent, Zero, and NonZero states across whole = replacements, += merges, and single-key writes.
@@ -1278,6 +1363,8 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
         Enclosing function or root AST.
         .PARAMETER CurrentState
         Prior MaximumRedirection key state.
+        .PARAMETER KnownKeys
+        Request keys that could collide with a later addition.
         #>
         function Step-RedirectZeroState {
             [CmdletBinding()]
@@ -1287,10 +1374,11 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 [Parameter(Mandatory)][string]$SplatName,
                 [Parameter(Mandatory)][CommandAst]$CommandNode,
                 [Parameter(Mandatory)][Ast]$ScopeAst,
-                [Parameter(Mandatory)][string]$CurrentState
+                [Parameter(Mandatory)][string]$CurrentState,
+                [Parameter(Mandatory)][hashtable]$KnownKeys
             )
             $isWhole = ($Assignment.Left -is [VariableExpressionAst]) -and ($Assignment.Left.VariablePath.UserPath -eq $SplatName)
-            $isKey = (-not $isWhole) -and (Test-IsSplatKeyTarget -LeftAst $Assignment.Left -SplatName $SplatName -KeyName 'MaximumRedirection')
+            $isKey = (-not $isWhole) -and (Test-IsSplatKeyTarget -LeftAst $Assignment.Left -SplatName $SplatName -KeyName 'MaximumRedirection' -KnownKeys $KnownKeys)
             if (-not $isWhole -and -not $isKey) { return $CurrentState }
             $dominates = Test-StatementDominatesTarget -StatementNode $Assignment -TargetNode $CommandNode -ScopeAst $ScopeAst
             if ($isKey) {
@@ -1299,6 +1387,7 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 if ($dominates -or $CurrentState -eq 'Zero') { return 'Zero' }
                 return 'Unknown'
             }
+            if (-not (Test-RedirectTableMerge -Assignment $Assignment -Dominates $dominates -KnownKeys $KnownKeys)) { return 'Unknown' }
             if ($Assignment.Operator -eq [TokenKind]::Equals) {
                 return (Resolve-WholeRedirectAssignmentState -RightAst $Assignment.Right -Dominates $dominates -CurrentState $CurrentState)
             }
@@ -1328,10 +1417,11 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 [Parameter(Mandatory)][CommandAst]$CommandNode,
                 [Parameter(Mandatory)][Ast]$ScopeAst
             )
+            $knownKeys = @{}
             $state = 'Unknown'
             foreach ($a in @(Get-LocalScopeAssignment -ScopeAst $ScopeAst)) {
                 if ($a.Extent.StartOffset -ge $CommandNode.Extent.StartOffset) { break }
-                $state = Step-RedirectZeroState -Assignment $a -SplatName $SplatName -CommandNode $CommandNode -ScopeAst $ScopeAst -CurrentState $state
+                $state = Step-RedirectZeroState -Assignment $a -SplatName $SplatName -CommandNode $CommandNode -ScopeAst $ScopeAst -CurrentState $state -KnownKeys $knownKeys
             }
             return ($state -eq 'Zero')
         }
@@ -1514,7 +1604,10 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
             if (-not $inTryBody) { return 'Propagates' }
             foreach ($clause in $TryStatement.CatchClauses) {
                 $match = Get-CatchClauseAbandonedOutcome -CatchClause $clause
-                if ($match -ne 'None') { return $match }
+                if ($match -eq 'None') { continue }
+                $body = $clause.Body.Statements
+                if ($body.Count -eq 1 -and $body[0] -is [ThrowStatementAst] -and $null -eq $body[0].Pipeline) { return 'Propagates' }
+                return $match
             }
             return 'Propagates'
         }
@@ -1773,30 +1866,30 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
 
         <#
         .SYNOPSIS
-        Tests whether an inner try/catch enclosing ReplaceNode can swallow replacement failure before AssignNode executes.
+        Finds catch clauses that can receive a failed replacement.
         .DESCRIPTION
-        Walks ancestors from ReplaceNode up to OuterTry and returns true if any intervening TryStatementAst with catch clauses does not also enclose AssignNode.
+        Checks nested handlers up to the try owning the cleanup, not unrelated catches.
         .PARAMETER ReplaceNode
-        File.Replace or Invoke-BridgeFileReplace AST node.
-        .PARAMETER AssignNode
-        Candidate success-flag assignment node.
+        File replacement call.
         .PARAMETER OuterTry
-        Enclosing TryStatementAst owning the finally block under audit.
+        Enclosing try whose finally deletes the backup.
+        .PARAMETER FlagName
+        Candidate success variable.
         #>
-        function Test-InnerCatchSeparatesReplaceFromAssign {
+        function Test-ReplaceCatchClobbersFlag {
             [CmdletBinding()]
             [OutputType([bool])]
             param (
                 [Parameter(Mandatory)][Ast]$ReplaceNode,
-                [Parameter(Mandatory)][Ast]$AssignNode,
-                [Parameter(Mandatory)][TryStatementAst]$OuterTry
+                [Parameter(Mandatory)][TryStatementAst]$OuterTry,
+                [Parameter(Mandatory)][string]$FlagName
             )
             $cursor = $ReplaceNode.Parent
-            while ($null -ne $cursor -and $cursor -ne $OuterTry) {
-                if ($cursor -is [TryStatementAst] -and $cursor.CatchClauses.Count -gt 0 -and
-                    -not (Test-AstNodeDescendantOf -Candidate $AssignNode -Ancestor $cursor.Body)) {
-                    return $true
-                }
+            while ($null -ne $cursor) {
+                if ($cursor -is [TryStatementAst] -and
+                    (Test-AstNodeDescendantOf -Candidate $ReplaceNode -Ancestor $cursor.Body) -and
+                    (Test-FlagClobberedByCatch -FlagName $FlagName -TryStatement $cursor)) { return $true }
+                if ($cursor -eq $OuterTry) { break }
                 $cursor = $cursor.Parent
             }
             return $false
@@ -1856,11 +1949,11 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
                 $n.Left -is [VariableExpressionAst] -and
                 $n.Extent.StartOffset -gt $ReplaceNode.Extent.EndOffset -and
                 (Test-IsBoolLiteralAst -Node $n.Right -Expected $true) -and
-                (-not (Test-InnerCatchSeparatesReplaceFromAssign -ReplaceNode $ReplaceNode -AssignNode $n -OuterTry $TryStatement))
+                (Test-StatementDominatesTarget -StatementNode $ReplaceNode -TargetNode $n -ScopeAst $TryStatement)
             }, $false) | ForEach-Object -Process { $_.Left.VariablePath.UserPath } | Select-Object -Unique)
             return [string[]]@($candidates | Where-Object -FilterScript {
                 (Test-FlagInitializedFalseBeforeReplace -FlagName $_ -ReplaceNode $ReplaceNode -ScopeAst $ScopeAst) -and
-                (-not (Test-FlagClobberedByCatch -FlagName $_ -TryStatement $TryStatement))
+                (-not (Test-ReplaceCatchClobbersFlag -FlagName $_ -ReplaceNode $ReplaceNode -OuterTry $TryStatement))
             })
         }
 
@@ -2106,6 +2199,41 @@ Describe -Name 'PowerShell Runtime Safety Guardrails (M3)' -Fixture {
     }
 
     Context -Name 'Rule Checker Adversarial Verification' -Fixture {
+        It -Name 'Checks <Rule> for <Case>' -ForEach @(
+            @{ Rule = 'M3a'; Case = 'optional support'; Valid = $false; Code = '$supported = (Get-Command -Name ConvertFrom-Json).Parameters.ContainsKey("NoEnumerate"); $s = @{}; if ($supported -and $preserve) { $s.NoEnumerate = $true }; ConvertFrom-Json @s' }
+            @{ Rule = 'M3a'; Case = 'optional saved probe'; Valid = $false; Code = '$supported = (Get-Command -Name ConvertFrom-Json).Parameters.ContainsKey("NoEnumerate") -and $preserve; $s = @{}; if ($supported) { $s.NoEnumerate = $true }; ConvertFrom-Json @s' }
+            @{ Rule = 'M3a'; Case = 'optional direct call'; Valid = $true; Code = 'if ($preserve -and (Get-Command -Name ConvertFrom-Json).Parameters.ContainsKey("NoEnumerate")) { ConvertFrom-Json -InputObject $raw -NoEnumerate }' }
+            @{ Rule = 'M3b'; Case = 'projection -Property Source'; Valid = $true; Code = '$bin = (Get-Command Get-* | Select-Object -First 1 | Select-Object -Property Source).Source' }
+            @{ Rule = 'M3b'; Case = 'projection -ExpandProperty Source'; Valid = $false; Code = '$bin = (Get-Command Get-* | Select-Object -First 1 | Select-Object -ExpandProperty Source).Source' }
+            @{ Rule = 'M3b'; Case = 'projection @args'; Valid = $false; Code = '$bin = (Get-Command Get-* | Select-Object -First 1 | Select-Object @args).Source' }
+            @{ Rule = 'M3d'; Case = 'duplicate RHS'; Valid = $false; Code = '$req = @{ MaximumRedirection = 5 }; $req = (@{ Uri = "a"; MaximumRedirection = 0 } + @{ URI = "b" }); Invoke-WebRequest @req' }
+            @{ Rule = 'M3d'; Case = 'duplicate left'; Valid = $false; Code = '$req = @{ Uri = "old" }; $req += @{ Uri = "new"; MaximumRedirection = 0 }; Invoke-WebRequest @req' }
+            @{ Rule = 'M3d'; Case = 'member collision'; Valid = $false; Code = '$req = @{}; $req.Uri = "old"; $req += @{ Uri = "new"; MaximumRedirection = 0 }; Invoke-WebRequest @req' }
+            @{ Rule = 'M3d'; Case = 'earlier merge'; Valid = $false; Code = '$req = @{}; $req += @{ Uri = "old" }; $req += @{ Uri = "new"; MaximumRedirection = 0 }; Invoke-WebRequest @req' }
+            @{ Rule = 'M3d'; Case = 'distinct keys'; Valid = $true; Code = '$req = (@{ Uri = "a" } + @{ MaximumRedirection = 0 }); Invoke-WebRequest @req' }
+            @{ Rule = 'M3d'; Case = 'distinct additions'; Valid = $true; Code = '$req = @{ Uri = "a" }; $req += @{ TimeoutSec = 10 }; $req += @{ MaximumRedirection = 0 }; Invoke-WebRequest @req' }
+            @{ Rule = 'M3e'; Case = 'bare rethrow'; Valid = $true; Code = 'param([System.Threading.Mutex]$m) try { try { $m.WaitOne() } catch { throw } } catch [System.Threading.AbandonedMutexException] { $locked = $true }' }
+            @{ Rule = 'M3e'; Case = 'unhandled rethrow'; Valid = $false; Code = 'param([System.Threading.Mutex]$m) try { $m.WaitOne() } catch [System.Threading.AbandonedMutexException] { throw }' }
+            @{ Rule = 'M3e'; Case = 'typed rethrow'; Valid = $true; Code = 'param([System.Threading.Mutex]$m) try { try { $m.WaitOne() } catch [System.Exception] { throw } } catch [System.Threading.AbandonedMutexException] { $locked = $true }' }
+            @{ Rule = 'M3f'; Case = 'clobbering catch'; Valid = $false; Code = '$ok = $false; try { try { [IO.File]::Replace($tmp, $dest, $backup); $ok = $true } catch { $ok = $true } } finally { if ($ok) { Remove-Item -LiteralPath $backup } }' }
+            @{ Rule = 'M3f'; Case = 'resetting catch'; Valid = $true; Code = '$ok = $false; try { try { [IO.File]::Replace($tmp, $dest, $backup); $ok = $true } catch { $ok = $false } } finally { if ($ok) { Remove-Item -LiteralPath $backup } }' }
+            @{ Rule = 'M3f'; Case = 'skipped replace'; Valid = $false; Code = '$ok = $false; try { if ($exists) { [IO.File]::Replace($tmp, $dest, $backup) }; $ok = $true } finally { if ($ok) { Remove-Item -LiteralPath $backup } }' }
+            @{ Rule = 'M3f'; Case = 'branch-local success'; Valid = $true; Code = '$ok = $false; try { if ($exists) { [IO.File]::Replace($tmp, $dest, $backup); $ok = $true } } finally { if ($ok) { Remove-Item -LiteralPath $backup } }' }
+        ) -Test {
+            $params = @{
+                Source = $Code
+                Path = if ($Rule -eq 'M3a') { 'BridgeWatcher/Private/New-BridgeConfiguration.ps1' } else { 'BridgeWatcher/Private/Sample.ps1' }
+                RequireLegacyJsonProbe = $Rule -eq 'M3a'
+                IncludeHttpRedirectCheck = $Rule -eq 'M3d'
+            }
+            $issues = @(Get-RuntimeSafetyViolation @params)
+            if ($Valid) {
+                $issues | Should -BeNullOrEmpty
+            } else {
+                $issues | Should -Match -RegularExpression "\[$Rule\]"
+            }
+        }
+
         It -Name 'Detects M3a unguarded, disabled, overwritten-probe, or negated-probe NoEnumerate and accepts valid positive probes' -Test {
             $deadSiblingProbe = @'
 $cmd = Get-Command -Name ConvertFrom-Json

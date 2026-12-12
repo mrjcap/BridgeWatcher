@@ -625,17 +625,21 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
                 Test-BridgeOwnedPrivatePath -Path $ProbeDir | Should -BeFalse
 
                 Mock -CommandName Write-Warning -MockWith {}
-                Mock -CommandName Test-BridgeOwnedPrivatePath -MockWith { $false }
+                Mock -CommandName Test-BridgeOwnedPrivatePath -MockWith { $Path -eq $JournalPath }
                 Read-BridgePendingCheckpointFile -JournalPath $JournalPath -CurrentStamp 'MISSING' | Should -BeNullOrEmpty
                 Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Ignoring untrusted pending checkpoint*' }
 
+                $beforeWrite = [System.IO.File]::ReadAllText($JournalPath)
                 Write-BridgePendingCheckpointFile -JournalPath $JournalPath -Stamp 'MISSING' -CheckpointState @([pscustomobject]@{ GefyraName = 'probe' })
                 Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Pending checkpoint directory*not privately owned*' }
+                [System.IO.File]::ReadAllText($JournalPath) | Should -BeExactly -ExpectedValue $beforeWrite
 
                 Mock -CommandName Test-BridgeOwnedPrivatePath -MockWith { $true }
                 Mock -CommandName Test-BridgeOwnedPrivatePath -ParameterFilter { $Path -eq $JournalPath } -MockWith { $false }
+                $beforeWrite = [System.IO.File]::ReadAllText($JournalPath)
                 Write-BridgePendingCheckpointFile -JournalPath $JournalPath -Stamp 'MISSING' -CheckpointState @([pscustomobject]@{ GefyraName = 'probe' })
                 Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Pending checkpoint file*not privately owned*' }
+                [System.IO.File]::ReadAllText($JournalPath) | Should -BeExactly -ExpectedValue $beforeWrite
             }
         } finally {
             if (Test-Path -LiteralPath $reparsePath) {
