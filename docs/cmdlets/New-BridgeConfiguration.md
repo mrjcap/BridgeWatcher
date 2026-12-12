@@ -29,13 +29,13 @@ New-BridgeConfiguration [[-BaseUrl] <String>] [[-OCRApiUrl] <String>] [[-Pushove
 
 ## EXAMPLES
 
-### Example 1
+### EXAMPLE 1
 
 ```powershell
-PS C:\> {{ Add example code here }}
+$config = New-BridgeConfiguration -LogDirectory './logs'
 ```
 
-{{ Add example description here }}
+Creates a configuration object with a custom log directory.
 
 ## PARAMETERS
 

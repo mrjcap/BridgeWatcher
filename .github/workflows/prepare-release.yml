@@ -142,7 +142,7 @@ jobs:
           trap 'rm -rf node_modules package-lock.json' EXIT
           npm install --no-save --ignore-scripts "markdownlint-cli2@${MARKDOWNLINT_CLI2_VERSION}"
           EXIT_CODE=0
-          ./node_modules/.bin/markdownlint-cli2 "docs/cmdlets/*.md" || EXIT_CODE=$?
+          ./node_modules/.bin/markdownlint-cli2 "docs/cmdlets/*.md" --fix || EXIT_CODE=$?
           if [[ "$EXIT_CODE" -ne 0 ]]; then
             echo "::warning file=docs/cmdlets::markdownlint-cli2 exited with code ${EXIT_CODE} after auto-fixing."
           fi

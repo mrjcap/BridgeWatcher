@@ -235,6 +235,8 @@ function Wait-BridgeMonitorNextIteration {
         Write-Verbose "Custom monitoring action running for $($splat.OutputFile)"
     }
 
+    Illustrative logging-only custom action example; does not call Update-BridgeStatus or send notifications.
+
     .NOTES
     Το monitoring συνεχίζει μέχρι να ολοκληρωθούν οι επαναλήψεις ή να τερματιστεί χειροκίνητα.
     #>

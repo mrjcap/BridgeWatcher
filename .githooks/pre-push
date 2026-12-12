@@ -8,4 +8,28 @@ if ! command -v pwsh >/dev/null 2>&1; then
 fi
 
 cd "$repo_root"
-exec pwsh -NoProfile -NonInteractive -File ./gate.ps1
+tree=$(git rev-parse 'HEAD^{tree}')
+validate=0
+while read -r _local_ref oid _remote_ref _remote_oid; do
+    [[ "$oid" =~ ^0+$ ]] && continue
+    outgoing=$(git rev-parse --verify "$oid^{tree}")
+    if [[ "$outgoing" != "$tree" ]]; then
+        echo "PRE-PUSH FAILED: check out the outgoing tree before pushing." >&2
+        exit 1
+    fi
+    validate=1
+done
+(( validate )) || exit 0
+
+require_clean_tree() {
+    local changes
+    changes=$(git status --porcelain --untracked-files=normal)
+    if [[ -n "$changes" ]] || ! git diff --quiet "$tree" --; then
+        echo "PRE-PUSH FAILED: the working tree must match the outgoing tree." >&2
+        exit 1
+    fi
+}
+
+require_clean_tree
+pwsh -NoProfile -NonInteractive -File ./gate.ps1
+require_clean_tree

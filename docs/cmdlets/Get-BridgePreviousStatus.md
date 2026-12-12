@@ -28,6 +28,7 @@ Filters out any records that do not match the expected schema.
 ### EXAMPLE 1
 
 ```powershell
+$Config = New-BridgeConfiguration
 Get-BridgePreviousStatus -InputFile 'C:\temp\status.json' -Configuration $Config
 ```
 
