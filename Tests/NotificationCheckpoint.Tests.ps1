@@ -559,17 +559,96 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
     }
 
     It -Name 'Rejects missing or foreign-owned pending checkpoint paths and handles absent Unix stat tools cross-platform' -Test {
-        $probeDir = Join-Path -Path $TestDrive -ChildPath 'probe-pending'
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $probeDir = Join-Path -Path $caseDir -ChildPath 'probe-pending'
+        $reparseTarget = Join-Path -Path $caseDir -ChildPath 'reparse-target'
+        $reparsePath = Join-Path -Path $caseDir -ChildPath 'reparse-link'
+        $chmodProbeFile = Join-Path -Path $caseDir -ChildPath 'chmod-probe.txt'
+        $journalPath = Join-Path -Path $probeDir -ChildPath 'pending-journal.json'
         $null = New-Item -ItemType Directory -Path $probeDir -Force
-        InModuleScope -ModuleName BridgeWatcher -Parameters @{ ProbeDir = $probeDir; RootDir = $TestDrive } -ScriptBlock {
-            Test-BridgeOwnedPrivatePath -Path (Join-Path -Path $RootDir -ChildPath 'nonexistent-checkpoint-path') | Should -BeFalse
+        $null = New-Item -ItemType Directory -Path $reparseTarget -Force
+        Set-Content -LiteralPath $chmodProbeFile -Value '' -Encoding utf8
+        Set-Content -LiteralPath $journalPath -Value '{}' -Encoding utf8
+        if ($IsWindows) {
+            $null = New-Item -ItemType Junction -Path $reparsePath -Target $reparseTarget -Force
+        } else {
+            $null = New-Item -ItemType SymbolicLink -Path $reparsePath -Target $reparseTarget -Force
+        }
+        try {
+            $scopeParams = @{
+                ProbeDir       = $probeDir
+                RootDir        = $caseDir
+                ReparsePath    = $reparsePath
+                ChmodProbeFile = $chmodProbeFile
+                JournalPath    = $journalPath
+            }
+            InModuleScope -ModuleName BridgeWatcher -Parameters $scopeParams -ScriptBlock {
+                Test-BridgeOwnedPrivatePath -Path (Join-Path -Path $RootDir -ChildPath 'nonexistent-checkpoint-path') | Should -BeFalse
+                Test-BridgeOwnedPrivatePath -Path $ReparsePath | Should -BeFalse
 
-            Mock -CommandName Get-Command -MockWith { $null } -ParameterFilter { $Name -in @('stat', 'id', 'chmod') }
-            Get-BridgeUnixPathMeta -Path $ProbeDir | Should -BeNullOrEmpty
-            Set-BridgePrivatePathMode -Path $ProbeDir -Mode '700'
+                Mock -CommandName Get-Command -MockWith { $null } -ParameterFilter { $Name -in @('stat', 'id', 'chmod') }
+                Get-BridgeUnixPathMeta -Path $ProbeDir | Should -BeNullOrEmpty
+                Set-BridgePrivatePathMode -Path $ProbeDir -Mode '700'
 
-            Mock -CommandName Get-BridgeUnixPathMeta -MockWith { [pscustomobject]@{ OwnerUid = 99999; CurrentUid = 1001; Mode = 0x180 } }
-            Test-BridgeOwnedPrivatePath -Path $ProbeDir | Should -BeFalse
+                Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'id' } -MockWith {
+                    [pscustomobject]@{ Source = { '1000' } }
+                }
+                Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'stat' } -MockWith {
+                    [pscustomobject]@{ Source = { if ($args[0] -eq '-c') { '1000:700' } } }
+                }
+                $gnuMeta = Get-BridgeUnixPathMeta -Path $ProbeDir
+                $gnuMeta.OwnerUid | Should -Be -ExpectedValue 1000
+                $gnuMeta.CurrentUid | Should -Be -ExpectedValue 1000
+                $gnuMeta.Mode | Should -Be -ExpectedValue 0x1C0
+
+                Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'stat' } -MockWith {
+                    [pscustomobject]@{ Source = { if ($args[0] -eq '-f') { '1000:600' } else { '' } } }
+                }
+                $bsdMeta = Get-BridgeUnixPathMeta -Path $ProbeDir
+                $bsdMeta.OwnerUid | Should -Be -ExpectedValue 1000
+                $bsdMeta.Mode | Should -Be -ExpectedValue 0x180
+
+                Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'stat' } -MockWith {
+                    [pscustomobject]@{ Source = { '' } }
+                }
+                $invalidMeta = Get-BridgeUnixPathMeta -Path $ProbeDir
+                $invalidMeta.OwnerUid | Should -Be -ExpectedValue -1
+                $invalidMeta.Mode | Should -Be -ExpectedValue 0x1FF
+
+                Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'chmod' } -MockWith {
+                    [pscustomobject]@{ Source = { param($ModeArg, $PathArg) Set-Content -LiteralPath $PathArg -Value $ModeArg -Encoding utf8 } }
+                }
+                Set-BridgePrivatePathMode -Path $ChmodProbeFile -Mode '600'
+                (Get-Content -LiteralPath $ChmodProbeFile -Raw).Trim() | Should -Be -ExpectedValue '600'
+
+                Mock -CommandName Get-BridgeUnixPathMeta -MockWith { [pscustomobject]@{ OwnerUid = 99999; CurrentUid = 1001; Mode = 0x180 } }
+                Test-BridgeOwnedPrivatePath -Path $ProbeDir | Should -BeFalse
+
+                Mock -CommandName Write-Warning -MockWith {}
+                Mock -CommandName Test-BridgeOwnedPrivatePath -MockWith { $Path -eq $JournalPath }
+                Read-BridgePendingCheckpointFile -JournalPath $JournalPath -CurrentStamp 'MISSING' | Should -BeNullOrEmpty
+                Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Ignoring untrusted pending checkpoint*' }
+
+                $beforeWrite = [System.IO.File]::ReadAllText($JournalPath)
+                Write-BridgePendingCheckpointFile -JournalPath $JournalPath -Stamp 'MISSING' -CheckpointState @([pscustomobject]@{ GefyraName = 'probe' })
+                Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Pending checkpoint directory*not privately owned*' }
+                [System.IO.File]::ReadAllText($JournalPath) | Should -BeExactly -ExpectedValue $beforeWrite
+
+                Mock -CommandName Test-BridgeOwnedPrivatePath -MockWith { $true }
+                Mock -CommandName Test-BridgeOwnedPrivatePath -ParameterFilter { $Path -eq $JournalPath } -MockWith { $false }
+                $beforeWrite = [System.IO.File]::ReadAllText($JournalPath)
+                Write-BridgePendingCheckpointFile -JournalPath $JournalPath -Stamp 'MISSING' -CheckpointState @([pscustomobject]@{ GefyraName = 'probe' })
+                Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Pending checkpoint file*not privately owned*' }
+                [System.IO.File]::ReadAllText($JournalPath) | Should -BeExactly -ExpectedValue $beforeWrite
+            }
+        } finally {
+            if (Test-Path -LiteralPath $reparsePath) {
+                if ($IsWindows) {
+                    [System.IO.Directory]::Delete($reparsePath)
+                } else {
+                    Remove-Item -LiteralPath $reparsePath -Force
+                }
+            }
         }
     }
 

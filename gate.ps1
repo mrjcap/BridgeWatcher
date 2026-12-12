@@ -99,7 +99,7 @@ function Invoke-OptionalExternalLinter {
         [Parameter(Mandatory)][string]$RepositoryRoot,
         [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$StaticFailures
     )
-    $shFiles = @(Get-TrackedGitPath -RepositoryRoot $RepositoryRoot -PathSpecs @('*.sh', '.githooks/pre-commit') |
+    $shFiles = @(Get-TrackedGitPath -RepositoryRoot $RepositoryRoot -PathSpecs @('*.sh', '.githooks/pre-commit', '.githooks/pre-push') |
         ForEach-Object -Process { Join-Path -Path $RepositoryRoot -ChildPath $_ })
     if ($shFiles.Count -gt 0) {
         Invoke-ExternalLinterCommand -CommandName 'shellcheck' -Arguments $shFiles -FailureMessage 'shellcheck found issues in tracked shell scripts.' -StaticFailures $StaticFailures

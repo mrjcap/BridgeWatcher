@@ -1,3 +1,5 @@
+using namespace System.Management.Automation.Language
+
 BeforeAll -ScriptBlock {
     Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath 'PowerShellStyle.psm1') -Force
 }
@@ -219,31 +221,6 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
 
         <#
         .SYNOPSIS
-        Tests whether CandidateScope is the same as or an ancestor of TargetScope.
-        .DESCRIPTION
-        Returns true only when assignments in CandidateScope are visible to calls inside TargetScope without leaking from unrelated nested functions or scriptblocks.
-        .PARAMETER CandidateScope
-        Scope AST containing an assignment.
-        .PARAMETER TargetScope
-        Scope AST containing the command invocation.
-        #>
-        function Test-IsScopeVisibleToTarget {
-            [CmdletBinding()]
-            [OutputType([bool])]
-            param (
-                [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$CandidateScope,
-                [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$TargetScope
-            )
-            $cursor = $TargetScope
-            while ($null -ne $cursor) {
-                if ($cursor -eq $CandidateScope) { return $true }
-                $cursor = $cursor.Parent
-            }
-            return $false
-        }
-
-        <#
-        .SYNOPSIS
         Records an assignment completion offset into CompletedByVar when it completes earlier than any previous record.
         .DESCRIPTION
         Updates CompletedByVar keyed by lowercase variable name with the earliest completion offset.
@@ -270,71 +247,73 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
 
         <#
         .SYNOPSIS
-        Resolves the AST body (ScriptBlockExpressionAst or FunctionDefinitionAst) targeted by a dot-sourced CommandAst.
+        Resolves a direct dot-sourced initializer in a help example.
         .DESCRIPTION
-        Returns the inline scriptblock or named function definition invoked by . { ... } or . Function-Name, or $null when unresolved.
-        .PARAMETER DotCall
-        Dot-sourced CommandAst to resolve.
+        Returns the inline block or the body of the function visible at this statement.
+        .PARAMETER Statement
+        Statement to inspect for a dot call.
         .PARAMETER FunctionByName
-        Case-insensitive map of function names to FunctionDefinitionAst nodes.
+        Function definitions executed so far.
         #>
         function Resolve-DotSourcedTargetBody {
             [CmdletBinding()]
-            [OutputType([System.Management.Automation.Language.Ast])]
+            [OutputType([System.Management.Automation.Language.ScriptBlockAst])]
             param (
-                [Parameter(Mandatory)][System.Management.Automation.Language.CommandAst]$DotCall,
+                [Parameter(Mandatory)][StatementAst]$Statement,
                 [Parameter(Mandatory)][hashtable]$FunctionByName
             )
-            $firstElem = $DotCall.CommandElements[0]
-            if ($firstElem -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
-                return $firstElem
-            }
-            $name = $DotCall.GetCommandName()
-            if ($null -ne $name -and $FunctionByName.ContainsKey($name.ToLowerInvariant())) {
-                return $FunctionByName[$name.ToLowerInvariant()]
-            }
+            if ($Statement -isnot [PipelineAst]) { return $null }
+            $cmd = $Statement.PipelineElements[0]
+            if ($cmd -isnot [CommandAst] -or $cmd.InvocationOperator -ne [TokenKind]::Dot) { return $null }
+            $first = $cmd.CommandElements[0]
+            if ($first -is [ScriptBlockExpressionAst]) { return $first.ScriptBlock }
+            $name = $cmd.GetCommandName()
+            if ($name -and $FunctionByName.ContainsKey($name)) { return $FunctionByName[$name].Body }
             return $null
         }
 
         <#
         .SYNOPSIS
-        Adds variable initializations performed by dot-sourced functions or scriptblocks visible to CallScope.
+        Records straight-line initialization in a help example.
         .DESCRIPTION
-        Resolves dot-sourced commands (. Initialize-Config or . { $config = ... }) visible in CallScope and credits their direct variable assignments at the dot-source call EndOffset.
-        .PARAMETER RootAst
-        Root AST of the parsed example code.
-        .PARAMETER CallScope
-        Enclosing scope of the command call being validated.
+        Visits definitions and dot calls in order. A dot call shares the caller's bindings,
+        but a return ends only that body. Do not follow a recursive call already on the stack.
+        .PARAMETER Body
+        Example or invoked script body.
+        .PARAMETER Functions
+        Function definitions visible so far.
         .PARAMETER CompletedByVar
-        Mutable map of variable names to earliest completion offsets.
+        First completion offset for each initialized variable.
+        .PARAMETER CallEnd
+        Completion offset of the outermost dot call, or zero for direct statements.
+        .PARAMETER Active
+        Bodies currently being visited.
         #>
-        function Add-DotSourcedAssignmentOffset {
+        function Add-ExampleInitialization {
             [CmdletBinding()]
             [OutputType([void])]
             param (
-                [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$RootAst,
-                [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$CallScope,
-                [Parameter(Mandatory)][hashtable]$CompletedByVar
+                [Parameter(Mandatory)][ScriptBlockAst]$Body,
+                [Parameter(Mandatory)][hashtable]$Functions,
+                [Parameter(Mandatory)][hashtable]$CompletedByVar,
+                [int]$CallEnd = 0,
+                [ScriptBlockAst[]]$Active = @()
             )
-            $fnByName = @{}
-            foreach ($fn in $RootAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
-                $fnByName[$fn.Name.ToLowerInvariant()] = $fn
-            }
-            $dotCalls = @($RootAst.FindAll({
-                param($n)
-                $n -is [System.Management.Automation.Language.CommandAst] -and
-                $n.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot
-            }, $true))
-            foreach ($dotCall in $dotCalls) {
-                $dotScope = Get-ExampleEnclosingFunctionScope -Node $dotCall -RootAst $RootAst
-                if (-not (Test-IsScopeVisibleToTarget -CandidateScope $dotScope -TargetScope $CallScope)) { continue }
-                $targetBody = Resolve-DotSourcedTargetBody -DotCall $dotCall -FunctionByName $fnByName
-                if ($null -eq $targetBody) { continue }
-                foreach ($assign in $targetBody.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
-                    if ($assign.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
-                        (Get-ExampleEnclosingFunctionScope -Node $assign -RootAst $RootAst) -eq $targetBody) {
-                        Add-CompletedAssignmentOffset -CompletedByVar $CompletedByVar -VariableName $assign.Left.VariablePath.UserPath -EndOffset $dotCall.Extent.EndOffset
-                    }
+            if ($Body -in $Active -or $null -eq $Body.EndBlock) { return }
+            foreach ($stmt in $Body.EndBlock.Statements) {
+                if ($stmt.GetType() -in @([ReturnStatementAst], [ThrowStatementAst], [ExitStatementAst])) { break }
+                if ($stmt -is [FunctionDefinitionAst]) {
+                    $Functions[$stmt.Name] = $stmt
+                    continue
+                }
+                $end = $CallEnd ? $CallEnd : $stmt.Extent.EndOffset
+                if ($stmt -is [AssignmentStatementAst] -and $stmt.Left -is [VariableExpressionAst]) {
+                    Add-CompletedAssignmentOffset -CompletedByVar $CompletedByVar -VariableName $stmt.Left.VariablePath.UserPath -EndOffset $end
+                    continue
+                }
+                $nested = Resolve-DotSourcedTargetBody -Statement $stmt -FunctionByName $Functions
+                if ($null -ne $nested) {
+                    Add-ExampleInitialization -Body $nested -Functions $Functions -CompletedByVar $CompletedByVar -CallEnd $end -Active ($Active + $Body)
                 }
             }
         }
@@ -357,13 +336,17 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
                 [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$CallScope
             )
             $completedByVar = @{}
-            foreach ($assign in $RootAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
-                if ($assign.Left -isnot [System.Management.Automation.Language.VariableExpressionAst]) { continue }
-                $assignScope = Get-ExampleEnclosingFunctionScope -Node $assign -RootAst $RootAst
-                if (-not (Test-IsScopeVisibleToTarget -CandidateScope $assignScope -TargetScope $CallScope)) { continue }
-                Add-CompletedAssignmentOffset -CompletedByVar $completedByVar -VariableName $assign.Left.VariablePath.UserPath -EndOffset $assign.Extent.EndOffset
+            $bodies = @()
+            $scope = $CallScope
+            while ($scope -ne $RootAst) {
+                $body = if ($scope -is [FunctionDefinitionAst]) { $scope.Body } else { $scope.ScriptBlock }
+                $bodies = @($body) + $bodies
+                $scope = Get-ExampleEnclosingFunctionScope -Node $scope -RootAst $RootAst
             }
-            Add-DotSourcedAssignmentOffset -RootAst $RootAst -CallScope $CallScope -CompletedByVar $completedByVar
+            $functions = @{}
+            foreach ($body in (@($RootAst) + $bodies)) {
+                Add-ExampleInitialization -Body $body -Functions $functions -CompletedByVar $completedByVar
+            }
             return $completedByVar
         }
 
@@ -543,6 +526,22 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
     }
 
     Context -Name 'Rule Checker Adversarial Verification' -Fixture {
+        It -Name 'Checks initialization at the dot call: <Case>' -ForEach @(
+            @{ Case = 'later definition'; Setup = 'function Init {}; . Init; function Init { $config = 1 }'; Missing = 1 }
+            @{ Case = 'hidden definition'; Setup = 'function Init {}; function Other { function Init { $config = 1 } }; . Init'; Missing = 1 }
+            @{ Case = 'unreachable write'; Setup = 'function Init { return; $config = 1 }; . Init'; Missing = 1 }
+            @{ Case = 'nested dot blocks'; Setup = '. { . { $config = 1 } }'; Missing = 0 }
+            @{ Case = 'definition before replacement'; Setup = 'function Init { $config = 1 }; . Init; function Init {}'; Missing = 0 }
+            @{ Case = 'assignment before return'; Setup = '. { $config = 1; return }'; Missing = 0 }
+            @{ Case = 'nested named initializer'; Setup = 'function Init { . Inner }; function Inner { $config = 1 }; . Init'; Missing = 0 }
+        ) -Test {
+            $code = $Setup + '; Get-BridgeStatus -Configuration $config'
+            $example = [pscustomobject]@{ Raw = $code; Code = $code; Remarks = '' }
+            $issues = @(Get-SingleExampleViolation -FunctionName 'Get-BridgeStatus' -Example $example -MandatoryParams @('Configuration'))
+            $issues.Count | Should -Be -ExpectedValue $Missing
+            if ($Missing) { $issues[0] | Should -Match -RegularExpression '\[M5b\].*undefined variable \$config' }
+        }
+
         It -Name 'Flags PlatyPS placeholders, undefined, nested-function, or self-referential mandatory variables, and undisclosed custom -Action examples' -Test {
             $placeholderEx = [PSCustomObject]@{ Raw = '{{ Add example code here }}'; Code = ''; Remarks = '' }
             @(Get-SingleExampleViolation -FunctionName 'New-BridgeConfiguration' -Example $placeholderEx) | Should -Match -RegularExpression '\[M5a\]'

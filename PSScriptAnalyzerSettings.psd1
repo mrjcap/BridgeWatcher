@@ -16,5 +16,8 @@
             VSCodeSnippetCorrection = $true
             Placement               = 'begin'
         }
+        PSUseOutputTypeCorrectly = @{
+            Enable = $true
+        }
     }
 }

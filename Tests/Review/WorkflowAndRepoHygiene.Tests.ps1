@@ -126,7 +126,7 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             $State.InRun = $false
             if ($Line -match '^\s+shell:\s*([^\s#]+)') { $step.Shell = $Matches[1].Trim("'", '"') }
             if ($Line -match '^\s*(?:-\s+)?uses:\s*([^\s#]+)') { $step.Uses = $Matches[1].Trim("'", '"') }
-            if ($Line -match '^(\s*)(?:-\s+)?run:\s*[|>][+-]?\d*[+-]?\s*(?:#.*)?$') {
+            if ($Line -match '^(\s*(?:-\s+)?)run:\s*[|>][+-]?\d*[+-]?\s*(?:#.*)?$') {
                 $State.InRun = $true
                 $State.RunIndent = $Matches[1].Length
                 return
@@ -281,11 +281,60 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
         <#
         .SYNOPSIS
-        Scans statements after CurrentStmt inside its enclosing statement list for LASTEXITCODE handling or an intervening native command.
+        Scans a sequence for the next use or loss of the Git result.
         .DESCRIPTION
-        Returns 'Handled' if LASTEXITCODE is handled first, 'Overwritten' if another native command runs first, or 'FallThrough' if the statement list ends cleanly.
+        Stops at the first guard, native command or break, including in finally blocks.
+        .PARAMETER Statements
+        Ordered statements after the query.
+        #>
+        function Get-StatementExitOutcome {
+            [CmdletBinding()]
+            [OutputType([string])]
+            param (
+                [Parameter(Mandatory)][AllowEmptyCollection()][StatementAst[]]$Statements
+            )
+            foreach ($next in $Statements) {
+                if ($next -is [BreakStatementAst]) { return 'Break' }
+                if (Test-StatementHandlesLastExitCode -Statement $next) { return 'Handled' }
+                if (Test-StatementRunsNativeCommand -Statement $next) { return 'Overwritten' }
+            }
+            return 'FallThrough'
+        }
+
+        <#
+        .SYNOPSIS
+        Checks whether a switch can overwrite a Git result before an outer guard.
+        .DESCRIPTION
+        A break leaves the switch. Otherwise another input or a later matching clause can run a native command.
+        .PARAMETER SwitchAst
+        Enclosing switch statement.
+        .PARAMETER Block
+        Clause containing the query.
+        #>
+        function Test-SwitchPreservesGitResult {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][SwitchStatementAst]$SwitchAst,
+                [Parameter(Mandatory)][StatementBlockAst]$Block
+            )
+            if ($SwitchAst.Condition -isnot [PipelineAst] -or $SwitchAst.Condition.GetPureExpression() -isnot [ConstantExpressionAst]) { return $false }
+            foreach ($clause in $SwitchAst.Clauses) {
+                if ($clause.Item2.Extent.StartOffset -le $Block.Extent.StartOffset) { continue }
+                foreach ($stmt in $clause.Item2.Statements) {
+                    if (Test-StatementRunsNativeCommand -Statement $stmt) { return $false }
+                }
+            }
+            return $true
+        }
+
+        <#
+        .SYNOPSIS
+        Checks subsequent siblings and mandatory cleanup on the way out of a block.
+        .DESCRIPTION
+        Examines finally after try or catch, and switch fall-through before trusting an outer handler.
         .PARAMETER CurrentStmt
-        StatementAst whose sibling successors will be scanned.
+        Statement containing the query or a completed inner block.
         #>
         function Get-FollowingStatementExitOutcome {
             [CmdletBinding()]
@@ -293,13 +342,17 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             param (
                 [Parameter(Mandatory)][Ast]$CurrentStmt
             )
-            if ($null -eq $CurrentStmt.Parent) { return 'Overwritten' }
-            $siblings = @($CurrentStmt.Parent.Statements)
-            $idx = [Array]::IndexOf($siblings, $CurrentStmt)
-            for ($j = $idx + 1; $j -lt $siblings.Count; $j++) {
-                if (Test-StatementHandlesLastExitCode -Statement $siblings[$j]) { return 'Handled' }
-                if (Test-StatementRunsNativeCommand -Statement $siblings[$j]) { return 'Overwritten' }
+            $block = $CurrentStmt.Parent
+            $owner = $block.Parent
+            $rest = @($block.Statements | Select-Object -Skip (1 + $block.Statements.IndexOf($CurrentStmt)))
+            $outcome = Get-StatementExitOutcome -Statements $rest
+            if ($outcome -in @('Handled', 'Overwritten')) { return $outcome }
+            if ($owner -is [CatchClauseAst]) { $owner = $owner.Parent }
+            if ($owner -is [TryStatementAst] -and $null -ne $owner.Finally -and $block -ne $owner.Finally) {
+                return (Get-StatementExitOutcome -Statements $owner.Finally.Statements)
             }
+            if ($owner -is [SwitchStatementAst] -and $outcome -ne 'Break' -and
+                -not (Test-SwitchPreservesGitResult -SwitchAst $owner -Block $block)) { return 'Overwritten' }
             return 'FallThrough'
         }
 
@@ -326,6 +379,7 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                 if ($outcome -eq 'Handled') { return $true }
                 if ($outcome -eq 'Overwritten') { return $false }
                 $owner = $stmt.Parent.Parent
+                if ($owner -is [CatchClauseAst]) { $owner = $owner.Parent }
                 if ($owner -is [IfStatementAst] -or $owner -is [SwitchStatementAst] -or $owner -is [TryStatementAst]) {
                     $stmt = $owner
                     continue
@@ -687,10 +741,11 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             )
             $vals = [System.Collections.Generic.List[string]]::new()
             foreach ($stmt in $ArrayExpr.SubExpression.Statements) {
-                if ($stmt -is [PipelineAst] -and $stmt.PipelineElements.Count -eq 1 -and
-                    $stmt.PipelineElements[0] -is [CommandExpressionAst] -and
-                    $stmt.PipelineElements[0].Expression -is [StringConstantExpressionAst]) {
-                    $vals.Add($stmt.PipelineElements[0].Expression.Value)
+                if ($stmt -isnot [PipelineAst]) { continue }
+                $expr = $stmt.GetPureExpression()
+                $elements = if ($expr -is [ArrayLiteralAst]) { $expr.Elements } else { $expr }
+                foreach ($element in $elements) {
+                    if ($element -is [StringConstantExpressionAst]) { $vals.Add($element.Value) }
                 }
             }
             return $vals.ToArray()
@@ -725,7 +780,11 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                     $violations.Add("${Path}:$($cmd.Extent.StartLineNumber) [M6.7] git log --name-only must use -z and --encoding=UTF-8.")
                 }
             }
-            foreach ($arr in @($ast.FindAll({ param($n) $n -is [ArrayLiteralAst] }, $true))) {
+            $standaloneArrays = $ast.FindAll({
+                param($n)
+                $n -is [ArrayLiteralAst] -and $n.Parent.Parent.Parent.Parent -isnot [ArrayExpressionAst]
+            }, $true)
+            foreach ($arr in $standaloneArrays) {
                 if (Test-IsUnsafeGitLogNameOnlyArgList -Values @(Get-AstStringConstantValue -Node $arr)) {
                     $violations.Add("${Path}:$($arr.Extent.StartLineNumber) [M6.7] ProcessStartInfo git log --name-only argument array must include -z and --encoding=UTF-8.")
                 }
@@ -811,6 +870,17 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
     }
 
     Context -Name 'Codebase Compliance' -Fixture {
+        It -Name 'Keeps gate lint read-only and limits automatic fixes to document generation' -Test {
+            $config = Get-Content -LiteralPath (Join-Path -Path $script:RepoRoot -ChildPath '.markdownlint-cli2.yaml') -Raw
+            $config | Should -Not -Match -RegularExpression '(?m)^fix:\s*true\b'
+            $gate = Get-Content -LiteralPath (Join-Path -Path $script:RepoRoot -ChildPath 'gate.ps1') -Raw
+            $gate | Should -Not -Match -RegularExpression 'markdownlint-cli2[^\r\n]*--fix'
+            foreach ($name in 'powershell-docs', 'prepare-release') {
+                $workflow = Get-Content -LiteralPath (Join-Path -Path $script:RepoRoot -ChildPath ".github/workflows/$name.yml") -Raw
+                $workflow | Should -Match -RegularExpression 'markdownlint-cli2 "[^\r\n]+ --fix\b'
+            }
+        }
+
         It -Name 'Tracks zero local-only files in Git (M6.1)' -Test {
             $tracked = @(Get-TrackedGitPath -RepositoryRoot $script:RepoRoot)
             $tracked.Count | Should -BeGreaterThan -ExpectedValue 0
@@ -818,7 +888,7 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
         }
 
         It -Name 'Contains zero legacy backticks in tracked shell scripts and hooks (M6.2)' -Test {
-            $shellFiles = @(Get-TrackedGitPath -RepositoryRoot $script:RepoRoot -PathSpecs @('*.sh', '.githooks/pre-commit'))
+            $shellFiles = @(Get-TrackedGitPath -RepositoryRoot $script:RepoRoot -PathSpecs @('*.sh', '.githooks/pre-commit', '.githooks/pre-push'))
             $shellFiles.Count | Should -BeGreaterThan -ExpectedValue 0
             $violations = [System.Collections.Generic.List[string]]::new()
             foreach ($rel in $shellFiles) {
@@ -863,6 +933,37 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
     }
 
     Context -Name 'Rule Checker Adversarial Verification' -Fixture {
+        It -Name 'Keeps shell metadata outside a run-first scalar and body text inside it' -Test {
+            $workflow = "      - run: |`n          git diff --quiet`n        shell: pwsh"
+            $steps = @(Get-WorkflowStepBlock -Content $workflow)
+            $steps[0].Shell | Should -Be -ExpectedValue 'pwsh'
+            $steps[0].RunLines.Count | Should -Be -ExpectedValue 1
+            @(Get-WorkflowHygieneViolation -Content $workflow -Path 'run.yml') | Should -Match -RegularExpression '\[M6\.4\]'
+        }
+
+        It -Name 'Tracks the git result through <Case>' -ForEach @(
+            @{ Case = 'overwriting finally'; Code = 'try { git diff --quiet } finally { git status --short | Out-Null }'; Valid = $false }
+            @{ Case = 'transparent finally'; Code = 'try { git diff --quiet } finally { Write-Verbose done }'; Valid = $true }
+            @{ Case = 'capture in finally'; Code = 'try { git diff --quiet } finally { $rc = $LASTEXITCODE; git status }'; Valid = $true }
+            @{ Case = 'subsequent switch clause'; Code = 'switch (1) { 1 { git diff --quiet } 1 { git status } }'; Valid = $false }
+            @{ Case = 'repeated switch input'; Code = 'switch ($items) { 1 { git diff --quiet } }'; Valid = $false }
+            @{ Case = 'switch with break'; Code = 'switch ($items) { 1 { git diff --quiet; break } 1 { git status } }'; Valid = $true }
+            @{ Case = 'single switch value'; Code = 'switch (1) { 1 { git diff --quiet } 1 { Write-Verbose done } }'; Valid = $true }
+        ) -Test {
+            Test-PwshStepHandlesGitQuery -RunText ($Code + '; if ($LASTEXITCODE) { throw "failed" }') | Should -Be -ExpectedValue $Valid
+        }
+
+        It -Name 'Collects direct Git argument groups: <Case>' -ForEach @(
+            @{ Case = 'comma flags'; ArgsText = "'log'`n'--name-only'`n'-z', '--encoding=UTF-8'"; Count = 0 }
+            @{ Case = 'comma command'; ArgsText = "'log', '--name-only'`n'-z'`n'--encoding=UTF-8'"; Count = 0 }
+            @{ Case = 'missing flag'; ArgsText = "'log', '-z'`n'--name-only'"; Count = 1 }
+            @{ Case = 'unrelated nested flags'; ArgsText = "'log'`n'--name-only'`n@('-z', '--encoding=UTF-8')"; Count = 1 }
+        ) -Test {
+            $issues = @(Get-ScriptGitCliViolation -Content ('$gitArgs = @(' + $ArgsText + ')') -Path 'query.ps1')
+            $issues.Count | Should -Be -ExpectedValue $Count
+            if ($Count) { $issues[0] | Should -Match -RegularExpression '\[M6\.7\]' }
+        }
+
         It -Name 'Detects local-only leaks and legacy shell backticks across run: |, run: |-, and heredocs mentioning shell: pwsh while allowing escaped Markdown backticks (M6.1, M6.2)' -Test {
             @(Get-LocalOnlyLeakViolation -TrackedPaths @('BridgeWatcher/BridgeWatcher.psd1', '.agents/skills/foo/SKILL.md', 'AGENTS.md')).Count | Should -Be -ExpectedValue 2
             $bt = [char]96

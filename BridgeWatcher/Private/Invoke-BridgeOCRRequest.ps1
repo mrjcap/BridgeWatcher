@@ -1,5 +1,36 @@
 ﻿<#
 .SYNOPSIS
+Validates that an OCR request body is non-empty valid JSON.
+.DESCRIPTION
+Parses RequestBody with ConvertFrom-Json and throws an ArgumentException if blank, null, or malformed JSON.
+.PARAMETER RequestBody
+The JSON request body string to validate.
+.OUTPUTS
+[object] - The parsed JSON object.
+#>
+function ConvertFrom-BridgeOCRRequestBody {
+    [CmdletBinding()]
+    [OutputType([object])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyString()][string]$RequestBody
+    )
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($RequestBody)) {
+            throw [System.FormatException]::new('Blank JSON body.')
+        }
+        $parsedBody = ConvertFrom-Json -InputObject $RequestBody -ErrorAction Stop
+        if ($null -eq $parsedBody) {
+            throw [System.FormatException]::new('Null JSON body.')
+        }
+        return $parsedBody
+    } catch {
+        throw [System.ArgumentException]::new("Το RequestBody δεν είναι έγκυρο JSON.", "RequestBody")
+    }
+}
+
+<#
+.SYNOPSIS
 Αποστέλλει OCR αίτημα σε υπηρεσία.
 .DESCRIPTION
 Η Invoke-BridgeOCRRequest στέλνει HTTP POST αίτημα με σώμα εικόνας
@@ -22,17 +53,7 @@ function Invoke-BridgeOCRRequest {
         [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration
     )
 
-    try {
-        if ([string]::IsNullOrWhiteSpace($RequestBody)) {
-            throw [System.FormatException]::new('Blank JSON body.')
-        }
-        $parsedBody = ConvertFrom-Json -InputObject $RequestBody -ErrorAction Stop
-        if ($null -eq $parsedBody) {
-            throw [System.FormatException]::new('Null JSON body.')
-        }
-    } catch {
-        throw [System.ArgumentException]::new("Το RequestBody δεν είναι έγκυρο JSON.", "RequestBody")
-    }
+    $null = ConvertFrom-BridgeOCRRequestBody -RequestBody $RequestBody
 
     [ValidateScript({ ([uri]$_).Scheme -eq 'https' -and [string]::IsNullOrEmpty(([uri]$_).UserInfo) })][string]$url = $Configuration.Urls.OCRApi
     $startMessage = $Configuration.OCRMessages.StartOCR
