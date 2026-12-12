@@ -154,7 +154,7 @@ function Write-ChangelogUpdatedFlag {
 
     if (-not [string]::IsNullOrWhiteSpace($Path)) {
         $flagValue = if ($Updated) { 'true' } else { 'false' }
-        Set-Content -Path $Path -Value $flagValue -Encoding utf8
+        Set-Content -LiteralPath $Path -Value $flagValue -Encoding utf8
     }
 }
 
@@ -175,11 +175,11 @@ function Initialize-ChangelogFile {
     )
 
     $needsInit = $false
-    if (-not (Test-Path -Path $Path)) {
+    if (-not (Test-Path -LiteralPath $Path)) {
         Write-Verbose -Message 'Creating new CHANGELOG.md file'
         $needsInit = $true
     } else {
-        $raw = Get-Content -Path $Path -Raw -ErrorAction SilentlyContinue
+        $raw = Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue
         if ([string]::IsNullOrWhiteSpace($raw) -or $raw.Length -lt 100) {
             Write-Verbose -Message 'CHANGELOG.md is empty or shorter than 100 chars; initializing header'
             $needsInit = $true
@@ -196,7 +196,7 @@ function Initialize-ChangelogFile {
 και το έργο αυτό ακολουθεί το [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 '@
-        Set-Content -Path $Path -Value $header -Encoding utf8BOM -Force
+        Set-Content -LiteralPath $Path -Value $header -Encoding utf8BOM -Force
     }
 }
 
@@ -357,7 +357,7 @@ function Get-ChangelogHeaderAndBody {
 $null = $Action
 Initialize-ChangelogFile -Path $ChangelogPath
 
-$existingChangelog = Get-Content -Path $ChangelogPath -Raw -ErrorAction SilentlyContinue
+$existingChangelog = Get-Content -LiteralPath $ChangelogPath -Raw -ErrorAction SilentlyContinue
 if ($existingChangelog -and $existingChangelog -match "## \[$([regex]::Escape($Version))\]") {
     Write-Warning -Message "Version [$Version] already exists in changelog. Skipping update."
     Write-ChangelogUpdatedFlag -Path $UpdatedFlagPath -Updated $false
@@ -423,6 +423,6 @@ $sectionData = @(
 $parts = Get-ChangelogHeaderAndBody -Content $existingChangelog
 $newEntry = Format-ChangelogVersionEntry -TargetVersion $Version -SectionData $sectionData
 $finalChangelog = ("$($parts['Header'])$newEntry$($parts['Body'])").TrimEnd("`r", "`n") + "`n"
-Set-Content -Path $ChangelogPath -Value $finalChangelog -Encoding utf8BOM -NoNewline
+Set-Content -LiteralPath $ChangelogPath -Value $finalChangelog -Encoding utf8BOM -NoNewline
 Write-ChangelogUpdatedFlag -Path $UpdatedFlagPath -Updated $true
 Write-Verbose -Message "CHANGELOG.md updated for version $Version"

@@ -87,8 +87,8 @@ if ([string]::IsNullOrWhiteSpace($ChangelogPath)) {
 }
 
 $manageScriptPath = Join-Path -Path $PSScriptRoot -ChildPath 'Manage-Changelog.ps1'
-if (-not (Test-Path -Path $manageScriptPath)) {
-    Set-Content -Path $UpdatedFlagPath -Value 'false' -Encoding utf8
+if (-not (Test-Path -LiteralPath $manageScriptPath)) {
+    Set-Content -LiteralPath $UpdatedFlagPath -Value 'false' -Encoding utf8
     Write-Error -Message "Required script not found: $manageScriptPath"
     exit 1
 }
@@ -113,7 +113,7 @@ try {
 
     & $manageScriptPath @manageSplat
 } catch {
-    Set-Content -Path $UpdatedFlagPath -Value 'false' -Encoding utf8
+    Set-Content -LiteralPath $UpdatedFlagPath -Value 'false' -Encoding utf8
     Write-Error -Message "Failed to update changelog: $_"
     exit 1
 }

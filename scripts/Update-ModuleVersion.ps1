@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Updates the version in a PowerShell module manifest (.psd1).
 .DESCRIPTION
@@ -79,7 +79,7 @@ function Update-ModuleVersionContent {
 }
 
 try {
-    $content = Get-Content -Path $Path -Raw
+    $content = Get-Content -LiteralPath $Path -Raw
     $currentVersion = Get-ModuleVersion -Content $content
     Write-Output -InputObject "Current version: $currentVersion"
 
