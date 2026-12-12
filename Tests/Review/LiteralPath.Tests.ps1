@@ -3,6 +3,7 @@ using namespace System.Management.Automation.Language
 Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
     BeforeAll -ScriptBlock {
         Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath 'ReviewAstHelpers.psm1') -Force
+        $script:StyleModule = Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath 'PowerShellStyle.psm1') -Force -PassThru
         $script:RepoRoot = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../..')).ProviderPath
         $script:TargetPathCmdlets = @(
             'Test-Path',
@@ -15,6 +16,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             'Move-Item',
             'Copy-Item',
             'Rename-Item',
+            'Import-PowerShellDataFile',
             'Resolve-Path',
             'Get-Item',
             'Get-ItemProperty',
@@ -233,7 +235,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
         .SYNOPSIS
         Evaluates exact Path/-Pat/-Pa key safety outcomes across an ordered list of top-level merged hashtables.
         .DESCRIPTION
-        Returns a case-insensitive hashtable mapping each defined Path-like key name to 'Safe' or 'Unsafe'.
+        Maps named source keys to Literal, Safe or Unsafe. Other keys do not bind the source.
         .PARAMETER Tables
         Top-level HashtableAst nodes supplying splat entries.
         #>
@@ -247,8 +249,12 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             foreach ($table in $Tables) {
                 foreach ($pair in $table.KeyValuePairs) {
                     $key = Get-ConstantStringKey -KeyAst $pair.Item1
-                    if ($null -eq $key -or $key -notmatch '^Pa(?:t(?:h)?)?$') { continue }
-                    $outcomes[$key] = if (Test-SafeConstantPathArgument -Expression $pair.Item2) { 'Safe' } else { 'Unsafe' }
+                    if ([string]::IsNullOrEmpty($key)) { continue }
+                    if (Test-IsLiteralPathParameterName -ParameterName $key) {
+                        $outcomes[$key] = 'Literal'
+                    } elseif ($key -match '^Pa(?:t(?:h)?)?$') {
+                        $outcomes[$key] = if (Test-SafeConstantPathArgument -Expression $pair.Item2) { 'Safe' } else { 'Unsafe' }
+                    }
                 }
             }
             return $outcomes
@@ -311,19 +317,20 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             $matchedKey = $null
             if ($Assignment.Left -is [IndexExpressionAst] -and
                 $Assignment.Left.Target -is [VariableExpressionAst] -and
-                (Get-CanonicalSplatIdentity -UserPath $Assignment.Left.Target.VariablePath.UserPath) -eq $SplatIdentity) {
+                (Get-CanonicalSplatIdentity -Variable $Assignment.Left.Target) -eq $SplatIdentity) {
                 $matchedKey = Get-ConstantStringKey -KeyAst $Assignment.Left.Index
             } elseif ($Assignment.Left -is [MemberExpressionAst] -and
                 $Assignment.Left.Expression -is [VariableExpressionAst] -and
-                (Get-CanonicalSplatIdentity -UserPath $Assignment.Left.Expression.VariablePath.UserPath) -eq $SplatIdentity -and
+                (Get-CanonicalSplatIdentity -Variable $Assignment.Left.Expression) -eq $SplatIdentity -and
                 $Assignment.Left.Member -is [StringConstantExpressionAst]) {
                 $matchedKey = $Assignment.Left.Member.Value
             }
+            $literal = $matchedKey -and (Test-IsLiteralPathParameterName -ParameterName $matchedKey)
             return [PSCustomObject]@{
-                Matched  = ($null -ne $matchedKey) -and ($matchedKey -match '^Pa(?:t(?:h)?)?$')
+                Matched  = $literal -or ($matchedKey -match '^Pa(?:t(?:h)?)?$')
                 Key      = $matchedKey
                 IsEquals = ($Assignment.Operator -eq [TokenKind]::Equals)
-                IsSafe   = (Test-SafeConstantPathArgument -Expression $Assignment.Right)
+                IsSafe   = $literal -or (Test-SafeConstantPathArgument -Expression $Assignment.Right)
             }
         }
 
@@ -345,7 +352,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
                 [Parameter(Mandatory)][string]$SplatIdentity
             )
             foreach ($v in @($Node.FindAll({ param($n) $n -is [VariableExpressionAst] }, $true))) {
-                if ((Get-CanonicalSplatIdentity -UserPath $v.VariablePath.UserPath) -eq $SplatIdentity) { return $true }
+                if ((Get-CanonicalSplatIdentity -Variable $v) -eq $SplatIdentity) { return $true }
             }
             return $false
         }
@@ -359,16 +366,19 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
         Enclosing function, scriptblock, or root AST.
         .PARAMETER SplatIdentity
         Canonical scope-preserving splat identifier.
+        .PARAMETER ForChild
+        Omit private caller assignments when collecting inherited state.
         #>
         function Get-SplatScopeAction {
             [CmdletBinding()]
             [OutputType([PSCustomObject[]])]
             param (
                 [Parameter(Mandatory)][Ast]$ScopeAst,
-                [Parameter(Mandatory)][string]$SplatIdentity
+                [Parameter(Mandatory)][string]$SplatIdentity,
+                [switch]$ForChild
             )
             $actions = [System.Collections.Generic.List[PSCustomObject]]::new()
-            foreach ($assign in @(Get-LocalScopeAssignment -ScopeAst $ScopeAst)) {
+            foreach ($assign in @(Get-LocalScopeAssignment -ScopeAst $ScopeAst -ForChild:$ForChild)) {
                 $actions.Add([PSCustomObject]@{ Kind = 'Assign'; Offset = $assign.Extent.StartOffset; Node = $assign; RemovedKey = $null })
             }
             $invokes = @($ScopeAst.FindAll({
@@ -382,9 +392,9 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             }, $true))
             foreach ($inv in $invokes) {
                 if (Test-NodeInsideDeferredBody -Node $inv -ScopeAst $ScopeAst) { continue }
-                if ((Get-CanonicalSplatIdentity -UserPath $inv.Expression.VariablePath.UserPath) -ne $SplatIdentity) { continue }
+                if ((Get-CanonicalSplatIdentity -Variable $inv.Expression) -ne $SplatIdentity) { continue }
                 $removedKey = Get-ConstantStringKey -KeyAst $inv.Arguments[0]
-                if ($null -ne $removedKey -and $removedKey -match '^Pa(?:t(?:h)?)?$') {
+                if ($removedKey -and ($removedKey -match '^Pa(?:t(?:h)?)?$' -or (Test-IsLiteralPathParameterName -ParameterName $removedKey))) {
                     $actions.Add([PSCustomObject]@{ Kind = 'RemovePath'; Offset = $inv.Extent.StartOffset; Node = $inv; RemovedKey = $removedKey })
                 }
             }
@@ -416,19 +426,20 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             )
             $rhs = Get-SplatRhsDescriptor -RightAst $Assign.Right
             $selfMerged = Test-AstReferencesSplat -Node $Assign.Right -SplatIdentity $SplatIdentity
-            $isFullReplace = ($Assign.Operator -eq [TokenKind]::Equals) -and $Dominates -and (-not $selfMerged)
-            if ($isFullReplace) {
+            $replaces = $Assign.Operator -eq [TokenKind]::Equals -and -not $selfMerged
+            if ($replaces -and $Dominates) {
                 $State.UnsafeKeys.Clear()
+                $State.NamedPath = $null
                 $State.ConsumesPositionalZero = ($rhs.Kind -eq 'Array')
+            } elseif ($replaces -and -not $rhs.KeyOutcomes.Count) {
+                $State.NamedPath = $null
+                $State.ConsumesPositionalZero = $State.ConsumesPositionalZero -and $rhs.Kind -eq 'Array'
             }
-            if ($rhs.Kind -eq 'Array') {
-                if ($rhs.ArrayUnsafe) {
-                    $null = $State.UnsafeKeys.Add('<array>')
-                } elseif ($Assign.Operator -eq [TokenKind]::Equals -and $Dominates) {
-                    $null = $State.UnsafeKeys.Remove('<array>')
-                }
-                return
+            if ($Dominates -and $rhs.KeyOutcomes.Count) {
+                $State.NamedPath = @($rhs.KeyOutcomes.Keys)[0]
+                $State.ConsumesPositionalZero = $true
             }
+            if ($rhs.ArrayUnsafe) { $null = $State.UnsafeKeys.Add('<array>') }
             foreach ($entry in $rhs.KeyOutcomes.GetEnumerator()) {
                 if ($entry.Value -eq 'Unsafe') {
                     $null = $State.UnsafeKeys.Add($entry.Key)
@@ -467,16 +478,24 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             $dominates = Test-StatementDominatesCommand -StatementNode $Action.Node -CommandNode $DominanceTarget -ScopeAst $DominanceScope
             if ($Action.Kind -eq 'RemovePath') {
                 if ($dominates) { $null = $State.UnsafeKeys.Remove($Action.RemovedKey) }
+                if ($State.NamedPath -eq $Action.RemovedKey) {
+                    $State.NamedPath = $null
+                    $State.ConsumesPositionalZero = $false
+                }
                 return
             }
             $assign = $Action.Node
             if ($assign.Left -is [VariableExpressionAst] -and
-                (Get-CanonicalSplatIdentity -UserPath $assign.Left.VariablePath.UserPath) -eq $SplatIdentity) {
+                (Get-CanonicalSplatIdentity -Variable $assign.Left) -eq $SplatIdentity) {
                 Step-WholeSplatAssignmentState -Assign $assign -SplatIdentity $SplatIdentity -Dominates $dominates -State $State
                 return
             }
             $mut = Get-SplatPathMutationInfo -Assignment $assign -SplatIdentity $SplatIdentity
             if (-not $mut.Matched) { return }
+            if ($dominates) {
+                $State.NamedPath = $mut.Key
+                $State.ConsumesPositionalZero = $true
+            }
             if (-not $mut.IsSafe) {
                 $null = $State.UnsafeKeys.Add($mut.Key)
             } elseif ($mut.IsEquals -and $dominates) {
@@ -582,39 +601,29 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             return @{
                 UnsafeKeys             = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
                 ConsumesPositionalZero = $false
+                NamedPath              = $null
             }
         }
 
         <#
         .SYNOPSIS
-        Tests whether SplatIdentity is declared as a parameter on a FunctionDefinitionAst or ScriptBlockExpressionAst.
+        Combines splat state across possible calls.
         .DESCRIPTION
-        Prevents caller-scope dynamic variable inheritance when the function or scriptblock declares its own parameter with the same identity.
-        .PARAMETER ScopeAst
-        Enclosing FunctionDefinitionAst or ScriptBlockExpressionAst.
-        .PARAMETER SplatIdentity
-        Canonical scope-preserving splat identifier.
+        Any unsafe source counts, but every call must supply the path to exempt a later positional argument.
+        .PARAMETER State
+        Accumulated state of the earlier calls.
+        .PARAMETER Other
+        State at another call site or on the next loop iteration.
         #>
-        function Test-ScopeDeclaresParameter {
+        function Merge-SplatState {
             [CmdletBinding()]
-            [OutputType([bool])]
             param (
-                [Parameter(Mandatory)][Ast]$ScopeAst,
-                [Parameter(Mandatory)][string]$SplatIdentity
+                [Parameter(Mandatory)][hashtable]$State,
+                [Parameter(Mandatory)][hashtable]$Other
             )
-            $allParams = @()
-            if ($ScopeAst -is [FunctionDefinitionAst]) {
-                $allParams += @($ScopeAst.Parameters)
-                if ($null -ne $ScopeAst.Body.ParamBlock) { $allParams += @($ScopeAst.Body.ParamBlock.Parameters) }
-            } elseif ($ScopeAst -is [ScriptBlockExpressionAst] -and $null -ne $ScopeAst.ScriptBlock.ParamBlock) {
-                $allParams += @($ScopeAst.ScriptBlock.ParamBlock.Parameters)
-            }
-            foreach ($p in $allParams) {
-                if ($null -ne $p -and (Get-CanonicalSplatIdentity -UserPath $p.Name.VariablePath.UserPath) -eq $SplatIdentity) {
-                    return $true
-                }
-            }
-            return $false
+            $State.UnsafeKeys.UnionWith($Other.UnsafeKeys)
+            $State.ConsumesPositionalZero = $State.ConsumesPositionalZero -and $Other.ConsumesPositionalZero
+            if ($State.NamedPath -ne $Other.NamedPath) { $State.NamedPath = $null }
         }
 
         <#
@@ -644,6 +653,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             if ($ScopeAst -eq $RootAst) { return $combined }
             if (Test-ScopeDeclaresParameter -ScopeAst $ScopeAst -SplatIdentity $SplatIdentity) { return $combined }
             if ($VisitedScopes.Contains($ScopeAst.Extent.StartOffset)) { return $combined }
+            $VisitedScopes = [System.Collections.Generic.HashSet[int]]::new($VisitedScopes)
             $null = $VisitedScopes.Add($ScopeAst.Extent.StartOffset)
             $parentScope = Get-EnclosingExecutionScope -Node $ScopeAst -RootAst $RootAst
             if ($ScopeAst -is [ScriptBlockExpressionAst]) {
@@ -655,9 +665,15 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
                 param($n)
                 $n -is [CommandAst] -and $n.GetCommandName() -eq $fnName
             }, $true) | Where-Object -FilterScript { -not (Test-NodeInsideDeferredBody -Node $_ -ScopeAst $parentScope) })
+            $first = $true
             foreach ($site in $callSites) {
                 $siteState = Get-SplatStateAtCommand -SplatIdentity $SplatIdentity -CommandNode $site -ScopeAst $parentScope -RootAst $RootAst -VisitedScopes $VisitedScopes
-                foreach ($k in $siteState.UnsafeKeys) { $null = $combined.UnsafeKeys.Add($k) }
+                if ($first) {
+                    $combined = $siteState
+                    $first = $false
+                } else {
+                    Merge-SplatState -State $combined -Other $siteState
+                }
             }
             return $combined
         }
@@ -722,22 +738,25 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             $carried = Get-EmptySplatState
             foreach ($k in $InitialState.UnsafeKeys) { $null = $carried.UnsafeKeys.Add($k) }
             $carried.ConsumesPositionalZero = $InitialState.ConsumesPositionalZero
+            $carried.NamedPath = $InitialState.NamedPath
             $loopEnd = if ($null -ne $LoopAst.Body) { $LoopAst.Body } else { $LoopAst }
             $loopActions = @($Actions | Where-Object -FilterScript {
                 (Test-AstDescendantOf -CandidateNode $_.Node -AncestorNode $LoopAst) -and
                 (Test-NodeInLoopRepeatingRegion -Node $_.Node -Loop $LoopAst)
             })
-            $postActions = @($loopActions | Where-Object -FilterScript { $_.Offset -ge $CommandNode.Extent.StartOffset })
-            Step-LoopActionBatch -Actions $postActions -SplatIdentity $SplatIdentity -DominanceTarget $loopEnd -LoopAst $LoopAst -State $carried
-            $hasForIter = ($LoopAst -is [ForStatementAst]) -and ($null -ne $LoopAst.Iterator) -and
-                ($null -ne $LoopAst.Body) -and (Test-AstDescendantOf -CandidateNode $CommandNode -AncestorNode $LoopAst.Body)
+            $hasForIter = $LoopAst -is [ForStatementAst] -and $null -ne $LoopAst.Iterator -and
+                -not (Test-AstDescendantOf -CandidateNode $CommandNode -AncestorNode $LoopAst.Iterator)
             if ($hasForIter) {
                 $iterActions = @($loopActions | Where-Object -FilterScript { Test-AstDescendantOf -CandidateNode $_.Node -AncestorNode $LoopAst.Iterator })
+                $loopActions = @($loopActions | Where-Object -FilterScript { $_ -notin $iterActions })
+            }
+            $postActions = @($loopActions | Where-Object -FilterScript { $_.Offset -ge $CommandNode.Extent.StartOffset })
+            Step-LoopActionBatch -Actions $postActions -SplatIdentity $SplatIdentity -DominanceTarget $loopEnd -LoopAst $LoopAst -State $carried
+            if ($hasForIter) {
                 Step-LoopActionBatch -Actions $iterActions -SplatIdentity $SplatIdentity -DominanceTarget $LoopAst.Iterator -LoopAst $LoopAst -State $carried
             }
             $preActions = @($loopActions | Where-Object -FilterScript {
-                $_.Offset -lt $CommandNode.Extent.StartOffset -and
-                (-not $hasForIter -or -not (Test-AstDescendantOf -CandidateNode $_.Node -AncestorNode $LoopAst.Iterator))
+                $_.Offset -lt $CommandNode.Extent.StartOffset
             })
             Step-LoopActionBatch -Actions $preActions -SplatIdentity $SplatIdentity -DominanceTarget $CommandNode -LoopAst $LoopAst -State $carried
             return $carried
@@ -770,7 +789,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
                 [Parameter()][AllowEmptyCollection()][System.Collections.Generic.HashSet[int]]$VisitedScopes = ([System.Collections.Generic.HashSet[int]]::new())
             )
             $state = Get-InheritedSplatState -SplatIdentity $SplatIdentity -ScopeAst $ScopeAst -RootAst $RootAst -VisitedScopes $VisitedScopes
-            $actions = @(Get-SplatScopeAction -ScopeAst $ScopeAst -SplatIdentity $SplatIdentity)
+            $actions = @(Get-SplatScopeAction -ScopeAst $ScopeAst -SplatIdentity $SplatIdentity -ForChild:($VisitedScopes.Count -gt 0))
             $loops = @(Get-EnclosingRepeatingLoop -Node $CommandNode -ScopeAst $ScopeAst)
             foreach ($act in $actions) {
                 if ($act.Offset -ge $CommandNode.Extent.StartOffset) { break }
@@ -780,7 +799,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             if ($state.UnsafeKeys.Count -gt 0 -or $loops.Count -eq 0) { return $state }
             foreach ($lp in $loops) {
                 $carried = Invoke-LoopCarriedSplatPass -Actions $actions -SplatIdentity $SplatIdentity -CommandNode $CommandNode -LoopAst $lp -InitialState $state
-                foreach ($k in $carried.UnsafeKeys) { $null = $state.UnsafeKeys.Add($k) }
+                Merge-SplatState -State $state -Other $carried
             }
             return $state
         }
@@ -890,7 +909,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
                 if ($el -is [VariableExpressionAst] -and $el.Splatted) {
                     $binding = [PSCustomObject]@{
                         Kind        = 'Splat'
-                        Identity    = (Get-CanonicalSplatIdentity -UserPath $el.VariablePath.UserPath)
+                        Identity    = (Get-CanonicalSplatIdentity -Variable $el)
                         DisplayName = $el.VariablePath.UserPath
                         Node        = $el
                     }
@@ -986,6 +1005,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
                     $results.Add("${Path}:$($Command.Extent.StartLineNumber) [M2] $($Command.GetCommandName()) splats @$($splat.DisplayName) with a dynamic Path entry; use LiteralPath.")
                 }
             }
+            if (@($splatStates.Values | Where-Object -Property NamedPath).Count) { return $results.ToArray() }
             $posViolation = Get-PositionalPathViolation -Command $Command -OrderedPositionalItems $info.OrderedPositionalItems -SplatStates $splatStates -Path $Path
             if ($null -ne $posViolation) { $results.Add($posViolation) }
             return $results.ToArray()
@@ -1032,7 +1052,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
 
     Context -Name 'Codebase Compliance' -Fixture {
         It -Name 'Uses -LiteralPath for dynamic filesystem paths across tracked BridgeWatcher, run.ps1, and scripts files' -Test {
-            $tracked = @(Get-StrictTrackedGitPath -RepositoryRoot $script:RepoRoot | Where-Object -FilterScript {
+            $tracked = @(Get-TrackedPowerShellPath -RepositoryRoot $script:RepoRoot | Where-Object -FilterScript {
                 $_ -match '^(BridgeWatcher/|scripts/|run\.ps1$)' -and $_ -match '\.(ps1|psm1)$'
             })
             $tracked.Count | Should -BeGreaterThan -ExpectedValue 0
@@ -1052,6 +1072,36 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
     }
 
     Context -Name 'Rule Checker Adversarial Verification' -Fixture {
+        It -Name 'Resolves the path binding for <Case>' -ForEach @(
+            @{ Case = 'data file import'; Code = 'Import-PowerShellDataFile -Path $configPath'; Count = 1 }
+            @{ Case = 'literal data file'; Code = 'Import-PowerShellDataFile -LiteralPath $configPath'; Count = 0 }
+            @{ Case = 'right merge operand'; Code = '$s = @{ Raw = $true } + @{ Path = $file }; Get-Content @s'; Count = 1 }
+            @{ Case = 'explicit literal alias'; Code = '$h = @{ PSPath = $file }; Copy-Item @h $dest'; Count = 0 }
+            @{ Case = 'unbound after replacement'; Code = '$h = @{ LiteralPath = $file }; if ($other) { $h = @{ Force = $true } }; Copy-Item @h $dest'; Count = 1 }
+            @{ Case = 'optional extra key'; Code = '$h = @{ LiteralPath = $file }; if ($force) { $h.Force = $true }; Copy-Item @h $dest'; Count = 0 }
+            @{ Case = 'no named source'; Code = '$h = @{ Raw = $true }; Get-Content @h $file'; Count = 1 }
+            @{ Case = 'second caller'; Code = '$s = @{ Path = $file }; function Outer { function Inner { Get-Content @s }; if ($ok) { $s = @{ LiteralPath = $file }; Inner } else { Inner } }; Outer'; Count = 1 }
+            @{ Case = 'inherited array'; Code = '$a = @("safe.txt"); function F { Copy-Item @a $dest }; F'; Count = 0 }
+            @{ Case = 'mixed callers'; Code = 'function F { Copy-Item @a $dest }; $a = @("safe.txt"); F; $a = @{ Force = $true }; F'; Count = 1 }
+            @{ Case = 'iterator after body'; Code = '$s = @{ Path = "safe.txt" }; for ($i = 0; $i -lt 2 -and (Test-Path @s); $s.Path = $file) { $s.Path = "safe.txt"; $i++ }'; Count = 1 }
+            @{ Case = 'iterator resets path'; Code = '$s = @{ Path = "safe.txt" }; for ($i = 0; $i -lt 2 -and (Test-Path @s); $s.Path = "safe.txt") { $s.Path = $file; $i++ }'; Count = 0 }
+            @{ Case = 'loop changes shape'; Code = '$a = @("safe.txt"); foreach ($i in 1,2) { Copy-Item @a $file; $a = @{ Force = $true } }'; Count = 1 }
+            @{ Case = 'named source'; Code = '$h = @{ LiteralPath = $file }; Copy-Item @h $dest'; Count = 0 }
+            @{ Case = 'named source after destination'; Code = '$h = @{ Path = "safe" }; Copy-Item $dest @h'; Count = 0 }
+            @{ Case = 'source mutation'; Code = '$h = @{}; $h.LiteralPath = $file; Copy-Item @h $dest'; Count = 0 }
+            @{ Case = 'source removed'; Code = '$h = @{ LiteralPath = $file }; $h.Remove("LiteralPath"); Copy-Item @h $file'; Count = 1 }
+            @{ Case = 'script binding'; Code = '$script:s = @{ Path = $file }; Get-Content @s'; Count = 1 }
+            @{ Case = 'private local'; Code = 'function F { $private:s = @{ Path = $file }; Get-Content @s }; F'; Count = 1 }
+            @{ Case = 'private in caller'; Code = '$private:s = @{ Path = $file }; function F { Get-Content @s }; F'; Count = 0 }
+            @{ Case = 'skipped pipeline removal'; Code = '$s = @{ Path = $file }; Write-Output ok || ($s.Remove("Path")); Get-Content @s'; Count = 1 }
+            @{ Case = 'dot source exits'; Code = '$s = @{ Path = $file }; . { return; $s = @{ Path = "safe" } }; Get-Content @s'; Count = 1 }
+            @{ Case = 'dot source replaces'; Code = '$s = @{ Path = $file }; . { $s = @{ Path = "safe" } }; Get-Content @s'; Count = 0 }
+        ) -Test {
+            $issues = @(Get-LiteralPathViolation -Source $Code -Path 'Fixture.ps1')
+            $issues.Count | Should -Be -ExpectedValue $Count
+            if ($Count) { $issues[0] | Should -Match -RegularExpression '\[M2\]' }
+        }
+
         It -Name 'Flags Rename-Item, module-qualified cmdlets, abbreviated switches and -Pa, -OlderThan with dynamic path, array splats, nested value tables, inherited splats, loop-carried writes, and conditional Remove' -Test {
             @(Get-LiteralPathViolation -Source "Rename-Item -Path `$file -NewName 'renamed.txt'" -Path 'Fixture.ps1') | Should -Match -RegularExpression '\[M2\]'
             @(Get-LiteralPathViolation -Source 'Microsoft.PowerShell.Management\Get-Content -Path $file -Raw' -Path 'Fixture.ps1') | Should -Match -RegularExpression '\[M2\]'
@@ -1172,7 +1222,9 @@ foreach ($x in 1, 2) {
 '@
             @(Get-LiteralPathViolation -Source $innerLoopUnreset -Path 'Fixture.ps1') | Should -Match -RegularExpression '\[M2\]'
 
-            { ConvertFrom-NulDelimitedUtf8Byte -RawBytes ([byte[]]@(0x61, 0xFF, 0x2E, 0x70, 0x73, 0x31, 0x00)) } | Should -Throw
+            {
+                & $script:StyleModule { ConvertFrom-NulDelimitedUtf8Byte -RawBytes ([byte[]]@(0x61, 0xFF, 0x2E, 0x70, 0x73, 0x31, 0x00)) }
+            } | Should -Throw -ErrorId '*DecoderFallbackException*'
         }
 
         It -Name 'Allows native non-alias ls, -OlderThan with constant path, safe and ordered array splats, unconditional Remove(Path), foreach enumerables, loop resets, inherited safe mutations, and -LiteralPath' -Test {

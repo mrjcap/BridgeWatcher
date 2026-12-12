@@ -1147,7 +1147,7 @@ function Invoke-LocalShardWorker {
     Import-Module -Name (Join-Path -Path $Root -ChildPath 'BridgeWatcher/BridgeWatcher.psd1') -Force
 
     $configPath = Join-Path -Path $Root -ChildPath 'Tests/PesterConfiguration.psd1'
-    $configData = Import-PowerShellDataFile -Path $configPath
+    $configData = Import-PowerShellDataFile -LiteralPath $configPath
 
     $configData.Run.Path = @($AssignedFiles)
     $configData.Run.PassThru = $true

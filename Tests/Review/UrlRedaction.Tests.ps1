@@ -136,12 +136,41 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
                 [Parameter(Mandatory)][string]$SplatIdentity
             )
             if ($LeftAst -is [MemberExpressionAst] -and $LeftAst.Expression -is [VariableExpressionAst]) {
-                return ((Get-CanonicalSplatIdentity -UserPath $LeftAst.Expression.VariablePath.UserPath) -eq $SplatIdentity)
+                return ((Get-CanonicalSplatIdentity -Variable $LeftAst.Expression) -eq $SplatIdentity)
             }
             if ($LeftAst -is [IndexExpressionAst] -and $LeftAst.Target -is [VariableExpressionAst]) {
-                return ((Get-CanonicalSplatIdentity -UserPath $LeftAst.Target.VariablePath.UserPath) -eq $SplatIdentity)
+                return ((Get-CanonicalSplatIdentity -Variable $LeftAst.Target) -eq $SplatIdentity)
             }
             return $false
+        }
+
+        <#
+        .SYNOPSIS
+        Checks whether a directly invoked block reads a raw splat from its caller.
+        .DESCRIPTION
+        Follows only immediate call-operator blocks. Parameters shadow the caller's binding.
+        .PARAMETER SplatIdentity
+        Name of the splat at the sink.
+        .PARAMETER ScopeAst
+        Scope containing the sink.
+        .PARAMETER RootAst
+        Root script containing the invocation.
+        #>
+        function Test-InheritedRawUrlSplat {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param (
+                [Parameter(Mandatory)][string]$SplatIdentity,
+                [Parameter(Mandatory)][Ast]$ScopeAst,
+                [Parameter(Mandatory)][Ast]$RootAst
+            )
+            if ($ScopeAst -isnot [ScriptBlockExpressionAst] -or $ScopeAst.Parent -isnot [CommandAst] -or
+                $ScopeAst.Parent.InvocationOperator -ne [TokenKind]::Ampersand -or $ScopeAst.Parent.CommandElements[0] -ne $ScopeAst) {
+                return $false
+            }
+            if (Test-ScopeDeclaresParameter -ScopeAst $ScopeAst -SplatIdentity $SplatIdentity) { return $false }
+            $parent = Get-EnclosingExecutionScope -Node $ScopeAst -RootAst $RootAst
+            return (Test-SplatCarriesUnsanitizedUrl -SplatIdentity $SplatIdentity -CommandNode $ScopeAst -ScopeAst $parent -RootAst $RootAst -ForChild)
         }
 
         <#
@@ -155,6 +184,10 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
         Sink CommandAst being inspected.
         .PARAMETER ScopeAst
         Enclosing function, scriptblock, or script AST.
+        .PARAMETER RootAst
+        Root script used to resolve parent execution scopes.
+        .PARAMETER ForChild
+        Exclude private caller assignments when seeding a child scope.
         #>
         function Test-SplatCarriesUnsanitizedUrl {
             [CmdletBinding()]
@@ -162,17 +195,19 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
             param (
                 [Parameter(Mandatory)][string]$SplatIdentity,
                 [Parameter(Mandatory)][Ast]$CommandNode,
-                [Parameter(Mandatory)][Ast]$ScopeAst
+                [Parameter(Mandatory)][Ast]$ScopeAst,
+                [Parameter(Mandatory)][Ast]$RootAst,
+                [switch]$ForChild
             )
-            $assigns = @(Get-LocalScopeAssignment -ScopeAst $ScopeAst)
-            $carriesRaw = $false
+            $assigns = @(Get-LocalScopeAssignment -ScopeAst $ScopeAst -ForChild:$ForChild)
+            $carriesRaw = Test-InheritedRawUrlSplat -SplatIdentity $SplatIdentity -ScopeAst $ScopeAst -RootAst $RootAst
             foreach ($a in $assigns) {
                 if ($a.Extent.StartOffset -ge $CommandNode.Extent.StartOffset) { break }
                 $dominates = Test-StatementDominatesCommand -StatementNode $a -CommandNode $CommandNode -ScopeAst $ScopeAst
-                if ($a.Left -is [VariableExpressionAst] -and (Get-CanonicalSplatIdentity -UserPath $a.Left.VariablePath.UserPath) -eq $SplatIdentity) {
+                if ($a.Left -is [VariableExpressionAst] -and (Get-CanonicalSplatIdentity -Variable $a.Left) -eq $SplatIdentity) {
                     $rhsRaw = Test-AstContainsUnsanitizedRawUrl -Node $a.Right
                     $selfMerged = @($a.Right.FindAll({ param($n) $n -is [VariableExpressionAst] }, $true) |
-                        Where-Object -FilterScript { (Get-CanonicalSplatIdentity -UserPath $_.VariablePath.UserPath) -eq $SplatIdentity }).Count -gt 0
+                        Where-Object -FilterScript { (Get-CanonicalSplatIdentity -Variable $_) -eq $SplatIdentity }).Count -gt 0
                     if ($rhsRaw) {
                         $carriesRaw = $true
                     } elseif ($a.Operator -eq [TokenKind]::Equals -and $dominates -and -not $selfMerged) {
@@ -208,8 +243,8 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
             $scope = Get-EnclosingExecutionScope -Node $Command -RootAst $RootAst
             foreach ($el in $Command.CommandElements) {
                 if ($el -is [VariableExpressionAst] -and $el.Splatted) {
-                    $identity = Get-CanonicalSplatIdentity -UserPath $el.VariablePath.UserPath
-                    if (Test-SplatCarriesUnsanitizedUrl -SplatIdentity $identity -CommandNode $Command -ScopeAst $scope) {
+                    $identity = Get-CanonicalSplatIdentity -Variable $el
+                    if (Test-SplatCarriesUnsanitizedUrl -SplatIdentity $identity -CommandNode $Command -ScopeAst $scope -RootAst $RootAst) {
                         return $true
                     }
                 }
@@ -367,6 +402,35 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
     }
 
     Context -Name 'Rule Checker Adversarial Verification' -Fixture {
+        It -Name 'Keeps tabbed and bracketed script names in the Git inventory' -Test {
+            $repo = Join-Path -Path $TestDrive -ChildPath 'inventory'
+            git init --quiet $repo
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+            $blob = 'fixture' | git -C $repo hash-object -w --stdin
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+            $name = "BridgeWatcher/Private/a`tb[1].ps1"
+            git -C $repo -c core.protectNTFS=false update-index --add --cacheinfo "100644,$blob,$name"
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+            $paths = @(Get-TrackedPowerShellPath -RepositoryRoot $repo)
+            $paths.Count | Should -Be -ExpectedValue 1
+            $paths[0] | Should -BeExactly -ExpectedValue $name
+        }
+
+        It -Name 'Resolves diagnostic splats for <Case>' -ForEach @(
+            @{ Case = 'script binding'; Code = '$script:s = @{ Message = $ImageSrc }; Write-Warning @s'; Count = 1 }
+            @{ Case = 'private local'; Code = 'function F { $private:s = @{ Message = $ImageSrc }; Write-Warning @s }; F'; Count = 1 }
+            @{ Case = 'child inherits'; Code = '$s = @{ Message = $ImageSrc }; & { Write-Warning @s }'; Count = 1 }
+            @{ Case = 'local replacement'; Code = '$s = @{ Message = $ImageSrc }; & { $s = @{ Message = "ok" }; Write-Warning @s }'; Count = 0 }
+            @{ Case = 'private parent'; Code = '$private:s = @{ Message = $ImageSrc }; & { Write-Warning @s }'; Count = 0 }
+            @{ Case = 'child parameter'; Code = '$s = @{ Message = $ImageSrc }; & { param($s) Write-Warning @s } @{ Message = "ok" }'; Count = 0 }
+            @{ Case = 'dot source exits'; Code = '$s = @{ Message = $ImageSrc }; . { return; $s = @{ Message = "ok" } }; Write-Warning @s'; Count = 1 }
+            @{ Case = 'dot source replaces'; Code = '$s = @{ Message = $ImageSrc }; . { $s = @{ Message = "ok" } }; Write-Warning @s'; Count = 0 }
+        ) -Test {
+            $issues = @(Get-UrlRedactionViolation -Source $Code -Path 'BridgeWatcher/Private/Sample.ps1')
+            $issues.Count | Should -Be -ExpectedValue $Count
+            if ($Count) { $issues[0] | Should -Match -RegularExpression '\[M4b\]' }
+        }
+
         It -Name 'Flags inline regexes, scoped and raw logs, splat mutations, deferred scriptblocks, try-body clears, opposite-branch clears, ErrorRecord constructors, sibling raw URLs, and sanitizer-name spoofing' -Test {
             $inlineRegex = '$clean = $raw -replace "^https?://[^/@]+@", "https://"'
             @(Get-UrlRedactionViolation -Source $inlineRegex -Path 'BridgeWatcher/Private/Sample.ps1') | Should -Match -RegularExpression '\[M4a\]'

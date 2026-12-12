@@ -20,20 +20,55 @@ function Get-UnqualifiedVariableName {
 
 <#
 .SYNOPSIS
-Normalizes a splat variable user path while preserving global:, script:, and private: scope identity.
+Resolves a variable's splat identity in its execution scope.
 .DESCRIPTION
-Strips only the local: qualifier (which aliases an unqualified local variable) and lowercases the identifier so local $s never collides with $global:s or $script:s.
-.PARAMETER UserPath
-VariablePath.UserPath string from a VariableExpressionAst.
+Private and local writes bind here. Script writes bind here only at the root of the script.
+.PARAMETER Variable
+Variable read or written by the inspected command or assignment.
 #>
 function Get-CanonicalSplatIdentity {
     [CmdletBinding()]
     [OutputType([string])]
     param (
-        [Parameter()][AllowNull()][string]$UserPath
+        [Parameter(Mandatory)][VariableExpressionAst]$Variable
     )
-    if ([string]::IsNullOrWhiteSpace($UserPath)) { return '' }
-    return (($UserPath -replace '^local:', '').ToLowerInvariant())
+    $name = $Variable.VariablePath.UserPath.ToLowerInvariant()
+    if ($Variable.VariablePath.IsScript -and $null -eq (Get-EnclosingExecutionScope -Node $Variable)) {
+        return ($name -replace '^script:', '')
+    }
+    return ($name -replace '^(local|private):', '')
+}
+
+<#
+.SYNOPSIS
+Tests whether SplatIdentity is declared as a parameter on a FunctionDefinitionAst or ScriptBlockExpressionAst.
+.DESCRIPTION
+Prevents caller-scope dynamic variable inheritance when the function or scriptblock declares its own parameter with the same identity.
+.PARAMETER ScopeAst
+Enclosing FunctionDefinitionAst or ScriptBlockExpressionAst.
+.PARAMETER SplatIdentity
+Canonical scope-preserving splat identifier.
+#>
+function Test-ScopeDeclaresParameter {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][Ast]$ScopeAst,
+        [Parameter(Mandatory)][string]$SplatIdentity
+    )
+    $allParams = @()
+    if ($ScopeAst -is [FunctionDefinitionAst]) {
+        $allParams += @($ScopeAst.Parameters)
+        if ($null -ne $ScopeAst.Body.ParamBlock) { $allParams += @($ScopeAst.Body.ParamBlock.Parameters) }
+    } elseif ($ScopeAst -is [ScriptBlockExpressionAst] -and $null -ne $ScopeAst.ScriptBlock.ParamBlock) {
+        $allParams += @($ScopeAst.ScriptBlock.ParamBlock.Parameters)
+    }
+    foreach ($p in $allParams) {
+        if ($null -ne $p -and (Get-CanonicalSplatIdentity -Variable $p.Name) -eq $SplatIdentity) {
+            return $true
+        }
+    }
+    return $false
 }
 
 <#
@@ -60,7 +95,31 @@ function Test-IsDotSourcedScriptBlock {
 
 <#
 .SYNOPSIS
-Tests whether a node sits inside a nested FunctionDefinitionAst or non-dot-sourced ScriptBlockExpressionAst below ScopeAst.
+Tests whether an unconditional exit precedes a node in a dot-sourced block.
+.DESCRIPTION
+Checks direct statements only. Returns inside deferred bodies and conditional branches do not end the block unconditionally.
+.PARAMETER Block
+Immediately executed scriptblock.
+.PARAMETER Node
+Candidate write or call.
+#>
+function Test-DotBlockExitBeforeNode {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][ScriptBlockExpressionAst]$Block,
+        [Parameter(Mandatory)][Ast]$Node
+    )
+    foreach ($statement in $Block.ScriptBlock.EndBlock.Statements) {
+        if ($statement.Extent.EndOffset -gt $Node.Extent.StartOffset) { break }
+        if ($statement -is [ReturnStatementAst] -or $statement -is [ThrowStatementAst]) { return $true }
+    }
+    return $false
+}
+
+<#
+.SYNOPSIS
+Tests whether a node is deferred or unreachable after a dot-sourced block exits.
 .DESCRIPTION
 Walks Parent pointers from Node up to ScopeAst, excluding nested functions and deferred scriptblocks while allowing immediately dot-sourced scriptblocks (. { ... }).
 .PARAMETER Node
@@ -78,8 +137,9 @@ function Test-NodeInsideDeferredBody {
     $cursor = $Node.Parent
     while ($null -ne $cursor -and $cursor -ne $ScopeAst) {
         if ($cursor -is [FunctionDefinitionAst]) { return $true }
-        if ($cursor -is [ScriptBlockExpressionAst] -and -not (Test-IsDotSourcedScriptBlock -ScriptBlockExpr $cursor)) {
-            return $true
+        if ($cursor -is [ScriptBlockExpressionAst]) {
+            if (-not (Test-IsDotSourcedScriptBlock -ScriptBlockExpr $cursor)) { return $true }
+            if (Test-DotBlockExitBeforeNode -Block $cursor -Node $Node) { return $true }
         }
         $cursor = $cursor.Parent
     }
@@ -94,14 +154,14 @@ Ensures commands inside scriptblocks such as & { $s = ...; Write-Warning @s } or
 .PARAMETER Node
 AST node to resolve scope for.
 .PARAMETER RootAst
-Root script AST fallback.
+Optional root script AST fallback. Without it, top-level nodes return null.
 #>
 function Get-EnclosingExecutionScope {
     [CmdletBinding()]
     [OutputType([System.Management.Automation.Language.Ast])]
     param (
         [Parameter(Mandatory)][Ast]$Node,
-        [Parameter(Mandatory)][Ast]$RootAst
+        [Parameter()][Ast]$RootAst
     )
     $cursor = $Node.Parent
     while ($null -ne $cursor -and $cursor -ne $RootAst) {
@@ -121,17 +181,21 @@ Returns assignments directly inside ScopeAst, excluding nested FunctionDefinitio
 Includes top-level and immediately dot-sourced (. { ... }) assignments within ScopeAst while excluding unrelated nested functions and deferred scriptblocks.
 .PARAMETER ScopeAst
 The enclosing function, scriptblock, or root AST.
+.PARAMETER ForChild
+Exclude private bindings when the reader runs in a child scope.
 #>
 function Get-LocalScopeAssignment {
     [CmdletBinding()]
     [OutputType([AssignmentStatementAst[]])]
     param (
-        [Parameter(Mandatory)][Ast]$ScopeAst
+        [Parameter(Mandatory)][Ast]$ScopeAst,
+        [switch]$ForChild
     )
     $all = @($ScopeAst.FindAll({ param($n) $n -is [AssignmentStatementAst] }, $true) |
         Sort-Object -Property { $_.Extent.StartOffset })
     $local = [System.Collections.Generic.List[AssignmentStatementAst]]::new()
     foreach ($assign in $all) {
+        if ($ForChild -and $assign.Left -is [VariableExpressionAst] -and $assign.Left.VariablePath.IsPrivate) { continue }
         if (-not (Test-NodeInsideDeferredBody -Node $assign -ScopeAst $ScopeAst)) {
             $local.Add($assign)
         }
@@ -189,8 +253,8 @@ function Test-ExpressionAncestorPreventsDominance {
             -not (Test-AstDescendantOf -CandidateNode $CommandNode -AncestorNode $Ancestor.Right))
     }
     if ($Ancestor -is [PipelineChainAst]) {
-        return ((Test-AstDescendantOf -CandidateNode $StatementNode -AncestorNode $Ancestor.RhsPipelineChain) -and
-            -not (Test-AstDescendantOf -CandidateNode $CommandNode -AncestorNode $Ancestor.RhsPipelineChain))
+        return ((Test-AstDescendantOf -CandidateNode $StatementNode -AncestorNode $Ancestor.RhsPipeline) -and
+            -not (Test-AstDescendantOf -CandidateNode $CommandNode -AncestorNode $Ancestor.RhsPipeline))
     }
     if ($Ancestor -is [TernaryExpressionAst]) {
         foreach ($branch in @($Ancestor.IfTrue, $Ancestor.IfFalse)) {
@@ -269,57 +333,4 @@ function Test-StatementDominatesCommand {
     return $true
 }
 
-<#
-.SYNOPSIS
-Decodes NUL-delimited UTF-8 byte output strictly, throwing on invalid UTF-8 byte sequences.
-.DESCRIPTION
-Uses UTF8Encoding(false, true) so non-UTF8 filenames trigger a DecoderFallbackException instead of silently substituting replacement characters.
-.PARAMETER RawBytes
-Raw stdout bytes produced by git ls-files -z.
-#>
-function ConvertFrom-NulDelimitedUtf8Byte {
-    [CmdletBinding()]
-    [OutputType([string[]])]
-    param (
-        [Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$RawBytes
-    )
-    if ($RawBytes.Length -eq 0) { return [string[]]@() }
-    $strictUtf8 = [System.Text.UTF8Encoding]::new($false, $true)
-    $decoded = $strictUtf8.GetString($RawBytes)
-    return [string[]]@($decoded.Split([char]0, [System.StringSplitOptions]::RemoveEmptyEntries))
-}
-
-<#
-.SYNOPSIS
-Lists exact tracked Git paths using NUL-delimited strict UTF-8 output without C-quoting.
-.DESCRIPTION
-Invokes git ls-files -z --cached via ProcessStartInfo, reads raw stdout bytes, and decodes strictly as UTF-8 so invalid filename encodings fail closed and leading U+FEFF bytes are preserved.
-.PARAMETER RepositoryRoot
-Absolute repository root path.
-#>
-function Get-StrictTrackedGitPath {
-    [CmdletBinding()]
-    [OutputType([string[]])]
-    param (
-        [Parameter(Mandatory)][string]$RepositoryRoot
-    )
-    $start = [System.Diagnostics.ProcessStartInfo]::new('git')
-    $start.WorkingDirectory = $RepositoryRoot
-    $start.UseShellExecute = $false
-    $start.RedirectStandardOutput = $true
-    foreach ($arg in 'ls-files', '-z', '--cached') { $start.ArgumentList.Add($arg) }
-    $proc = [System.Diagnostics.Process]::Start($start)
-    $ms = [System.IO.MemoryStream]::new()
-    try {
-        $proc.StandardOutput.BaseStream.CopyTo($ms)
-        $proc.WaitForExit()
-        if ($proc.ExitCode -ne 0) { throw 'git ls-files -z failed.' }
-        $bytes = $ms.ToArray()
-    } finally {
-        $ms.Dispose()
-        $proc.Dispose()
-    }
-    return [string[]]@(ConvertFrom-NulDelimitedUtf8Byte -RawBytes $bytes)
-}
-
-Export-ModuleMember -Function Get-UnqualifiedVariableName, Get-CanonicalSplatIdentity, Test-IsDotSourcedScriptBlock, Test-NodeInsideDeferredBody, Get-EnclosingExecutionScope, Get-LocalScopeAssignment, Test-AstDescendantOf, Test-StatementDominatesCommand, ConvertFrom-NulDelimitedUtf8Byte, Get-StrictTrackedGitPath
+Export-ModuleMember -Function Test-ScopeDeclaresParameter, Get-UnqualifiedVariableName, Get-CanonicalSplatIdentity, Test-IsDotSourcedScriptBlock, Test-NodeInsideDeferredBody, Get-EnclosingExecutionScope, Get-LocalScopeAssignment, Test-AstDescendantOf, Test-StatementDominatesCommand
