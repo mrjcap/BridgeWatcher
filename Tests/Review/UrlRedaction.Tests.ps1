@@ -411,12 +411,12 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
     Context -Name 'Rule Checker Adversarial Verification' -Fixture {
         It -Name 'Keeps tabbed and bracketed script names in the Git inventory' -Test {
             $repo = Join-Path -Path $TestDrive -ChildPath 'inventory'
-            git init --quiet $repo
+            git init --quiet "$repo"
             $LASTEXITCODE | Should -Be -ExpectedValue 0
-            $blob = 'fixture' | git -C $repo hash-object -w --stdin
+            $blob = 'fixture' | git -C "$repo" hash-object -w --stdin
             $LASTEXITCODE | Should -Be -ExpectedValue 0
             $name = "BridgeWatcher/Private/a`tb[1].ps1"
-            git -C $repo -c core.protectNTFS=false update-index --add --cacheinfo "100644,$blob,$name"
+            git -C "$repo" -c core.protectNTFS=false update-index --add --cacheinfo "100644,$blob,$name"
             $LASTEXITCODE | Should -Be -ExpectedValue 0
             $paths = @(Get-TrackedPowerShellPath -RepositoryRoot $repo)
             $paths.Count | Should -Be -ExpectedValue 1

@@ -35,7 +35,7 @@ Describe -Name 'Assigned' -Fixture {
             $manifest = Join-Path -Path $outDir -ChildPath 'manifest.json'
             ConvertTo-Json -InputObject @{ Files = @($assigned) } | Set-Content -LiteralPath $manifest
             $runner = Join-Path -Path $script:repoRoot -ChildPath 'scripts/Invoke-TestSuite.ps1'
-            $output = & pwsh -NoProfile -NonInteractive -File $runner -RepositoryRoot $root -WorkerManifestPath $manifest -WorkerOutputDirectory $outDir 2>&1
+            $output = & pwsh -NoProfile -NonInteractive -File "$runner" -RepositoryRoot "$root" -WorkerManifestPath "$manifest" -WorkerOutputDirectory "$outDir" 2>&1
             $LASTEXITCODE | Should -Be -ExpectedValue 0 -Because ($output -join [Environment]::NewLine)
             $summary = Get-Content -LiteralPath "$outDir/summary.json" -Raw | ConvertFrom-Json
             $summary.PassedCount | Should -Be -ExpectedValue 1

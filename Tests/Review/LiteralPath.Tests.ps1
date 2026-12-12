@@ -1083,9 +1083,9 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             $other = if ($IsWindows) { 'scripts/a/b1.ps1' } else { 'scripts/a/b[1].ps1' }
             [IO.File]::WriteAllText([IO.Path]::Combine($repo, $path), 'Get-Content -Path $file; Write-Warning $ImageSrc')
             [IO.File]::WriteAllText([IO.Path]::Combine($repo, $other), 'Write-Output -InputObject "safe"')
-            git init --quiet $repo
+            git init --quiet "$repo"
             $LASTEXITCODE | Should -Be -ExpectedValue 0
-            git -C $repo --literal-pathspecs add -- $path
+            git -C "$repo" --literal-pathspecs add -- "$path"
             $LASTEXITCODE | Should -Be -ExpectedValue 0
             $listed = @(Get-TrackedPowerShellPath -RepositoryRoot $repo)
             $listed.Count | Should -Be -ExpectedValue 1
