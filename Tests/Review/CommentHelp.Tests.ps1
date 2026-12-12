@@ -331,6 +331,49 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
 
         <#
         .SYNOPSIS
+        Merges literal splats into an example's bound arguments.
+        .DESCRIPTION
+        Resolves names, aliases and abbreviations against the exported command.
+        Reports invalid keys and any duplicate parameters not overridden explicitly.
+        .PARAMETER Command
+        Exported function invoked by the example.
+        .PARAMETER Splats
+        Literal argument tables visible at the call.
+        .PARAMETER Arguments
+        Explicit arguments to extend in place with the resolved splat values.
+        #>
+        function Merge-ExampleSplatArgument {
+            [CmdletBinding()]
+            [OutputType([string])]
+            param (
+                [Parameter(Mandatory)][System.Management.Automation.CommandInfo]$Command,
+                [Parameter(Mandatory)][AllowEmptyCollection()][hashtable[]]$Splats,
+                [Parameter(Mandatory)][hashtable]$Arguments
+            )
+            $explicitNames = @($Arguments.Keys)
+            foreach ($table in $Splats) {
+                foreach ($entry in $table.GetEnumerator()) {
+                    try { $name = $Command.ResolveParameter($entry.Key).Name }
+                    catch [System.Management.Automation.ParameterBindingException] {
+                        "$($_.Exception.GetBaseException().ErrorId) for splat key '$($entry.Key)'."
+                        continue
+                    }
+                    catch [System.ArgumentException] {
+                        "InvalidParameterName for splat key '$($entry.Key)'."
+                        continue
+                    }
+                    if ($name -in $explicitNames) { continue }
+                    if ($Arguments.ContainsKey($name)) {
+                        "ParameterAlreadyBound for splatted -$name."
+                        continue
+                    }
+                    $Arguments[$name] = $entry.Value
+                }
+            }
+        }
+
+        <#
+        .SYNOPSIS
         Resolves explicit and splatted arguments of a help example command.
         .DESCRIPTION
         Walks visible scopes up to the call, excluding incomplete and deferred assignments.
@@ -361,7 +404,7 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             foreach ($body in (@($RootAst) + $bodies)) {
                 Add-ExampleInitialization -Body $body -Functions $functions -Bindings $bindings -Before $Call.Extent.StartOffset
             }
-            $result = @{}
+            $splats = [System.Collections.Generic.List[hashtable]]::new()
             $explicit = [System.Collections.Generic.List[CommandElementAst]]::new()
             foreach ($el in $Call.CommandElements) {
                 if ($el -isnot [VariableExpressionAst] -or -not $el.Splatted) {
@@ -369,15 +412,18 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
                     continue
                 }
                 $entries = $bindings[$el.VariablePath.UserPath]
-                foreach ($key in $entries.Keys) { $result[$key] = $entries[$key] }
+                if ($null -ne $entries) { $splats.Add($entries) }
             }
             $command = [CommandAst]::new($Call.Extent, $explicit, $Call.InvocationOperator, $null)
             $pipeline = [PipelineAst]::new($Call.Extent, $command)
             $bound = [StaticParameterBinder]::BindCommand($pipeline.PipelineElements[0], $true)
+            $result = @{}
             foreach ($entry in $bound.BoundParameters.GetEnumerator()) {
                 $result[$entry.Key] = @{ Argument = $entry.Value.Value; Defined = $bindings.Keys }
             }
-            return [pscustomobject]@{ Arguments = $result; BindingExceptions = $bound.BindingExceptions }
+            $metadata = $script:ExampleCommands[$Call.GetCommandName()]
+            $splatErrors = @(Merge-ExampleSplatArgument -Command $metadata -Splats $splats -Arguments $result)
+            return [pscustomobject]@{ Arguments = $result; BindingExceptions = $bound.BindingExceptions; SplatErrors = $splatErrors }
         }
 
         <#
@@ -408,6 +454,9 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             foreach ($failure in $binding.BindingExceptions.GetEnumerator()) {
                 $exception = $failure.Value.BindingException
                 $violations.Add("${FunctionName} [M5b] .EXAMPLE $($exception.ErrorId) for $($failure.Key): $($exception.Message)")
+            }
+            foreach ($failure in $binding.SplatErrors) {
+                $violations.Add("${FunctionName} [M5b] .EXAMPLE $failure")
             }
             $params = $binding.Arguments
             foreach ($name in (Get-MandatoryParameterName -FunctionName $FunctionName -Arguments $params)) {
@@ -591,6 +640,28 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             $issues = @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $example)
             if ($ErrorText) { $issues | Should -Match -RegularExpression "\[M5b\].*$ErrorText" }
             else { $issues | Should -BeNullOrEmpty }
+        }
+
+        It -Name 'Resolves literal update splat keys against exported parameters: <Case>' -ForEach @(
+            @{ Case = 'known'; Keys = 'Configuration = $cfg'; Suffix = ''; Issue = '' }
+            @{ Case = 'unknown'; Keys = 'Configuration = $cfg; JsonLimit = 4'; Suffix = ''; Issue = 'NamedParameterNotFound.*JsonLimit' }
+            @{ Case = 'member name'; Keys = 'Configuration = $cfg; Keys = 4'; Suffix = ''; Issue = 'NamedParameterNotFound.*Keys' }
+            @{ Case = 'empty key'; Keys = 'Configuration = $cfg; "" = 4'; Suffix = ''; Issue = 'InvalidParameterName' }
+            @{ Case = 'override leaves unknown'; Keys = '"JsonLimit" = 4'; Suffix = '-Configuration $cfg'; Issue = 'NamedParameterNotFound.*JsonLimit' }
+            @{ Case = 'ambiguous'; Keys = 'Configuration = $cfg; Po = 1'; Suffix = ''; Issue = 'AmbiguousParameter.*Po' }
+            @{ Case = 'abbreviation and alias'; Keys = 'Config = $cfg; vb = $true; WhatIf = $true'; Suffix = ''; Issue = '' }
+            @{ Case = 'undefined abbreviated'; Keys = 'Config = $missing'; Suffix = ''; Issue = 'undefined variable \$missing to mandatory -Configuration' }
+            @{ Case = 'duplicate key aliases'; Keys = 'Config = $cfg; Configuration = $cfg'; Suffix = ''; Issue = 'ParameterAlreadyBound.*Configuration' }
+            @{ Case = 'two tables'; Keys = 'Configuration = $cfg'; Suffix = '@extra'; Issue = 'ParameterAlreadyBound.*Configuration' }
+            @{ Case = 'explicit override'; Keys = 'Config = $missing'; Suffix = '@extra -Configuration $cfg'; Issue = '' }
+        ) -Test {
+            $code = '$cfg = New-BridgeConfiguration; $extra = @{ Configuration = $cfg }; $updateParams = @{ OutputFile = "snap"; ApiKey = "a"; PoUserKey = "u"; PoApiKey = "p"; ' + $Keys + ' }; Update-BridgeStatus @updateParams ' + $Suffix
+            $example = [pscustomobject]@{ Raw = $code; Code = $code; Remarks = '' }
+            $issues = @(Get-SingleExampleViolation -FunctionName 'Update-BridgeStatus' -Example $example)
+            if ($Issue) {
+                $issues.Count | Should -Be -ExpectedValue 1
+                $issues[0] | Should -Match -RegularExpression "\[M5b\].*$Issue"
+            } else { $issues | Should -BeNullOrEmpty }
         }
 
         It -Name 'Checks BridgeWatcher setup commands but not unrelated commands: <Case>' -ForEach @(
