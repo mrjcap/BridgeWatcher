@@ -110,12 +110,14 @@ function Get-StagedFixture {
 Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
     BeforeAll -ScriptBlock {
         $script:M5RepoRoot = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../..')).ProviderPath
+        $module = Import-Module -Name (Join-Path -Path $script:M5RepoRoot -ChildPath 'BridgeWatcher/BridgeWatcher.psd1') -Scope Local -PassThru
+        $script:ExampleCommands = $module.ExportedFunctions
 
         <#
         .SYNOPSIS
         Splits a comment-based help block into structured .EXAMPLE code and remarks entries.
         .DESCRIPTION
-        Extracts each .EXAMPLE section from a PowerShell comment-based help block and splits code lines from description remarks at the first blank line.
+        Keeps internal blank lines before PowerShell commands and assignments, separating the trailing prose from the code.
         .PARAMETER BlockText
         Full comment block text including opening and closing delimiters.
         #>
@@ -132,8 +134,8 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
                 $header, $rest = $sec -split '\r?\n', 2
                 if ($header.Trim() -ne 'EXAMPLE') { continue }
                 $trimmed = if ($null -ne $rest) { $rest.Trim() } else { '' }
-                $splitParts = $trimmed -split '\r?\n[\t ]*\r?\n', 2
-                $code = ($splitParts[0] -replace '(?m)^[\t ]*PS[^>]*>\s*', '').Trim()
+                $splitParts = $trimmed -split '\r?\n[\t ]*\r?\n(?!\s*(?:[$#@&.{}]|PS[^\r\n>]*>|\w+-Bridge\w+))', 2
+                $code = ($splitParts[0] -replace '(?m)^[\t ]*PS[^\r\n>]*>[\t ]*', '').Trim()
                 $remarks = if ($splitParts.Count -gt 1) { $splitParts[1].Trim() } else { '' }
                 $results.Add([PSCustomObject]@{
                     Raw     = $trimmed
@@ -146,49 +148,53 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
 
         <#
         .SYNOPSIS
-        Tests whether a single ParameterAst declares a Mandatory parameter attribute.
+        Lists mandatory parameters for the exported command's selected parameter set.
         .DESCRIPTION
-        Checks positional and named Mandatory arguments on Parameter attributes attached to ParameterAst.
-        .PARAMETER ParameterAst
-        Parameter AST node from a function param block.
-        #>
-        function Test-ParameterAstIsMandatory {
-            [CmdletBinding()]
-            [OutputType([bool])]
-            param (
-                [Parameter(Mandatory)][System.Management.Automation.Language.ParameterAst]$ParameterAst
-            )
-            foreach ($attr in $ParameterAst.Attributes) {
-                if ($attr -isnot [System.Management.Automation.Language.AttributeAst] -or $attr.TypeName.Name -ne 'Parameter') { continue }
-                $hasPos = @($attr.PositionalArguments | Where-Object -FilterScript { $_.Extent.Text -eq 'Mandatory' }).Count -gt 0
-                $hasNamed = @($attr.NamedArguments | Where-Object -FilterScript { $_.ArgumentName -eq 'Mandatory' -and $_.Extent.Text -notmatch '\$false' }).Count -gt 0
-                if ($hasPos -or $hasNamed) { return $true }
-            }
-            return $false
-        }
-
-        <#
-        .SYNOPSIS
-        Collects names of mandatory parameters declared on a FunctionDefinitionAst.
-        .DESCRIPTION
-        Inspects ParameterAttribute nodes on the function param block and returns parameter names where Mandatory is true.
-        .PARAMETER FunctionAst
-        The FunctionDefinitionAst to inspect.
+        Prefers the default set when more than one matches. In particular, supplying
+        Action selects CustomAction without requiring the default action's credentials.
+        .PARAMETER FunctionName
+        Exported command invoked by the example.
+        .PARAMETER Arguments
+        Named arguments after binding explicit arguments and literal splats.
         #>
         function Get-MandatoryParameterName {
             [CmdletBinding()]
             [OutputType([string[]])]
             param (
-                [Parameter(Mandatory)][System.Management.Automation.Language.FunctionDefinitionAst]$FunctionAst
+                [Parameter(Mandatory)][string]$FunctionName,
+                [Parameter(Mandatory)][hashtable]$Arguments
             )
-            $names = [System.Collections.Generic.List[string]]::new()
-            if ($null -eq $FunctionAst.Body.ParamBlock) { return [string[]]@() }
-            foreach ($paramAst in $FunctionAst.Body.ParamBlock.Parameters) {
-                if (Test-ParameterAstIsMandatory -ParameterAst $paramAst) {
-                    $names.Add($paramAst.Name.VariablePath.UserPath)
+            $sets = $script:ExampleCommands[$FunctionName].ParameterSets
+            $selected = $sets[0]
+            foreach ($set in $sets) {
+                $names = $set.Parameters.Name
+                if (@($Arguments.Keys | Where-Object -FilterScript { $_ -notin $names }).Count) { continue }
+                $selected = $set
+                if ($set.IsDefault) { break }
+            }
+            $selected.Parameters | Where-Object -Property IsMandatory | Select-Object -ExpandProperty Name
+        }
+
+        <#
+        .SYNOPSIS
+        Checks whether an update command can serve as a custom action.
+        .DESCRIPTION
+        Excludes the body of a literal if ($false) without excluding its else block.
+        .PARAMETER Command
+        Command in the action script block.
+        #>
+        function Test-ExampleUpdateCall {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param ([Parameter(Mandatory)][CommandAst]$Command)
+            if ($Command.GetCommandName() -ne 'Update-BridgeStatus') { return $false }
+            for ($block = $Command.Parent; $null -ne $block; $block = $block.Parent) {
+                if ($block.Parent -isnot [IfStatementAst]) { continue }
+                foreach ($clause in $block.Parent.Clauses) {
+                    if ($clause.Item2 -eq $block -and $clause.Item1.Extent.Text.Trim() -eq '$false') { return $false }
                 }
             }
-            return $names.ToArray()
+            return $true
         }
 
         <#
@@ -238,9 +244,12 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
                 [Parameter(Mandatory)][hashtable]$Bindings
             )
             $entries = @{}
-            if ($Statement.Right -isnot [CommandExpressionAst] -or $Statement.Right.Expression -isnot [HashtableAst]) { return $entries }
+            if ($Statement.Right -isnot [CommandExpressionAst]) { return $entries }
+            $table = $Statement.Right.Expression
+            if ($table -is [ConvertExpressionAst] -and $table.Type.TypeName.Name -eq 'ordered') { $table = $table.Child }
+            if ($table -isnot [HashtableAst]) { return $entries }
             $defined = @($Bindings.Keys)
-            foreach ($pair in $Statement.Right.Expression.KeyValuePairs) {
+            foreach ($pair in $table.KeyValuePairs) {
                 if ($pair.Item1 -isnot [StringConstantExpressionAst] -or $pair.Item2 -isnot [PipelineAst]) { continue }
                 $entries[$pair.Item1.Value] = @{ Argument = $pair.Item2.GetPureExpression(); Defined = $defined }
             }
@@ -325,7 +334,7 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
         Resolves explicit and splatted arguments of a help example command.
         .DESCRIPTION
         Walks visible scopes up to the call, excluding incomplete and deferred assignments.
-        Explicit parameters take precedence over values supplied by a splat.
+        PowerShell binds positional and abbreviated arguments without running the example. Explicit values override splats.
         .PARAMETER RootAst
         Root AST of the parsed example code.
         .PARAMETER Call
@@ -356,11 +365,9 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
                 $entries = $bindings[$el.VariablePath.UserPath]
                 foreach ($key in $entries.Keys) { $result[$key] = $entries[$key] }
             }
-            for ($i = 1; $i -lt $Call.CommandElements.Count; $i++) {
-                $el = $Call.CommandElements[$i]
-                if ($el -isnot [CommandParameterAst]) { continue }
-                $arg = $el.Argument ?? $Call.CommandElements[$i + 1]
-                $result[$el.ParameterName] = @{ Argument = $arg; Defined = $bindings.Keys }
+            $bound = [StaticParameterBinder]::BindCommand($Call, $true)
+            foreach ($entry in $bound.BoundParameters.GetEnumerator()) {
+                $result[$entry.Key] = @{ Argument = $entry.Value.Value; Defined = $bindings.Keys }
             }
             return $result
         }
@@ -375,11 +382,9 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
         .PARAMETER RootAst
         Root AST of the parsed example code.
         .PARAMETER FunctionName
-        Name of the exported function documented by the example.
+        Name of the exported function called in the example.
         .PARAMETER Example
         Structured example object with Raw, Code, and Remarks properties.
-        .PARAMETER MandatoryParams
-        Names of mandatory parameters on FunctionName.
         #>
         function Get-ExampleCallViolation {
             [CmdletBinding()]
@@ -388,12 +393,15 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
                 [Parameter(Mandatory)][System.Management.Automation.Language.CommandAst]$Call,
                 [Parameter(Mandatory)][System.Management.Automation.Language.Ast]$RootAst,
                 [Parameter(Mandatory)][string]$FunctionName,
-                [Parameter(Mandatory)][PSCustomObject]$Example,
-                [Parameter()][AllowEmptyCollection()][string[]]$MandatoryParams = @()
+                [Parameter(Mandatory)][PSCustomObject]$Example
             )
             $violations = [System.Collections.Generic.List[string]]::new()
             $params = Get-ExampleCallArgument -RootAst $RootAst -Call $Call
-            foreach ($name in $MandatoryParams) {
+            foreach ($name in (Get-MandatoryParameterName -FunctionName $FunctionName -Arguments $params)) {
+                if (-not $params.ContainsKey($name)) {
+                    $violations.Add("${FunctionName} [M5b] .EXAMPLE is missing mandatory -$name.")
+                    continue
+                }
                 $arg = $params[$name].Argument
                 if ($arg -isnot [VariableExpressionAst] -or $arg.Splatted) { continue }
                 if ($arg.VariablePath.UserPath -notin $params[$name].Defined) {
@@ -403,7 +411,7 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             $action = $params['Action'].Argument
             $callsUpdate = $action -is [ScriptBlockExpressionAst] -and $null -ne $action.ScriptBlock.Find({
                 param($n)
-                $n -is [CommandAst] -and $n.GetCommandName() -eq 'Update-BridgeStatus'
+                $n -is [CommandAst] -and (Test-ExampleUpdateCall -Command $n)
             }, $false)
             $isUndisclosedAction = ($FunctionName -eq 'Get-BridgeStatusMonitor') -and
                 $params.ContainsKey('Action') -and -not $callsUpdate -and
@@ -423,16 +431,13 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
         Name of the exported function documented by the example.
         .PARAMETER Example
         Structured example object with Raw, Code, and Remarks properties.
-        .PARAMETER MandatoryParams
-        Names of mandatory parameters on FunctionName.
         #>
         function Get-SingleExampleViolation {
             [CmdletBinding()]
             [OutputType([string[]])]
             param (
                 [Parameter(Mandatory)][string]$FunctionName,
-                [Parameter(Mandatory)][PSCustomObject]$Example,
-                [Parameter()][AllowEmptyCollection()][string[]]$MandatoryParams = @()
+                [Parameter(Mandatory)][PSCustomObject]$Example
             )
             $violations = [System.Collections.Generic.List[string]]::new()
             if ($Example.Raw -match '\{\{.*?\}\}') {
@@ -449,10 +454,11 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             }
             $calls = @($ast.FindAll({
                 param($n)
-                $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq $FunctionName
+                $n -is [CommandAst] -and $n.GetCommandName() -in $script:ExampleCommands.Keys
             }, $true))
             foreach ($call in $calls) {
-                foreach ($v in @(Get-ExampleCallViolation -Call $call -RootAst $ast -FunctionName $FunctionName -Example $Example -MandatoryParams $MandatoryParams)) {
+                if ($call.GetCommandName() -ne $FunctionName -and (Get-ExampleEnclosingFunctionScope -Node $call -RootAst $ast) -ne $ast) { continue }
+                foreach ($v in @(Get-ExampleCallViolation -Call $call -RootAst $ast -FunctionName $call.GetCommandName() -Example $Example)) {
                     $violations.Add($v)
                 }
             }
@@ -489,7 +495,7 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
 
     Context -Name 'Codebase Compliance' -Fixture {
         It -Name 'Validates exported cmdlet .EXAMPLE blocks and docs/cmdlets/*.md examples have no placeholders or undefined mandatory variables' -Test {
-            $manifest = Import-PowerShellDataFile -Path (Join-Path -Path $script:M5RepoRoot -ChildPath 'BridgeWatcher/BridgeWatcher.psd1')
+            $manifest = Import-PowerShellDataFile -LiteralPath (Join-Path -Path $script:M5RepoRoot -ChildPath 'BridgeWatcher/BridgeWatcher.psd1')
             $exported = @($manifest.FunctionsToExport)
             $exported.Count | Should -BeGreaterThan -ExpectedValue 0
 
@@ -519,9 +525,8 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
                         $violations.Add("$($fn.Name) [M5a] Exported cmdlet is missing an .EXAMPLE block.")
                         continue
                     }
-                    $mandatory = @(Get-MandatoryParameterName -FunctionAst $fn)
                     foreach ($ex in $examples) {
-                        foreach ($v in @(Get-SingleExampleViolation -FunctionName $fn.Name -Example $ex -MandatoryParams $mandatory)) {
+                        foreach ($v in @(Get-SingleExampleViolation -FunctionName $fn.Name -Example $ex)) {
                             $violations.Add($v)
                         }
                     }
@@ -544,17 +549,66 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
     }
 
     Context -Name 'Rule Checker Adversarial Verification' -Fixture {
+        It -Name 'Keeps an invocation after a blank line and separates its remarks' -Test {
+            $setup = '$cfg = New-BridgeConfiguration'
+            $call = 'Get-BridgePreviousStatus -InputFile snap -Configuration $missing'
+            $example = Get-HelpExampleBlock -BlockText "<#`n.EXAMPLE`n$setup`n`n$call`n `t`nReads a snapshot.`n#>"
+            $issues = @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $example)
+            $issues | Should -Match -RegularExpression '\[M5b\].*undefined variable \$missing to mandatory -Configuration'
+            $example.Code | Should -BeExactly -ExpectedValue "$setup`n`n$call"
+            $example.Remarks | Should -BeExactly -ExpectedValue 'Reads a snapshot.'
+        }
+
+        It -Name 'Checks exported example arguments: <Case>' -ForEach @(
+            @{ Case = 'positional'; Call = '$missing -Configuration $cfg'; ErrorText = 'undefined variable \$missing to mandatory -InputFile' }
+            @{ Case = 'positional literal'; Call = '"snap" -Configuration $cfg'; ErrorText = '' }
+            @{ Case = 'abbreviated'; Call = '-InputFile snap -Conf $missing'; ErrorText = 'undefined variable \$missing to mandatory -Configuration' }
+            @{ Case = 'omitted'; Call = '-InputFile snap'; ErrorText = 'missing mandatory -Configuration' }
+            @{ Case = 'ordered'; Call = '@lookup'; ErrorText = 'undefined variable \$missing to mandatory -Configuration' }
+            @{ Case = 'explicit override'; Call = '@lookup -Conf $cfg'; ErrorText = '' }
+        ) -Test {
+            $code = '$cfg = New-BridgeConfiguration; $lookup = [ordered]@{ InputFile = "snap"; Configuration = $missing }; Get-BridgePreviousStatus ' + $Call
+            $example = [pscustomobject]@{ Raw = $code; Code = $code; Remarks = '' }
+            $issues = @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $example)
+            if ($ErrorText) { $issues | Should -Match -RegularExpression "\[M5b\].*$ErrorText" }
+            else { $issues | Should -BeNullOrEmpty }
+        }
+
+        It -Name 'Checks BridgeWatcher setup commands but not unrelated commands: <Case>' -ForEach @(
+            @{ Case = 'missing variable'; Setup = 'Get-BridgePreviousStatus -InputFile snap -Configuration $missing'; Count = 1 }
+            @{ Case = 'initialized'; Setup = 'Get-BridgePreviousStatus -InputFile snap -Configuration $cfg'; Count = 0 }
+            @{ Case = 'other command'; Setup = 'Get-OtherStatus -Configuration $missing'; Count = 0 }
+        ) -Test {
+            $code = '$cfg = New-BridgeConfiguration; $prev = ' + $Setup + '; $curr = Get-BridgeStatus -Configuration $cfg; Invoke-BridgeStatusComparison -PreviousState $prev -CurrentState $curr -Configuration $cfg'
+            $example = [pscustomobject]@{ Raw = $code; Code = $code; Remarks = '' }
+            $issues = @(Get-SingleExampleViolation -FunctionName 'Invoke-BridgeStatusComparison' -Example $example)
+            $issues.Count | Should -Be -ExpectedValue $Count
+            if ($Count) { $issues[0] | Should -Match -RegularExpression 'Get-BridgePreviousStatus \[M5b\].*undefined variable \$missing' }
+        }
+
+        It -Name 'Uses the monitor parameter set for required example arguments: <Case>' -ForEach @(
+            @{ Case = 'default'; Suffix = ''; Issue = 'missing mandatory -ApiKey' }
+            @{ Case = 'abbreviated custom'; Suffix = '-Act { Write-Verbose done }'; Issue = '\[M5c\]' }
+            @{ Case = 'custom update'; Suffix = '-Action { Update-BridgeStatus @params }'; Issue = '' }
+        ) -Test {
+            $code = '$cfg = New-BridgeConfiguration; Get-BridgeStatusMonitor -Configuration $cfg -OutputFile snap ' + $Suffix
+            $example = [pscustomobject]@{ Raw = $code; Code = $code; Remarks = '' }
+            $issues = @(Get-SingleExampleViolation -FunctionName 'Get-BridgeStatusMonitor' -Example $example)
+            if ($Issue) { ($issues -join "`n") | Should -Match -RegularExpression $Issue }
+            else { $issues | Should -BeNullOrEmpty }
+        }
+
         It -Name 'Checks mandatory variables where the literal splat reads them: <Case>' -ForEach @(
             @{ Case = 'missing initializer'; Setup = '$updateParams = @{ Configuration = $config }'; Count = 1 }
             @{ Case = 'initialized'; Setup = '$config = New-BridgeConfiguration; $updateParams = @{ Configuration = $config }'; Count = 0 }
             @{ Case = 'initialized too late'; Setup = '$updateParams = @{ Configuration = $config }; $config = 1'; Count = 1 }
             @{ Case = 'replaced table'; Setup = '$updateParams = @{ Configuration = $config }; $updateParams = @{ Configuration = 1 }'; Count = 0 }
             @{ Case = 'quoted key'; Setup = '$updateParams = @{ "Configuration" = $config }'; Count = 1 }
-            @{ Case = 'optional key'; Setup = '$updateParams = @{ Optional = $config }'; Count = 0 }
+            @{ Case = 'optional key'; Setup = '$updateParams = @{ Configuration = 1; Verbose = $config }'; Count = 0 }
         ) -Test {
-            $code = $Setup + '; Update-BridgeStatus @updateParams'
+            $code = $Setup + '; Update-BridgeStatus @updateParams -OutputFile snap -ApiKey a -PoUserKey u -PoApiKey p'
             $example = [pscustomobject]@{ Raw = $code; Code = $code; Remarks = '' }
-            $issues = @(Get-SingleExampleViolation -FunctionName 'Update-BridgeStatus' -Example $example -MandatoryParams 'Configuration')
+            $issues = @(Get-SingleExampleViolation -FunctionName 'Update-BridgeStatus' -Example $example)
             $issues.Count | Should -Be -ExpectedValue $Count
             if ($Count) { $issues[0] | Should -Match -RegularExpression '\[M5b\].*undefined variable \$config to mandatory -Configuration' }
         }
@@ -562,9 +616,11 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
         It -Name 'Checks the action command, not text mentioning it: <Case>' -ForEach @(
             @{ Case = 'log message'; Action = '{ Write-Verbose "Update-BridgeStatus" }'; Count = 1 }
             @{ Case = 'actual call'; Action = '{ Update-BridgeStatus @params }'; Count = 0 }
+            @{ Case = 'unreachable update'; Action = '{ if ($false) { Update-BridgeStatus }; Write-Verbose done }'; Count = 1 }
+            @{ Case = 'reachable else'; Action = '{ if ($false) { Write-Verbose done } else { Update-BridgeStatus @params } }'; Count = 0 }
             @{ Case = 'similar name'; Action = '{ Update-BridgeStatusLog }'; Count = 1 }
         ) -Test {
-            $code = 'Get-BridgeStatusMonitor -Action ' + $Action
+            $code = '$cfg = New-BridgeConfiguration; Get-BridgeStatusMonitor -Configuration $cfg -OutputFile snap -Action ' + $Action
             $example = [pscustomobject]@{ Raw = $code; Code = $code; Remarks = '' }
             $issues = @(Get-SingleExampleViolation -FunctionName 'Get-BridgeStatusMonitor' -Example $example)
             $issues.Count | Should -Be -ExpectedValue $Count
@@ -593,7 +649,7 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
         ) -Test {
             $code = $Setup + '; Get-BridgeStatus -Configuration $config'
             $example = [pscustomobject]@{ Raw = $code; Code = $code; Remarks = '' }
-            $issues = @(Get-SingleExampleViolation -FunctionName 'Get-BridgeStatus' -Example $example -MandatoryParams @('Configuration'))
+            $issues = @(Get-SingleExampleViolation -FunctionName 'Get-BridgeStatus' -Example $example)
             $issues.Count | Should -Be -ExpectedValue $Missing
             if ($Missing) { $issues[0] | Should -Match -RegularExpression '\[M5b\].*undefined variable \$config' }
         }
@@ -603,26 +659,26 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             @(Get-SingleExampleViolation -FunctionName 'New-BridgeConfiguration' -Example $placeholderEx) | Should -Match -RegularExpression '\[M5a\]'
 
             $undefVarEx = [PSCustomObject]@{ Raw = "Get-BridgePreviousStatus -InputFile 'a.json' -Configuration `$Config"; Code = "Get-BridgePreviousStatus -InputFile 'a.json' -Configuration `$Config"; Remarks = '' }
-            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $undefVarEx -MandatoryParams @('InputFile', 'Configuration')) | Should -Match -RegularExpression '\[M5b\]'
+            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $undefVarEx) | Should -Match -RegularExpression '\[M5b\]'
 
             $nestedFnCode = "function Initialize-Config { `$config = [pscustomobject]@{} }`nGet-BridgePreviousStatus -InputFile 'a.json' -Configuration `$config"
             $nestedFnEx = [PSCustomObject]@{ Raw = $nestedFnCode; Code = $nestedFnCode; Remarks = '' }
-            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $nestedFnEx -MandatoryParams @('InputFile', 'Configuration')) | Should -Match -RegularExpression '\[M5b\]'
+            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $nestedFnEx) | Should -Match -RegularExpression '\[M5b\]'
 
             $deferredSbCode = "`$initialize = { `$config = [pscustomobject]@{} }`nGet-BridgePreviousStatus -InputFile 'a.json' -Configuration `$config"
             $deferredSbEx = [PSCustomObject]@{ Raw = $deferredSbCode; Code = $deferredSbCode; Remarks = '' }
-            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $deferredSbEx -MandatoryParams @('InputFile', 'Configuration')) | Should -Match -RegularExpression '\[M5b\]'
+            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $deferredSbEx) | Should -Match -RegularExpression '\[M5b\]'
 
             $selfRefCode = "`$config = Get-BridgePreviousStatus -InputFile 'a.json' -Configuration `$config"
             $selfRefEx = [PSCustomObject]@{ Raw = $selfRefCode; Code = $selfRefCode; Remarks = '' }
-            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $selfRefEx -MandatoryParams @('InputFile', 'Configuration')) | Should -Match -RegularExpression '\[M5b\]'
+            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $selfRefEx) | Should -Match -RegularExpression '\[M5b\]'
 
             $undisclosedAction = [PSCustomObject]@{
                 Raw     = "`$config = New-BridgeConfiguration`nGet-BridgeStatusMonitor -Configuration `$config -OutputFile 'a.json' -Action { Write-Verbose 'hi' }"
                 Code    = "`$config = New-BridgeConfiguration`nGet-BridgeStatusMonitor -Configuration `$config -OutputFile 'a.json' -Action { Write-Verbose 'hi' }"
                 Remarks = ''
             }
-            @(Get-SingleExampleViolation -FunctionName 'Get-BridgeStatusMonitor' -Example $undisclosedAction -MandatoryParams @('Configuration', 'OutputFile')) | Should -Match -RegularExpression '\[M5c\]'
+            @(Get-SingleExampleViolation -FunctionName 'Get-BridgeStatusMonitor' -Example $undisclosedAction) | Should -Match -RegularExpression '\[M5c\]'
 
             $docWithPlaceholder = "## EXAMPLES`n### Example 1`n{{ Add example code here }}`n## PARAMETERS"
             @(Get-CmdletDocExampleViolation -MarkdownContent $docWithPlaceholder -FileName 'Sample.md') | Should -Match -RegularExpression '\[M5a\]'
@@ -634,18 +690,18 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             $parsed.Count | Should -Be -ExpectedValue 1
             $parsed[0].Code | Should -BeExactly -ExpectedValue "`$config = New-BridgeConfiguration`nGet-BridgePreviousStatus -InputFile 'a.json' -Configuration `$config"
             $parsed[0].Remarks | Should -BeExactly -ExpectedValue 'Reads the previous status snapshot.'
-            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $parsed[0] -MandatoryParams @('InputFile', 'Configuration')) | Should -BeNullOrEmpty
+            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $parsed[0]) | Should -BeNullOrEmpty
 
             $dotSourcedCode = "function Initialize-Config { `$config = [pscustomobject]@{} }`n. Initialize-Config`nGet-BridgePreviousStatus -InputFile 'a.json' -Configuration `$config"
             $dotSourcedEx = [PSCustomObject]@{ Raw = $dotSourcedCode; Code = $dotSourcedCode; Remarks = '' }
-            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $dotSourcedEx -MandatoryParams @('InputFile', 'Configuration')) | Should -BeNullOrEmpty
+            @(Get-SingleExampleViolation -FunctionName 'Get-BridgePreviousStatus' -Example $dotSourcedEx) | Should -BeNullOrEmpty
 
             $validAction = [PSCustomObject]@{
                 Raw     = "`$config = New-BridgeConfiguration`nGet-BridgeStatusMonitor -Configuration `$config -OutputFile 'a.json' -Action { Write-Verbose 'hi' }`n`nIllustrative logging-only example."
                 Code    = "`$config = New-BridgeConfiguration`nGet-BridgeStatusMonitor -Configuration `$config -OutputFile 'a.json' -Action { Write-Verbose 'hi' }"
                 Remarks = 'Illustrative logging-only example.'
             }
-            @(Get-SingleExampleViolation -FunctionName 'Get-BridgeStatusMonitor' -Example $validAction -MandatoryParams @('Configuration', 'OutputFile')) | Should -BeNullOrEmpty
+            @(Get-SingleExampleViolation -FunctionName 'Get-BridgeStatusMonitor' -Example $validAction) | Should -BeNullOrEmpty
         }
     }
 }

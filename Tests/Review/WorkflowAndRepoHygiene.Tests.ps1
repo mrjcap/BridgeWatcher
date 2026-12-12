@@ -176,9 +176,9 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
         <#
         .SYNOPSIS
-        Tests whether a CommandAst invokes git rev-parse or git diff --quiet.
+        Identifies native Git queries that require an exit-code check.
         .DESCRIPTION
-        Extracts command element literal tokens to recognize git rev-parse and git diff --quiet queries.
+        Recognizes rev-parse, diff --quiet and tag --list including the release tag lookup.
         .PARAMETER Command
         Parsed CommandAst inside a pwsh step.
         #>
@@ -191,14 +191,15 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             if ($Command.GetCommandName() -ne 'git') { return $false }
             $argTexts = @($Command.CommandElements | Select-Object -Skip 1 | ForEach-Object -Process { $_.Extent.Text.Trim("'", '"') })
             if ($argTexts -contains 'rev-parse') { return $true }
+            if ($argTexts -contains 'tag' -and ($argTexts -contains '--list' -or $argTexts -ccontains '-l')) { return $true }
             return (($argTexts -contains 'diff') -and ($argTexts -contains '--quiet'))
         }
 
         <#
         .SYNOPSIS
-        Tests whether a single LASTEXITCODE variable AST node participates in active control flow or assignment rather than diagnostic output.
+        Checks for a decision based on an exit code, not just diagnostic output.
         .DESCRIPTION
-        Walks ancestors from ExitVar up to Statement and confirms an enclosing assignment, comparison, conditional, or exit statement without an enclosing Write-* diagnostic command.
+        Finds comparisons, conditionals and exits outside diagnostic commands.
         .PARAMETER ExitVar
         VariableExpressionAst referencing LASTEXITCODE.
         .PARAMETER Statement
@@ -212,43 +213,56 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                 [Parameter(Mandatory)][StatementAst]$Statement
             )
             $cursor = $ExitVar.Parent
-            $inControlOrAssign = $false
+            $inControl = $false
             while ($null -ne $cursor) {
                 if ($cursor -is [CommandAst] -and $cursor.GetCommandName() -in $script:DiagnosticOnlyCommands) {
                     return $false
                 }
-                if ($cursor -is [AssignmentStatementAst] -or
-                    $cursor -is [BinaryExpressionAst] -or
+                if ($cursor -is [BinaryExpressionAst] -or
                     $cursor -is [IfStatementAst] -or
                     $cursor -is [SwitchStatementAst] -or
                     $cursor -is [ExitStatementAst]) {
-                    $inControlOrAssign = $true
+                    $inControl = $true
                 }
                 if ($cursor -eq $Statement) { break }
                 $cursor = $cursor.Parent
             }
-            return $inControlOrAssign
+            return $inControl
         }
 
         <#
         .SYNOPSIS
-        Tests whether a PowerShell statement actively handles or resets LASTEXITCODE rather than printing it diagnostically.
+        Tests whether a statement checks this Git result.
         .DESCRIPTION
-        Returns true when Statement contains an ExitStatementAst or a non-diagnostic executable reference to $LASTEXITCODE.
+        Tracks direct captures across native commands. Saving a result is not a guard,
+        and assigning a different value invalidates the saved result.
         .PARAMETER Statement
-        StatementAst following a git query command.
+        Statement following a Git query.
+        .PARAMETER Results
+        Variables that still hold this query's exit code.
         #>
         function Test-StatementHandlesLastExitCode {
             [CmdletBinding()]
             [OutputType([bool])]
             param (
-                [Parameter(Mandatory)][StatementAst]$Statement
+                [Parameter(Mandatory)][StatementAst]$Statement,
+                [Parameter(Mandatory)][hashtable]$Results
             )
             if ($Statement -is [ExitStatementAst]) { return $true }
+            if ($Statement -is [AssignmentStatementAst] -and $Statement.Left -is [VariableExpressionAst]) {
+                $target = $Statement.Left.VariablePath.UserPath -replace '^global:', ''
+                $right = if ($Statement.Right -is [CommandExpressionAst]) { $Statement.Right.Expression }
+                if ($target -eq 'LASTEXITCODE' -and $right -is [ConstantExpressionAst] -and $right.Value -eq 0) { return $true }
+                $Results.Remove($target)
+                if ($right -is [VariableExpressionAst] -and $Results.ContainsKey(($right.VariablePath.UserPath -replace '^global:', ''))) {
+                    $Results[$target] = $true
+                }
+                return $false
+            }
             $exitVars = @($Statement.FindAll({
                 param($n)
-                $n -is [VariableExpressionAst] -and $n.VariablePath.UserPath -match '^(?:global:)?LASTEXITCODE$'
-            }, $true))
+                $n -is [VariableExpressionAst] -and $Results.ContainsKey(($n.VariablePath.UserPath -replace '^global:', ''))
+            }, $false))
             foreach ($ev in $exitVars) {
                 if (Test-ExitVarIsActiveGuard -ExitVar $ev -Statement $Statement) { return $true }
             }
@@ -283,20 +297,24 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
         .SYNOPSIS
         Scans a sequence for the next use or loss of the Git result.
         .DESCRIPTION
-        Stops at the first guard, native command or break, including in finally blocks.
+        Follows captures until a guard, break or loss of the last copy, including in finally blocks.
         .PARAMETER Statements
         Ordered statements after the query.
+        .PARAMETER Results
+        Variables that still hold this query's exit code.
         #>
         function Get-StatementExitOutcome {
             [CmdletBinding()]
             [OutputType([string])]
             param (
-                [Parameter(Mandatory)][AllowEmptyCollection()][StatementAst[]]$Statements
+                [Parameter(Mandatory)][AllowEmptyCollection()][StatementAst[]]$Statements,
+                [Parameter(Mandatory)][hashtable]$Results
             )
             foreach ($next in $Statements) {
                 if ($next -is [BreakStatementAst]) { return 'Break' }
-                if (Test-StatementHandlesLastExitCode -Statement $next) { return 'Handled' }
-                if (Test-StatementRunsNativeCommand -Statement $next) { return 'Overwritten' }
+                if (Test-StatementHandlesLastExitCode -Statement $next -Results $Results) { return 'Handled' }
+                if (Test-StatementRunsNativeCommand -Statement $next) { $Results.Remove('LASTEXITCODE') }
+                if (-not $Results.Count) { return 'Overwritten' }
             }
             return 'FallThrough'
         }
@@ -335,21 +353,24 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
         Examines finally after try or catch, and switch fall-through before trusting an outer handler.
         .PARAMETER CurrentStmt
         Statement containing the query or a completed inner block.
+        .PARAMETER Results
+        Variables that still hold this query's exit code.
         #>
         function Get-FollowingStatementExitOutcome {
             [CmdletBinding()]
             [OutputType([string])]
             param (
-                [Parameter(Mandatory)][Ast]$CurrentStmt
+                [Parameter(Mandatory)][Ast]$CurrentStmt,
+                [Parameter(Mandatory)][hashtable]$Results
             )
             $block = $CurrentStmt.Parent
             $owner = $block.Parent
             $rest = @($block.Statements | Select-Object -Skip (1 + $block.Statements.IndexOf($CurrentStmt)))
-            $outcome = Get-StatementExitOutcome -Statements $rest
+            $outcome = Get-StatementExitOutcome -Statements $rest -Results $Results
             if ($outcome -in @('Handled', 'Overwritten')) { return $outcome }
             if ($owner -is [CatchClauseAst]) { $owner = $owner.Parent }
             if ($owner -is [TryStatementAst] -and $null -ne $owner.Finally -and $block -ne $owner.Finally) {
-                return (Get-StatementExitOutcome -Statements $owner.Finally.Statements)
+                return (Get-StatementExitOutcome -Statements $owner.Finally.Statements -Results $Results)
             }
             if ($owner -is [SwitchStatementAst] -and $outcome -ne 'Break' -and
                 -not (Test-SwitchPreservesGitResult -SwitchAst $owner -Block $block)) { return 'Overwritten' }
@@ -358,9 +379,10 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
         <#
         .SYNOPSIS
-        Tests whether one git query CommandAst is followed by an associated LASTEXITCODE guard before any subsequent native command.
+        Tests whether the workflow handles the result of one Git query.
         .DESCRIPTION
-        Locates the statement containing QueryCmd and scans subsequent sibling statements, following fall-through out of enclosing conditional blocks (if/switch/try) while stopping on any intervening native command.
+        Follows the result out of array expressions and enclosing control flow. A later
+        native command replaces LASTEXITCODE but does not replace a saved copy.
         .PARAMETER QueryCmd
         Git query CommandAst to verify.
         #>
@@ -370,17 +392,19 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             param (
                 [Parameter(Mandatory)][CommandAst]$QueryCmd
             )
+            $results = @{ LASTEXITCODE = $true }
             $stmt = $QueryCmd
-            while ($null -ne $stmt -and $stmt.Parent -isnot [StatementBlockAst] -and $stmt.Parent -isnot [NamedBlockAst]) {
-                $stmt = $stmt.Parent
-            }
-            while ($null -ne $stmt -and ($stmt.Parent -is [StatementBlockAst] -or $stmt.Parent -is [NamedBlockAst])) {
-                $outcome = Get-FollowingStatementExitOutcome -CurrentStmt $stmt
+            while ($null -ne $stmt) {
+                if ($stmt.Parent -isnot [StatementBlockAst] -and $stmt.Parent -isnot [NamedBlockAst]) {
+                    $stmt = $stmt.Parent
+                    continue
+                }
+                $outcome = Get-FollowingStatementExitOutcome -CurrentStmt $stmt -Results $results
                 if ($outcome -eq 'Handled') { return $true }
                 if ($outcome -eq 'Overwritten') { return $false }
                 $owner = $stmt.Parent.Parent
                 if ($owner -is [CatchClauseAst]) { $owner = $owner.Parent }
-                if ($owner -is [IfStatementAst] -or $owner -is [SwitchStatementAst] -or $owner -is [TryStatementAst]) {
+                if ($owner.GetType() -in @([IfStatementAst], [SwitchStatementAst], [TryStatementAst], [ArrayExpressionAst], [SubExpressionAst])) {
                     $stmt = $owner
                     continue
                 }
@@ -531,7 +555,8 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             $runText = $Step.RunLines -join "`n"
             $commands = $runText -replace '(?m)^[ \t]*#.*$', ''
             $compare = $commands.IndexOf('origin/$REF_NAME..HEAD', [StringComparison]::Ordinal)
-            if ($compare -ge 0 -and $commands.Substring(0, $compare) -notmatch '(?m)^[ \t]*git[ \t]+fetch[ \t]+origin(?=\s|$)') {
+            $fetch = '(?m)^[ \t]*git[ \t]+fetch[ \t]+origin(?=\s|$)(?![^\r\n#]*\|\|[ \t]*(?:true|:)(?=\s|;|$))'
+            if ($compare -ge 0 -and $commands.Substring(0, $compare) -notmatch $fetch) {
                 $violations.Add("${Path}:$($Step.StartLine) [M6.5] Workflow compares origin/`$REF_NAME..HEAD without fetching origin first.")
             }
             if ($Step.Shell -ne 'pwsh') {
@@ -615,9 +640,76 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
         <#
         .SYNOPSIS
-        Collects all pathspec arguments passed to git add lines in a workflow document.
+        Checks that the gate runs the Markdown linter without writing files.
         .DESCRIPTION
-        Extracts whitespace-separated tokens from every git add command line prior to shell operators or comments.
+        Examines the Markdown linter invocation in the gate script.
+        .PARAMETER Content
+        PowerShell gate source.
+        #>
+        function Test-GateMarkdownLintReadOnly {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param ([Parameter(Mandatory)][string]$Content)
+            $errors = $null
+            $ast = [Parser]::ParseInput($Content, [ref]$null, [ref]$errors)
+            if ($errors.Count) { return $false }
+            $calls = $ast.FindAll({
+                param($node)
+                $node -is [CommandAst] -and $node.GetCommandName() -eq 'Invoke-ExternalLinterCommand'
+            }, $true)
+            $seen = $false
+            foreach ($call in $calls) {
+                $bound = [StaticParameterBinder]::BindCommand($call, $false).BoundParameters
+                if ($bound['CommandName'].Value.Value -ne 'markdownlint-cli2') { continue }
+                $seen = $true
+                $arguments = $bound['Arguments'].Value
+                if ($null -eq $arguments -or (Get-AstStringConstantValue -Node $arguments) -ccontains '--fix') { return $false }
+            }
+            return $seen
+        }
+
+        <#
+        .SYNOPSIS
+        Identifies Markdown fixes in a documentation generator.
+        .DESCRIPTION
+        Requires the generator to ask markdownlint-cli2 to fix its targets.
+        .PARAMETER Content
+        Workflow YAML text.
+        #>
+        function Test-GeneratorMarkdownFix {
+            [CmdletBinding()]
+            [OutputType([bool])]
+            param ([Parameter(Mandatory)][string]$Content)
+            return @(Get-WorkflowMarkdownFix -Content $Content).Count -gt 0
+        }
+
+        <#
+        .SYNOPSIS
+        Extracts a Markdown generator's targets and command boundary.
+        .DESCRIPTION
+        Reads single-quoted, double-quoted and unquoted options. Validation-only
+        commands never require staging.
+        .PARAMETER Content
+        Workflow YAML text.
+        #>
+        function Get-WorkflowMarkdownFix {
+            [CmdletBinding()]
+            [OutputType([PSCustomObject[]])]
+            param ([Parameter(Mandatory)][AllowEmptyString()][string]$Content)
+            $lintMatches = [regex]::Matches($Content, '(?m)^[ \t]*(?:-[ \t]+)?(?:run:[ \t]*)?(?:\S*/)?markdownlint-cli2[ \t]+([^\r\n|&;#]+)')
+            foreach ($m in $lintMatches) {
+                $tokens = [regex]::Matches($m.Groups[1].Value, '"[^"]+"|''[^'']+''|\S+') |
+                    ForEach-Object -Process { $_.Value.Trim('"', "'") }
+                if ($tokens -cnotcontains '--fix') { continue }
+                [pscustomobject]@{ Arguments = $tokens; End = $m.Index + $m.Length }
+            }
+        }
+
+        <#
+        .SYNOPSIS
+        Collects pathspecs from git add commands that can change the index.
+        .DESCRIPTION
+        Excludes dry runs before combining pathspecs across commands.
         .PARAMETER Content
         Raw workflow YAML text.
         #>
@@ -629,9 +721,10 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             )
             $stagedArgs = [System.Collections.Generic.List[string]]::new()
             foreach ($addMatch in [regex]::Matches($Content, '(?m)^[ \t]*(?:-\s+)?(?:run:[ \t]*)?git\s+add\s+([^\r\n|&;#]+)')) {
-                foreach ($tok in ($addMatch.Groups[1].Value.Trim() -split '\s+')) {
-                    if (-not [string]::IsNullOrWhiteSpace($tok)) { $stagedArgs.Add($tok) }
-                }
+                $tokens = @([regex]::Matches($addMatch.Groups[1].Value, '"[^"]+"|''[^'']+''|\S+') |
+                    ForEach-Object -Process { $_.Value.Trim('"', "'") })
+                if ($tokens -ccontains '-n' -or $tokens -ccontains '--dry-run') { continue }
+                $stagedArgs.AddRange([string[]]$tokens)
             }
             return $stagedArgs.ToArray()
         }
@@ -640,7 +733,7 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
         .SYNOPSIS
         Checks staging parity for workflow Markdown auto-fixes.
         .DESCRIPTION
-        Requires a subsequent git add covering each generator target. Validation-only runs need no staging.
+        Requires a subsequent git add in the same job. Validation-only runs need no staging.
         .PARAMETER Content
         Raw workflow YAML text.
         .PARAMETER Path
@@ -654,13 +747,10 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                 [Parameter(Mandatory)][string]$Path
             )
             $violations = [System.Collections.Generic.List[string]]::new()
-            $lintMatches = [regex]::Matches($Content, '(?m)^[ \t]*(?:-[ \t]+)?(?:run:[ \t]*)?(?:\S*/)?markdownlint-cli2[ \t]+([^\r\n|&;#]+)')
-            foreach ($m in $lintMatches) {
-                $tokens = [regex]::Matches($m.Groups[1].Value, '"[^"]+"|''[^'']+''|\S+') |
-                    ForEach-Object -Process { $_.Value.Trim('"', "'") }
-                if ($tokens -cnotcontains '--fix') { continue }
-                $stagedArgs = @(Get-WorkflowGitAddArg -Content $Content.Substring($m.Index + $m.Length))
-                foreach ($g in $tokens) {
+            foreach ($fix in (Get-WorkflowMarkdownFix -Content $Content)) {
+                $remainingSteps = ($Content.Substring($fix.End) -split '(?m)^[ \t]*steps:[ \t]*(?:#.*)?\r?$', 2)[0]
+                $stagedArgs = @(Get-WorkflowGitAddArg -Content $remainingSteps)
+                foreach ($g in $fix.Arguments) {
                     if ($g.StartsWith('-')) { continue }
                     if (-not (Test-GitAddCoversLintPattern -LintPattern $g -StagedArgs $stagedArgs)) {
                         $violations.Add("${Path}:1 [M6.6] markdownlint-cli2 lints '$g' but git add does not stage full coverage for '$g'.")
@@ -884,10 +974,10 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             $config = Get-Content -LiteralPath (Join-Path -Path $script:RepoRoot -ChildPath '.markdownlint-cli2.yaml') -Raw
             $config | Should -Not -Match -RegularExpression '(?m)^fix:\s*true\b'
             $gate = Get-Content -LiteralPath (Join-Path -Path $script:RepoRoot -ChildPath 'gate.ps1') -Raw
-            $gate | Should -Not -Match -RegularExpression 'markdownlint-cli2[^\r\n]*--fix'
+            Test-GateMarkdownLintReadOnly -Content $gate | Should -BeTrue
             foreach ($name in 'powershell-docs', 'prepare-release') {
                 $workflow = Get-Content -LiteralPath (Join-Path -Path $script:RepoRoot -ChildPath ".github/workflows/$name.yml") -Raw
-                $workflow | Should -Match -RegularExpression 'markdownlint-cli2 "[^\r\n]+ --fix\b'
+                Test-GeneratorMarkdownFix -Content $workflow | Should -BeTrue
             }
         }
 
@@ -943,6 +1033,56 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
     }
 
     Context -Name 'Rule Checker Adversarial Verification' -Fixture {
+        It -Name 'Checks multiline Markdown linter arguments in the gate: <Case>' -ForEach @(
+            @{ Case = 'validation'; Extra = ''; ReadOnly = $true }
+            @{ Case = 'fix on another line'; Extra = "'--fix'"; ReadOnly = $false }
+        ) -Test {
+            $source = "Invoke-ExternalLinterCommand -CommandName 'markdownlint-cli2' -Arguments @(`n    'README.md'`n    $Extra`n)"
+            Test-GateMarkdownLintReadOnly -Content $source | Should -Be -ExpectedValue $ReadOnly
+        }
+
+        It -Name 'Recognizes generator options independently of glob quoting: <Case>' -ForEach @(
+            @{ Case = 'single quotes'; Options = "'docs/*.md' --fix"; Fix = $true }
+            @{ Case = 'double quotes'; Options = '"docs/*.md" --fix'; Fix = $true }
+            @{ Case = 'flag first'; Options = '--fix "docs/*.md"'; Fix = $true }
+            @{ Case = 'validation'; Options = '"docs/*.md"'; Fix = $false }
+            @{ Case = 'comment'; Options = '"docs/*.md" # --fix'; Fix = $false }
+        ) -Test {
+            Test-GeneratorMarkdownFix -Content "- run: ./node_modules/.bin/markdownlint-cli2 $Options" | Should -Be -ExpectedValue $Fix
+        }
+
+        It -Name 'Checks the release tag lookup: <Case>' -ForEach @(
+            @{ Case = 'without guard'; Guard = ''; Count = 1 }
+            @{ Case = 'guarded'; Guard = 'if ($LASTEXITCODE -ne 0) { throw "tag lookup failed" }'; Count = 0 }
+        ) -Test {
+            $query = '$tagExists = @(git tag --list "v$next")'
+            $workflow = "- shell: pwsh`n  run: |`n    $query`n    $Guard`n    Write-Output 'next_version'"
+            $issues = @(Get-WorkflowHygieneViolation -Content $workflow -Path 'prepare-release.yml')
+            $issues.Count | Should -Be -ExpectedValue $Count
+            if ($Count) { $issues[0] | Should -Match -RegularExpression '\[M6\.4\].*without handling' }
+        }
+
+        It -Name 'Keeps Markdown staging in the generator job: <Case>' -ForEach @(
+            @{ Case = 'next step'; Boundary = ''; Count = 0 }
+            @{ Case = 'next job'; Boundary = "`n  commit:`n    runs-on: ubuntu-26.04`n    steps:"; Count = 1 }
+        ) -Test {
+            $workflow = "jobs:`n  generate:`n    runs-on: ubuntu-26.04`n    steps:`n      - run: markdownlint-cli2 'docs/*.md' --fix$Boundary`n      - run: git add docs/*.md"
+            $issues = @(Get-WorkflowHygieneViolation -Content $workflow -Path 'docs.yml')
+            $issues.Count | Should -Be -ExpectedValue $Count
+            if ($Count) { $issues[0] | Should -Match -RegularExpression '\[M6\.6\].*docs/\*\.md' }
+        }
+
+        It -Name 'Accepts a saved Git result only if checked before reassignment: <Case>' -ForEach @(
+            @{ Case = 'tested'; Guard = 'if ($rc) { throw "query failed" }'; Valid = $true }
+            @{ Case = 'diagnostic'; Guard = 'Write-Output $rc'; Valid = $false }
+            @{ Case = 'reassigned'; Guard = '$rc = 0; if ($rc) { throw "query failed" }'; Valid = $false }
+        ) -Test {
+            $code = 'try { git diff --quiet } finally { $rc = $LASTEXITCODE; git status }; ' + $Guard
+            $problem = Get-PwshGitQueryProblem -RunText $code
+            if ($Valid) { $problem | Should -BeNullOrEmpty }
+            else { $problem | Should -Match -RegularExpression 'without handling' }
+        }
+
         It -Name 'Starts a separate shell-first step and checks its own run block' -Test {
             $workflow = "- run: echo ok`n- shell: pwsh`n  run: |`n    git diff --quiet"
             $steps = @(Get-WorkflowStepBlock -Content $workflow)
@@ -977,11 +1117,12 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
         }
 
         It -Name 'Checks fetch order within the comparing step: <Case>' -ForEach @(
-            @{ Case = 'publish order'; First = $true; Split = $false; Count = 0 }
-            @{ Case = 'reversed'; First = $false; Split = $false; Count = 1 }
-            @{ Case = 'unrelated step'; First = $true; Split = $true; Count = 1 }
+            @{ Case = 'publish order'; First = $true; Split = $false; Mask = ''; Count = 0 }
+            @{ Case = 'reversed'; First = $false; Split = $false; Mask = ''; Count = 1 }
+            @{ Case = 'unrelated step'; First = $true; Split = $true; Mask = ''; Count = 1 }
+            @{ Case = 'masked failure'; First = $true; Split = $false; Mask = ' || true'; Count = 1 }
         ) -Test {
-            $fetch = 'git fetch origin "$REF_NAME"'
+            $fetch = 'set -e' + "`n    " + 'git fetch origin "$REF_NAME"' + $Mask
             $compare = 'AHEAD_COUNT=$(git rev-list --count "origin/$REF_NAME..HEAD")'
             $separator = if ($Split) { "`n- run: |`n    " } else { "`n    " }
             $commands = if ($First) { $fetch, $compare } else { $compare, $fetch }
@@ -993,6 +1134,8 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
         It -Name 'Checks staging for Markdown generators: <Case>' -ForEach @(
             @{ Case = 'no staging'; Flags = '--fix'; Stage = ''; Count = 1 }
+            @{ Case = 'short dry run'; Flags = '--fix'; Stage = 'git add -n docs/'; Count = 1 }
+            @{ Case = 'long dry run'; Flags = '--fix'; Stage = 'git add --dry-run docs/'; Count = 1 }
             @{ Case = 'wrong extension'; Flags = '--fix'; Stage = "git add 'docs/**/*.txt'"; Count = 1 }
             @{ Case = 'wrong directory'; Flags = '--fix'; Stage = 'git add elsewhere/**/*.md'; Count = 1 }
             @{ Case = 'recursive'; Flags = '--fix'; Stage = "git add 'docs/**/*.md'"; Count = 0 }
@@ -1040,7 +1183,7 @@ steps:
         It -Name 'Tracks the git result through <Case>' -ForEach @(
             @{ Case = 'overwriting finally'; Code = 'try { git diff --quiet } finally { git status --short | Out-Null }'; Valid = $false }
             @{ Case = 'transparent finally'; Code = 'try { git diff --quiet } finally { Write-Verbose done }'; Valid = $true }
-            @{ Case = 'capture in finally'; Code = 'try { git diff --quiet } finally { $rc = $LASTEXITCODE; git status }'; Valid = $true }
+            @{ Case = 'unused capture in finally'; Code = 'try { git diff --quiet } finally { $rc = $LASTEXITCODE; git status }'; Valid = $false }
             @{ Case = 'subsequent switch clause'; Code = 'switch (1) { 1 { git diff --quiet } 1 { git status } }'; Valid = $false }
             @{ Case = 'repeated switch input'; Code = 'switch ($items) { 1 { git diff --quiet } }'; Valid = $false }
             @{ Case = 'switch with break'; Code = 'switch ($items) { 1 { git diff --quiet; break } 1 { git status } }'; Valid = $true }
