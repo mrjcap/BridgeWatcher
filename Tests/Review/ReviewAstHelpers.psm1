@@ -333,4 +333,25 @@ function Test-StatementDominatesCommand {
     return $true
 }
 
-Export-ModuleMember -Function Test-ScopeDeclaresParameter, Get-UnqualifiedVariableName, Get-CanonicalSplatIdentity, Test-IsDotSourcedScriptBlock, Test-NodeInsideDeferredBody, Get-EnclosingExecutionScope, Get-LocalScopeAssignment, Test-AstDescendantOf, Test-StatementDominatesCommand
+<#
+.SYNOPSIS
+Reads the source of a Git-listed script for a review guardrail.
+.DESCRIPTION
+Uses native path semantics so a backslash in a Unix filename stays part of the name.
+.PARAMETER RepositoryRoot
+Filesystem directory of the checkout.
+.PARAMETER RelativePath
+Tracked filename returned by Git.
+#>
+function Get-ReviewFileContent {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][string]$RepositoryRoot,
+        [Parameter(Mandatory)][string]$RelativePath
+    )
+
+    return [IO.File]::ReadAllText([IO.Path]::Combine($RepositoryRoot, $RelativePath))
+}
+
+Export-ModuleMember -Function Test-ScopeDeclaresParameter, Get-UnqualifiedVariableName, Get-CanonicalSplatIdentity, Test-IsDotSourcedScriptBlock, Test-NodeInsideDeferredBody, Get-EnclosingExecutionScope, Get-LocalScopeAssignment, Test-AstDescendantOf, Test-StatementDominatesCommand, Get-ReviewFileContent

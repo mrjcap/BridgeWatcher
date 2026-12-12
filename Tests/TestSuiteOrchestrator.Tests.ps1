@@ -7,6 +7,46 @@ Describe -Name 'Invoke-TestSuite Orchestrator' -Fixture {
     }
 
     Context -Name 'Test inventory accounting' -Fixture {
+        It -Name 'Runs and covers the literal bracketed checkout, not the matching sibling' -Test {
+            $root = Join-Path -Path $TestDrive -ChildPath 'repo[1]'
+            $outDir = Join-Path -Path $TestDrive -ChildPath 'worker'
+            $null = [IO.Directory]::CreateDirectory($outDir)
+            foreach ($folder in 'repo[1]', 'repo1') {
+                $base = Join-Path -Path $TestDrive -ChildPath $folder
+                foreach ($subdir in 'Tests', 'BridgeWatcher/Public', 'BridgeWatcher/Private') {
+                    $null = [IO.Directory]::CreateDirectory((Join-Path -Path $base -ChildPath $subdir))
+                }
+                Set-Content -LiteralPath "$base/BridgeWatcher/BridgeWatcher.psd1" -Value "@{ ModuleVersion = '1.0' }"
+                Copy-Item -LiteralPath "$script:repoRoot/Tests/PesterConfiguration.psd1" -Destination "$base/Tests/PesterConfiguration.psd1"
+                Set-Content -LiteralPath "$base/BridgeWatcher/Public/First.ps1" -Value "Write-Output -InputObject 'first'"
+                Set-Content -LiteralPath "$base/BridgeWatcher/Private/Second.ps1" -Value "Write-Output -InputObject 'second'"
+            }
+            $test = @'
+Describe -Name 'Assigned' -Fixture {
+    It -Name 'runs the intended commands' -Test {
+        (& "$PSScriptRoot/../BridgeWatcher/Public/First.ps1") | Should -Be -ExpectedValue 'first'
+        (& "$PSScriptRoot/../BridgeWatcher/Private/Second.ps1") | Should -Be -ExpectedValue 'second'
+    }
+}
+'@
+            $assigned = Join-Path -Path $root -ChildPath 'Tests/Assigned.Tests.ps1'
+            Set-Content -LiteralPath $assigned -Value $test
+            Set-Content -LiteralPath "$TestDrive/repo1/Tests/Assigned.Tests.ps1" -Value "Describe -Name 'Other' -Fixture { It -Name 'sibling' -Test { throw 'Wrong checkout' } }"
+            $manifest = Join-Path -Path $outDir -ChildPath 'manifest.json'
+            ConvertTo-Json -InputObject @{ Files = @($assigned) } | Set-Content -LiteralPath $manifest
+            $runner = Join-Path -Path $script:repoRoot -ChildPath 'scripts/Invoke-TestSuite.ps1'
+            $output = & pwsh -NoProfile -NonInteractive -File $runner -RepositoryRoot $root -WorkerManifestPath $manifest -WorkerOutputDirectory $outDir 2>&1
+            $LASTEXITCODE | Should -Be -ExpectedValue 0 -Because ($output -join [Environment]::NewLine)
+            $summary = Get-Content -LiteralPath "$outDir/summary.json" -Raw | ConvertFrom-Json
+            $summary.PassedCount | Should -Be -ExpectedValue 1
+            $coverage = Get-Content -LiteralPath "$outDir/coverage-commands.json" -Raw | ConvertFrom-Json
+            $coverage.CommandsExecuted | Should -Be -ExpectedValue 2
+            $coverage.CommandsAnalyzed | Should -Be -ExpectedValue 2
+            foreach ($file in 'BridgeWatcher/Public/First.ps1', 'BridgeWatcher/Private/Second.ps1') {
+                $coverage.Commands.File | Should -Contain -ExpectedValue (Join-Path -Path $root -ChildPath $file)
+            }
+        }
+
         It -Name 'Accounts for every tracked test file and explicitly separates Integration-tagged tests' -Test {
             $inventory = Get-TrackedTestInventory -Root $script:repoRoot
 

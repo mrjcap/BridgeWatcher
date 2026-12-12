@@ -17,6 +17,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             'Copy-Item',
             'Rename-Item',
             'Import-PowerShellDataFile',
+            'Push-Location',
             'Resolve-Path',
             'Get-Item',
             'Get-ItemProperty',
@@ -26,7 +27,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
         $script:CandidateAliasNames = @(
             'gc', 'cat', 'type', 'sc', 'ac', 'clc', 'gci', 'dir', 'ls',
             'ri', 'rm', 'del', 'mi', 'mv', 'cpi', 'cp', 'rni', 'ren',
-            'rvpa', 'gi', 'gp', 'sp', 'rp'
+            'pushd', 'rvpa', 'gi', 'gp', 'sp', 'rp'
         )
         $script:RuntimeAliasMap = @{}
         foreach ($aliasName in $script:CandidateAliasNames) {
@@ -436,7 +437,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
                 $State.ConsumesPositionalZero = $State.ConsumesPositionalZero -and $rhs.Kind -eq 'Array'
             }
             if ($Dominates -and $rhs.KeyOutcomes.Count) {
-                $State.NamedPath = @($rhs.KeyOutcomes.Keys)[0]
+                $State.NamedPath = @($rhs.KeyOutcomes.Keys)
                 $State.ConsumesPositionalZero = $true
             }
             if ($rhs.ArrayUnsafe) { $null = $State.UnsafeKeys.Add('<array>') }
@@ -478,7 +479,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             $dominates = Test-StatementDominatesCommand -StatementNode $Action.Node -CommandNode $DominanceTarget -ScopeAst $DominanceScope
             if ($Action.Kind -eq 'RemovePath') {
                 if ($dominates) { $null = $State.UnsafeKeys.Remove($Action.RemovedKey) }
-                if ($State.NamedPath -eq $Action.RemovedKey) {
+                if ($State.NamedPath -contains $Action.RemovedKey) {
                     $State.NamedPath = $null
                     $State.ConsumesPositionalZero = $false
                 }
@@ -493,7 +494,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             $mut = Get-SplatPathMutationInfo -Assignment $assign -SplatIdentity $SplatIdentity
             if (-not $mut.Matched) { return }
             if ($dominates) {
-                $State.NamedPath = $mut.Key
+                $State.NamedPath = @($mut.Key)
                 $State.ConsumesPositionalZero = $true
             }
             if (-not $mut.IsSafe) {
@@ -609,7 +610,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
         .SYNOPSIS
         Combines splat state across possible calls.
         .DESCRIPTION
-        Any unsafe source counts, but every call must supply the path to exempt a later positional argument.
+        Any unsafe source counts. Only keep named keys if every caller supplies a named source, so later key removal can invalidate that guarantee.
         .PARAMETER State
         Accumulated state of the earlier calls.
         .PARAMETER Other
@@ -623,7 +624,11 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
             )
             $State.UnsafeKeys.UnionWith($Other.UnsafeKeys)
             $State.ConsumesPositionalZero = $State.ConsumesPositionalZero -and $Other.ConsumesPositionalZero
-            if ($State.NamedPath -ne $Other.NamedPath) { $State.NamedPath = $null }
+            if ($State.NamedPath -and $Other.NamedPath) {
+                $State.NamedPath = @(($State.NamedPath + $Other.NamedPath) | Select-Object -Unique)
+            } else {
+                $State.NamedPath = $null
+            }
         }
 
         <#
@@ -1059,8 +1064,7 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
 
             $allViolations = [System.Collections.Generic.List[string]]::new()
             foreach ($relPath in $tracked) {
-                $fullPath = Join-Path -Path $script:RepoRoot -ChildPath $relPath
-                $source = Get-Content -LiteralPath $fullPath -Raw -Encoding utf8
+                $source = Get-ReviewFileContent -RepositoryRoot $script:RepoRoot -RelativePath $relPath
                 foreach ($v in @(Get-LiteralPathViolation -Source $source -Path $relPath)) {
                     $allViolations.Add($v)
                 }
@@ -1072,7 +1076,32 @@ Describe -Name 'LiteralPath Filesystem Guardrail (M2)' -Fixture {
     }
 
     Context -Name 'Rule Checker Adversarial Verification' -Fixture {
+        It -Name 'Reads exactly the tracked filename rather than the provider lookalike' -Test {
+            $repo = Join-Path -Path $TestDrive -ChildPath 'source'
+            $null = [IO.Directory]::CreateDirectory("$repo/scripts/a")
+            $path = if ($IsWindows) { 'scripts/a/b[1].ps1' } else { 'scripts/a\b[1].ps1' }
+            $other = if ($IsWindows) { 'scripts/a/b1.ps1' } else { 'scripts/a/b[1].ps1' }
+            [IO.File]::WriteAllText([IO.Path]::Combine($repo, $path), 'Get-Content -Path $file; Write-Warning $ImageSrc')
+            [IO.File]::WriteAllText([IO.Path]::Combine($repo, $other), 'Write-Output -InputObject "safe"')
+            git init --quiet $repo
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+            git -C $repo --literal-pathspecs add -- $path
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+            $listed = @(Get-TrackedPowerShellPath -RepositoryRoot $repo)
+            $listed.Count | Should -Be -ExpectedValue 1
+            $listed[0] | Should -BeExactly -ExpectedValue $path
+            $source = Get-ReviewFileContent -RepositoryRoot $repo -RelativePath $listed[0]
+            $source | Should -BeExactly -ExpectedValue 'Get-Content -Path $file; Write-Warning $ImageSrc'
+            @(Get-LiteralPathViolation -Source $source -Path $path) | Should -Match -RegularExpression '\[M2\]'
+        }
+
         It -Name 'Resolves the path binding for <Case>' -ForEach @(
+            @{ Case = 'push working directory'; Code = 'Push-Location -Path $resolvedRoot'; Count = 1 }
+            @{ Case = 'push literal directory'; Code = 'Push-Location -LiteralPath $resolvedRoot'; Count = 0 }
+            @{ Case = 'both callers name source'; Code = 'function F { Copy-Item $dest @h }; $h = @{ LiteralPath = $file }; F; $h = @{ Path = "safe.txt" }; F'; Count = 0 }
+            @{ Case = 'one caller omits source'; Code = 'function F { Copy-Item $dest @h }; $h = @{ LiteralPath = $file }; F; $h = @{ Force = $true }; F'; Count = 1 }
+            @{ Case = 'possible source removed'; Code = 'function F { $h.Remove("Path"); Copy-Item $dest @h }; $h = @{ LiteralPath = $file }; F; $h = @{ Path = "safe.txt" }; F'; Count = 1 }
+            @{ Case = 'unrelated source key removed'; Code = 'function F { $h.Remove("PSPath"); Copy-Item $dest @h }; $h = @{ LiteralPath = $file }; F; $h = @{ Path = "safe.txt" }; F'; Count = 0 }
             @{ Case = 'data file import'; Code = 'Import-PowerShellDataFile -Path $configPath'; Count = 1 }
             @{ Case = 'literal data file'; Code = 'Import-PowerShellDataFile -LiteralPath $configPath'; Count = 0 }
             @{ Case = 'right merge operand'; Code = '$s = @{ Raw = $true } + @{ Path = $file }; Get-Content @s'; Count = 1 }

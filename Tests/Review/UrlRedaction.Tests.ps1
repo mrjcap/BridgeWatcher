@@ -7,13 +7,13 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
         Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath '../../BridgeWatcher/BridgeWatcher.psd1') -Force
         $script:RepoRoot = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../..')).ProviderPath
         $script:SinkCommands = @('Write-BridgeLog', 'Write-BridgeLogSafe', 'Write-Warning', 'Write-Error')
-        $script:RawUrlVariableNames = @('ImageSrc', 'ApiUrl', 'Uri', 'ImageUrl')
+        $script:RawUrlVariableNames = @('ImageSrc', 'ApiUrl', 'Uri', 'ImageUrl', 'currUrl', 'prevUrl')
 
         <#
         .SYNOPSIS
         Finds ad-hoc inline URL userinfo-stripping regex replacements outside Get-BridgeSanitizedDisplayUrl.
         .DESCRIPTION
-        Scans BinaryExpressionAst -replace/-creplace/-ireplace nodes whose regex pattern strips URL credentials or scheme userinfo instead of calling Get-BridgeSanitizedDisplayUrl.
+        Checks the pattern operand of replacement operators and static Regex.Replace calls, not the replacement text.
         .PARAMETER Ast
         Parsed AST of the file under inspection.
         .PARAMETER Path
@@ -29,11 +29,18 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
             $violations = [System.Collections.Generic.List[string]]::new()
             $replaces = @($Ast.FindAll({
                 param($n)
+                if ($n -is [InvokeMemberExpressionAst]) {
+                    return $n.Static -and $n.Expression -is [TypeExpressionAst] -and
+                        $n.Expression.TypeName.FullName -in @('regex', 'System.Text.RegularExpressions.Regex') -and
+                        $n.Member.Value -eq 'Replace' -and $n.Arguments.Count -ge 3
+                }
                 $n -is [BinaryExpressionAst] -and
                 $n.Operator -in @([TokenKind]::Replace, [TokenKind]::Creplace, [TokenKind]::Ireplace)
             }, $true))
             foreach ($expr in $replaces) {
-                $patternNode = if ($expr.Right -is [ArrayLiteralAst] -and $expr.Right.Elements.Count -gt 0) {
+                $patternNode = if ($expr -is [InvokeMemberExpressionAst]) {
+                    $expr.Arguments[1]
+                } elseif ($expr.Right -is [ArrayLiteralAst] -and $expr.Right.Elements.Count -gt 0) {
                     $expr.Right.Elements[0]
                 } else {
                     $expr.Right
@@ -366,14 +373,14 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
     Context -Name 'Codebase Compliance' -Fixture {
         It -Name 'Enforces Get-BridgeSanitizedDisplayUrl as the single redaction choke point across tracked BridgeWatcher files' -Test {
             $tracked = @(Get-TrackedPowerShellPath -RepositoryRoot $script:RepoRoot | Where-Object -FilterScript {
-                $_ -match '^BridgeWatcher/.*\.ps1$'
+                $_ -match '(?s)^BridgeWatcher/.*\.ps(m)?1$'
             })
             $tracked.Count | Should -BeGreaterThan -ExpectedValue 0
+            $tracked | Should -Contain -ExpectedValue 'BridgeWatcher/BridgeWatcher.psm1'
 
             $allViolations = [System.Collections.Generic.List[string]]::new()
             foreach ($relPath in $tracked) {
-                $fullPath = Join-Path -Path $script:RepoRoot -ChildPath $relPath
-                $source = Get-Content -LiteralPath $fullPath -Raw -Encoding utf8
+                $source = Get-ReviewFileContent -RepositoryRoot $script:RepoRoot -RelativePath $relPath
                 foreach ($v in @(Get-UrlRedactionViolation -Source $source -Path $relPath)) {
                     $allViolations.Add($v)
                 }
@@ -416,7 +423,21 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
             $paths[0] | Should -BeExactly -ExpectedValue $name
         }
 
+        It -Name 'Checks static regex replacements: <Case>' -ForEach @(
+            @{ Case = 'inline credentials'; Code = '[regex]::Replace($ImageSrc, "://[^/?#@]+@", "://")'; Count = 1 }
+            @{ Case = 'full type'; Code = '[System.Text.RegularExpressions.Regex]::Replace($Uri, "://[^@]+@", "://")'; Count = 1 }
+            @{ Case = 'sanitizer callback'; Code = '[regex]::Replace($msg, "https?://\S+", { param($m) Get-BridgeSanitizedDisplayUrl -Url $m.Value -BaseUrl $base })'; Count = 0 }
+            @{ Case = 'unrelated replacement'; Code = '[regex]::Replace($text, "a", "://x@")'; Count = 0 }
+        ) -Test {
+            $issues = @(Get-UrlRedactionViolation -Source $Code -Path 'BridgeWatcher/Private/Sample.ps1')
+            $issues.Count | Should -Be -ExpectedValue $Count
+            if ($Count) { $issues[0] | Should -Match -RegularExpression '\[M4a\]' }
+        }
+
         It -Name 'Resolves diagnostic splats for <Case>' -ForEach @(
+            @{ Case = 'current image'; Code = '$logSplat = @{}; $logSplat.Message = "new $currUrl"; Write-BridgeLogSafe @logSplat'; Count = 1 }
+            @{ Case = 'previous image'; Code = '$logSplat = @{}; $logSplat.Message = "old $prevUrl"; Write-BridgeLogSafe @logSplat'; Count = 1 }
+            @{ Case = 'sanitized image'; Code = '$logSplat = @{}; $logSplat.Message = Get-BridgeSanitizedDisplayUrl -Url $currUrl -BaseUrl $base; Write-BridgeLogSafe @logSplat'; Count = 0 }
             @{ Case = 'script binding'; Code = '$script:s = @{ Message = $ImageSrc }; Write-Warning @s'; Count = 1 }
             @{ Case = 'private local'; Code = 'function F { $private:s = @{ Message = $ImageSrc }; Write-Warning @s }; F'; Count = 1 }
             @{ Case = 'child inherits'; Code = '$s = @{ Message = $ImageSrc }; & { Write-Warning @s }'; Count = 1 }

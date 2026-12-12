@@ -1149,7 +1149,7 @@ function Invoke-LocalShardWorker {
     $configPath = Join-Path -Path $Root -ChildPath 'Tests/PesterConfiguration.psd1'
     $configData = Import-PowerShellDataFile -LiteralPath $configPath
 
-    $configData.Run.Path = @($AssignedFiles)
+    $configData.Run.Path = @($AssignedFiles | ForEach-Object -Process { [System.Management.Automation.WildcardPattern]::Escape($_) })
     $configData.Run.PassThru = $true
     $configData.Run.Exit = $false
     $configData.Run.Throw = $false
@@ -1171,9 +1171,10 @@ function Invoke-LocalShardWorker {
     if ($EnableCoverage) {
         $configData.CodeCoverage.Enabled = $true
         $configData.CodeCoverage.OutputPath = $jacocoPath
+        $coverageRoot = [System.Management.Automation.WildcardPattern]::Escape($Root)
         $configData.CodeCoverage.Path = @(
-            (Join-Path -Path $Root -ChildPath 'BridgeWatcher/Public/*.ps1'),
-            (Join-Path -Path $Root -ChildPath 'BridgeWatcher/Private/*.ps1')
+            "$coverageRoot/BridgeWatcher/Public/*.ps1",
+            "$coverageRoot/BridgeWatcher/Private/*.ps1"
         )
     } else {
         $configData.CodeCoverage.Enabled = $false
