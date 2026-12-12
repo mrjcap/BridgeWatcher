@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 Runs the BridgeWatcher Pester test suite with process-isolated sharding, inventory verification, deterministic shuffling, and exact command-level coverage aggregation.
 
@@ -262,7 +262,7 @@ function Get-TrackedTestInventory {
 
     $testsDir = Join-Path -Path $Root -ChildPath 'Tests'
     $all = @(
-        Get-ChildItem -Path $testsDir -Recurse -File -Filter '*.Tests.ps1' |
+        Get-ChildItem -LiteralPath $testsDir -Recurse -File -Filter '*.Tests.ps1' |
             Sort-Object -Property FullName
     )
 
@@ -1147,9 +1147,9 @@ function Invoke-LocalShardWorker {
     Import-Module -Name (Join-Path -Path $Root -ChildPath 'BridgeWatcher/BridgeWatcher.psd1') -Force
 
     $configPath = Join-Path -Path $Root -ChildPath 'Tests/PesterConfiguration.psd1'
-    $configData = Import-PowerShellDataFile -Path $configPath
+    $configData = Import-PowerShellDataFile -LiteralPath $configPath
 
-    $configData.Run.Path = @($AssignedFiles)
+    $configData.Run.Path = @($AssignedFiles | ForEach-Object -Process { [System.Management.Automation.WildcardPattern]::Escape($_) })
     $configData.Run.PassThru = $true
     $configData.Run.Exit = $false
     $configData.Run.Throw = $false
@@ -1171,9 +1171,10 @@ function Invoke-LocalShardWorker {
     if ($EnableCoverage) {
         $configData.CodeCoverage.Enabled = $true
         $configData.CodeCoverage.OutputPath = $jacocoPath
+        $coverageRoot = [System.Management.Automation.WildcardPattern]::Escape($Root)
         $configData.CodeCoverage.Path = @(
-            (Join-Path -Path $Root -ChildPath 'BridgeWatcher/Public/*.ps1'),
-            (Join-Path -Path $Root -ChildPath 'BridgeWatcher/Private/*.ps1')
+            "$coverageRoot/BridgeWatcher/Public/*.ps1",
+            "$coverageRoot/BridgeWatcher/Private/*.ps1"
         )
     } else {
         $configData.CodeCoverage.Enabled = $false

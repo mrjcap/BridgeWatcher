@@ -1,6 +1,6 @@
 ﻿if (-not (Get-Module -Name 'BridgeWatcher')) {
     $ModulePath = "$PSScriptRoot/modules/BridgeWatcher/BridgeWatcher.psd1"
-    if (-not (Test-Path -Path $ModulePath)) {
+    if (-not (Test-Path -LiteralPath $ModulePath)) {
         $ModulePath = "$PSScriptRoot/BridgeWatcher/BridgeWatcher.psd1"
     }
     Import-Module -Name $ModulePath -Force -Verbose
@@ -18,8 +18,8 @@ if ([string]::IsNullOrWhiteSpace($SecretsDir)) {
 if ([string]::IsNullOrWhiteSpace($API_KEY)) {
     foreach ($secretName in @('api_key', 'API_KEY')) {
         $secretPath = Join-Path -Path $SecretsDir -ChildPath $secretName
-        if (Test-Path -Path $secretPath) {
-            $API_KEY = (Get-Content -Path $secretPath -Raw).Trim()
+        if (Test-Path -LiteralPath $secretPath) {
+            $API_KEY = (Get-Content -LiteralPath $secretPath -Raw).Trim()
             break
         }
     }
@@ -27,8 +27,8 @@ if ([string]::IsNullOrWhiteSpace($API_KEY)) {
 if ([string]::IsNullOrWhiteSpace($POAPI_KEY)) {
     foreach ($secretName in @('pushover_token', 'PUSHOVER_TOKEN')) {
         $secretPath = Join-Path -Path $SecretsDir -ChildPath $secretName
-        if (Test-Path -Path $secretPath) {
-            $POAPI_KEY = (Get-Content -Path $secretPath -Raw).Trim()
+        if (Test-Path -LiteralPath $secretPath) {
+            $POAPI_KEY = (Get-Content -LiteralPath $secretPath -Raw).Trim()
             break
         }
     }
@@ -36,8 +36,8 @@ if ([string]::IsNullOrWhiteSpace($POAPI_KEY)) {
 if ([string]::IsNullOrWhiteSpace($POUSER_KEY)) {
     foreach ($secretName in @('pushover_user', 'PUSHOVER_USER')) {
         $secretPath = Join-Path -Path $SecretsDir -ChildPath $secretName
-        if (Test-Path -Path $secretPath) {
-            $POUSER_KEY = (Get-Content -Path $secretPath -Raw).Trim()
+        if (Test-Path -LiteralPath $secretPath) {
+            $POUSER_KEY = (Get-Content -LiteralPath $secretPath -Raw).Trim()
             break
         }
     }
@@ -52,7 +52,7 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = '/app/logs'
 }
 
-if (-not (Test-Path -Path $OutDir)) {
+if (-not (Test-Path -LiteralPath $OutDir)) {
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 }
 $configurationSplat = @{

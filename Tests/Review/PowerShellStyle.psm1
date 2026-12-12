@@ -481,6 +481,26 @@ function Get-PowerShellStyleFinding {
 
 <#
 .SYNOPSIS
+Decodes NUL-delimited UTF-8 byte output strictly, throwing on invalid UTF-8 byte sequences.
+.DESCRIPTION
+Uses UTF8Encoding(false, true) so non-UTF8 filenames trigger a DecoderFallbackException instead of silently substituting replacement characters.
+.PARAMETER RawBytes
+Raw stdout bytes produced by git ls-files -z.
+#>
+function ConvertFrom-NulDelimitedUtf8Byte {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$RawBytes
+    )
+    if ($RawBytes.Length -eq 0) { return [string[]]@() }
+    $strictUtf8 = [System.Text.UTF8Encoding]::new($false, $true)
+    $decoded = $strictUtf8.GetString($RawBytes)
+    return [string[]]@($decoded.Split([char]0, [System.StringSplitOptions]::RemoveEmptyEntries))
+}
+
+<#
+.SYNOPSIS
 Lists exact tracked Git paths using NUL-delimited UTF-8 output without C-quoting.
 .DESCRIPTION
 Invokes git ls-files -z --cached via ProcessStartInfo with UTF-8 stdout decoding and optional pathspecs so filenames with special characters are preserved verbatim.
@@ -519,10 +539,7 @@ function Get-TrackedGitPath {
         $ms.Dispose()
         $proc.Dispose()
     }
-    if ($rawBytes.Length -eq 0) { return [string[]]@() }
-    $strictUtf8 = [System.Text.UTF8Encoding]::new($false, $true)
-    $raw = $strictUtf8.GetString($rawBytes)
-    return [string[]]@($raw.Split([char]0, [System.StringSplitOptions]::RemoveEmptyEntries))
+    return [string[]]@(ConvertFrom-NulDelimitedUtf8Byte -RawBytes $rawBytes)
 }
 
 <#

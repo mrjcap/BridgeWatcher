@@ -523,7 +523,7 @@ function Get-RepoCandidatePath {
     }
 
     $excludedPattern = '(^|/)(?:\.git|node_modules|shard-output|shard-artifacts)(/|$)'
-    return [string[]]@(Get-ChildItem -Path $Root -Recurse -File -Force -ErrorAction SilentlyContinue |
+    return [string[]]@(Get-ChildItem -LiteralPath $Root -Recurse -File -Force -ErrorAction SilentlyContinue |
         ForEach-Object -Process { ConvertTo-NormalizedRelativePath -FullPath $_.FullName -Root $Root } |
         Where-Object -FilterScript { $_ -notmatch $excludedPattern })
 }
