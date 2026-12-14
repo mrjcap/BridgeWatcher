@@ -15,13 +15,8 @@
 [object]
 #>
 function Get-BridgeOptionalProperty {
-    [CmdletBinding()]
     param (
-        [Parameter(Mandatory)]
         [object]$InputObject,
-
-        [Parameter(Mandatory)]
-        [ValidateNotNullOrEmpty()]
         [string]$PropertyName
     )
 

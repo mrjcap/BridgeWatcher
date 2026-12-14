@@ -1,5 +1,26 @@
 ﻿<#
 .SYNOPSIS
+Reads raw UTF-8 text from an on-disk snapshot file.
+
+.DESCRIPTION
+Reads the entire snapshot file via System.IO.File.ReadAllText using UTF-8 decoding (handling both BOM and BOM-free files) without PowerShell provider overhead.
+
+.PARAMETER ResolvedPath
+The resolved filesystem path of the snapshot file to read.
+
+.OUTPUTS
+[string]
+#>
+function Read-BridgeSnapshotText {
+    param (
+        [string]$ResolvedPath
+    )
+
+    return [System.IO.File]::ReadAllText($ResolvedPath, [System.Text.Encoding]::UTF8)
+}
+
+<#
+.SYNOPSIS
     Reads the previously saved bridge status from a JSON file.
 
 .DESCRIPTION
@@ -33,7 +54,8 @@ function Get-BridgePreviousStatus {
     begin {
     }
     process {
-        if (-not (Test-Path -LiteralPath $InputFile)) {
+        $resolvedInput = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InputFile)
+        if (-not [System.IO.File]::Exists($resolvedInput)) {
             $writeBridgeLogSplat = @{
                 Stage         = $Configuration.LoggingConfig.ErrorStage
                 Message       = "Το αρχείο $($InputFile) δεν βρέθηκε – επιστρέφεται κενό array."
@@ -44,41 +66,35 @@ function Get-BridgePreviousStatus {
             return @()
         }
         try {
-            $isLegacy = $null -ne $env:IsLegacyPowerShell
-            $isLegacyPowerShell = if ($isLegacy) { $env:IsLegacyPowerShell -eq 'true' } else { $PSVersionTable.PSVersion.Major -lt 6 }
-            $getContentSplat = @{
-                LiteralPath = $InputFile
-                Raw         = $true
-                Encoding    = if ($isLegacyPowerShell) { 'utf8' } else { 'utf8BOM' }
-            }
-            $convertFromJsonSplat = @{}
-            if (-not $isLegacyPowerShell) {
-                $convertFromJsonSplat['Depth'] = $JsonDepth
-            }
-            $rawContent = Get-Content @getContentSplat
+            $legacyEnv = [System.Environment]::GetEnvironmentVariable('IsLegacyPowerShell')
+            $isLegacyPowerShell = if ($null -ne $legacyEnv) { $legacyEnv -eq 'true' } else { $PSVersionTable.PSVersion.Major -lt 6 }
+            $rawContent = Read-BridgeSnapshotText -ResolvedPath $resolvedInput
             if ([string]::IsNullOrWhiteSpace($rawContent)) {
                 throw [System.IO.InvalidDataException]::new("Snapshot file '$InputFile' is empty.")
             }
-            $results = $rawContent | ConvertFrom-Json @convertFromJsonSplat
-
-            $validResults = @(@($results) | Where-Object -FilterScript {
-                $null -ne $_ -and
-                $_.psobject.properties.match('GefyraName').Count -gt 0 -and
-                -not [string]::IsNullOrWhiteSpace([string]$_.GefyraName) -and
-                $_.psobject.properties.match('GefyraStatus').Count -gt 0 -and
-                -not [string]::IsNullOrWhiteSpace([string]$_.GefyraStatus)
-            })
-
-            if ($validResults.Count -eq 0) {
-                return @()
+            $convertFromJsonSplat = @{
+                InputObject = $rawContent
             }
+            if (-not $isLegacyPowerShell) {
+                $convertFromJsonSplat['Depth'] = $JsonDepth
+            }
+            $results = ConvertFrom-Json @convertFromJsonSplat
 
-            foreach ($item in $validResults) {
-                if (-not ($item.PSObject.Properties.Name -contains 'ImageHash')) {
-                    $item | Add-Member -MemberType NoteProperty -Name 'ImageHash' -Value $null
+            $validResults = [System.Collections.Generic.List[object]]::new()
+            foreach ($item in @($results)) {
+                if ($null -eq $item) { continue }
+                $nameProp = $item.PSObject.Properties['GefyraName']
+                $statusProp = $item.PSObject.Properties['GefyraStatus']
+                if ($null -eq $nameProp -or [string]::IsNullOrWhiteSpace([string]$nameProp.Value) -or
+                    $null -eq $statusProp -or [string]::IsNullOrWhiteSpace([string]$statusProp.Value)) {
+                    continue
                 }
+                if ($null -eq $item.PSObject.Properties['ImageHash']) {
+                    $item.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new('ImageHash', $null))
+                }
+                $validResults.Add($item)
             }
-            return $validResults
+            return $validResults.ToArray()
         } catch {
             $writeBridgeLogSplat = @{
                 Stage         = $Configuration.LoggingConfig.ErrorStage

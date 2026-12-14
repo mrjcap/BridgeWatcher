@@ -106,6 +106,9 @@ a panel image tag has a data-src closure icon before the real src attribute|imag
 a script before the panels contains an unclosed HTML comment marker|image-bridge-open-no-schedule.php?73|<script>const marker = "<!--";</script><div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?73"></div>
 an earlier attribute before the panels contains an unclosed HTML comment marker|image-bridge-open-no-schedule.php?74|<div data-marker="<!--">intro</div><div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?74"></div>
 an img tag has a decoy src inside an earlier quoted attribute value|image-bridge-open-no-schedule.php?75|<div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img alt="spacer"><img alt=" src='image-bridge-always-close.php?89'" src="image-bridge-open-no-schedule.php?75"></div>
+a quoted attribute comment marker coexists with a real commented-out closure icon|image-bridge-open-no-schedule.php?76|<div data-marker="<!--">intro</div><div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><!-- <img src="image-bridge-always-close.php?88"> --><img src="image-bridge-open-no-schedule.php?76"></div>
+a style block hides a decoy bridge panel and closure icon before the real panel|image-bridge-open-no-schedule.php?77|<style>.x::after{content:'<div class="panel panel-primary"><h4>ΙΣΘΜΊΑ</h4><img src="image-bridge-always-close.php?87"></div>';}</style><div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?77"></div>
+a textarea element contains a decoy bridge panel with a closure icon|image-bridge-open-no-schedule.php?78|<textarea><div class="panel panel-primary"><h4>ΙΣΘΜΊΑ</h4><img src="image-bridge-always-close.php?86"></div></textarea><div class="panel panel-primary"><h4><b>ΙΣΘΜΊΑ</b></h4><img src="image-bridge-open-no-schedule.php?78"></div>
 '@ -split '\r?\n' | Where-Object -FilterScript { $_ } | ForEach-Object -Process {
                 $parts = $_ -split '\|', 3
                 @{ Case = $parts[0]; Expected = $parts[1]; Html = $parts[2] }
@@ -122,6 +125,13 @@ an img tag has a decoy src inside an earlier quoted attribute value|image-bridge
 
             { Get-BridgeImage -Configuration $script:Config -HtmlContent '<div>No panels</div>' -Location 'isthmia' } | Should -Throw -ErrorId '*BridgeImageBlockNotFound*'
             Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Log disk full*' }
+        }
+
+        It -Name 'Strips inline comments when Select-BridgePanelScopeHtml is invoked directly without SkipCommentStrip' -Test {
+            $fragment = '<!-- </div> --><h4>Ισθμία</h4><img src="image-bridge-open-no-schedule.php?99"></div><div class="footer"><img src="image-bridge-always-close.php?1"></div>'
+            $scoped = Select-BridgePanelScopeHtml -BlockHtml $fragment
+            $scoped | Should -Match -RegularExpression 'image-bridge-open-no-schedule\.php\?99'
+            $scoped | Should -Not -Match -RegularExpression 'image-bridge-always-close'
         }
     }
 }

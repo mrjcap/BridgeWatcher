@@ -527,6 +527,26 @@ Describe -Name 'Invoke-BridgeClosedNotification' -Fixture {
             Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Disk full during OCR error log*' }
         }
 
+        It -Name 'Extracts schedule fields when OCR result is an IDictionary hashtable' -Test {
+            $dictOcr = @{
+                ScheduleState = 'Active'
+                From          = '01/01/2030 10:00'
+                To            = '01/01/2030 11:00'
+                ClosedFor     = '1 ώρα'
+                OpensIn       = '30 λεπτά'
+                Note1         = 'Σημείωση 1'
+                Note2         = 'Σημείωση 2'
+            }
+            $entry = [pscustomobject]@{
+                GefyraName   = 'Ισθμία'
+                GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+            }
+            Set-BridgeEntryOcrMetadata -Entry $entry -OcrResult $dictOcr
+            $content = Get-BridgeScheduledNotificationContent -Entry $entry -OcrResult $dictOcr
+            $entry.From | Should -BeExactly -ExpectedValue '01/01/2030 10:00'
+            $content.Message | Should -Match -RegularExpression '01/01/2030 11:00'
+        }
+
     }
 
 }

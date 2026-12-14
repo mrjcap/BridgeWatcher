@@ -1,5 +1,32 @@
 ﻿$script:BridgeImageBytesByUrl = [System.Collections.Generic.Dictionary[string, byte[]]]::new([System.StringComparer]::Ordinal)
+$script:BridgeImageHashByUrl = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
 $script:BridgeImageCacheOrder = [System.Collections.Generic.List[string]]::new()
+$script:ErrorUrlSanitizeRegex = [regex]::new('(?i)(?:(?:[a-z][a-z0-9+.-]*:)?//|mailto:)[^\s''")<>]+', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+$script:LastBaseUrlString = $null
+$script:LastBaseUriObject = $null
+$script:LastBaseHostStripped = $null
+
+<#
+.SYNOPSIS
+Resolves and caches the normalized trailing-slash base URI and www-stripped host name for BaseUrl.
+
+.DESCRIPTION
+Reparses BaseUrl only when it differs from the previously cached base URL string so hot-path callers avoid repeated Uri construction.
+
+.PARAMETER BaseUrl
+The trusted base URL string.
+#>
+function Resolve-BridgeCachedBaseUri {
+    param (
+        [string]$BaseUrl
+    )
+
+    $uriObj = [uri]("$($BaseUrl.TrimEnd('/'))/")
+    $hostName = if ($uriObj.Host.StartsWith('www.', [System.StringComparison]::OrdinalIgnoreCase)) { $uriObj.Host.Substring(4) } else { $uriObj.Host }
+    $script:LastBaseUrlString = $BaseUrl
+    $script:LastBaseUriObject = $uriObj
+    $script:LastBaseHostStripped = $hostName
+}
 
 <#
 .SYNOPSIS
@@ -12,10 +39,8 @@ Lowercases the URI scheme and authority while preserving path, query, and fragme
 The image URL to normalize.
 #>
 function Get-BridgeImageCacheKey {
-    [CmdletBinding()]
-    [OutputType([string])]
     param(
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Url
+        [string]$Url
     )
 
     $parsedUri = $null
@@ -57,35 +82,83 @@ function Get-BridgeImageMd5Hash {
 Stores downloaded image bytes in the bounded in-memory cache.
 
 .DESCRIPTION
-Inserts or refreshes image bytes under a normalized cache key, moves the key to the tail of the eviction queue, and evicts untracked or oldest entries when the cache exceeds four items.
+Inserts or refreshes image bytes and optional MD5 hash under a normalized cache key, moves the key to the tail of the eviction queue, and evicts untracked or oldest entries when the cache exceeds four items.
 
 .PARAMETER Url
 The image URL associated with the downloaded bytes.
 
 .PARAMETER Bytes
 The raw image bytes to cache.
+
+.PARAMETER ImageHash
+Optional precomputed uppercase hexadecimal MD5 hash for Bytes.
 #>
 function Save-BridgeImageCacheEntry {
     [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Url,
+        [Parameter(Mandatory)][byte[]]$Bytes,
+        [Parameter()][AllowEmptyString()][string]$ImageHash = ''
+    )
+
+    $cacheKey = Get-BridgeImageCacheKey -Url $Url
+    $script:BridgeImageBytesByUrl[$cacheKey] = [byte[]]$Bytes
+    $script:BridgeImageHashByUrl[$cacheKey] = $ImageHash
+    $null = $script:BridgeImageCacheOrder.Remove($cacheKey)
+    $script:BridgeImageCacheOrder.Add($cacheKey)
+    while ($script:BridgeImageBytesByUrl.Count -gt 4) {
+        $evictKey = $null
+        foreach ($candidateKey in $script:BridgeImageBytesByUrl.Keys) {
+            if (-not $script:BridgeImageCacheOrder.Contains($candidateKey)) {
+                $evictKey = $candidateKey
+                break
+            }
+        }
+        if ($null -eq $evictKey) {
+            foreach ($orderedKey in $script:BridgeImageCacheOrder) {
+                if ($script:BridgeImageBytesByUrl.ContainsKey($orderedKey)) {
+                    $evictKey = $orderedKey
+                    break
+                }
+            }
+        }
+        $null = $script:BridgeImageCacheOrder.Remove($evictKey)
+        $null = $script:BridgeImageBytesByUrl.Remove($evictKey)
+        $null = $script:BridgeImageHashByUrl.Remove($evictKey)
+    }
+}
+
+<#
+.SYNOPSIS
+Returns the cached MD5 hash for Url when Bytes is the identical cached byte buffer.
+
+.DESCRIPTION
+Avoids recomputing MD5 on schedule images that were just downloaded and hashed during status retrieval while refusing to reuse a hash if Bytes differs from the cached buffer.
+
+.PARAMETER Url
+The schedule image URL.
+
+.PARAMETER Bytes
+The raw image byte array whose cached hash is requested.
+#>
+function Get-BridgeCachedImageHash {
+    [CmdletBinding()]
+    [OutputType([string])]
     param(
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Url,
         [Parameter(Mandatory)][byte[]]$Bytes
     )
 
     $cacheKey = Get-BridgeImageCacheKey -Url $Url
-    $script:BridgeImageBytesByUrl[$cacheKey] = [byte[]]$Bytes
-    $null = $script:BridgeImageCacheOrder.Remove($cacheKey)
-    $script:BridgeImageCacheOrder.Add($cacheKey)
-    while ($script:BridgeImageBytesByUrl.Count -gt 4) {
-        $untracked = @($script:BridgeImageBytesByUrl.Keys | Where-Object -FilterScript { -not $script:BridgeImageCacheOrder.Contains($_) })
-        $evictKey = if ($untracked.Count -gt 0) {
-            $untracked[0]
-        } else {
-            $script:BridgeImageCacheOrder | Where-Object -FilterScript { $script:BridgeImageBytesByUrl.ContainsKey($_) } | Select-Object -First 1
-        }
-        $null = $script:BridgeImageCacheOrder.Remove($evictKey)
-        $null = $script:BridgeImageBytesByUrl.Remove($evictKey)
+    [byte[]]$cachedBytes = $null
+    [string]$cachedHash = $null
+    if ($script:BridgeImageBytesByUrl.TryGetValue($cacheKey, [ref]$cachedBytes) -and
+        [object]::ReferenceEquals($Bytes, $cachedBytes) -and
+        $script:BridgeImageHashByUrl.TryGetValue($cacheKey, [ref]$cachedHash) -and
+        -not [string]::IsNullOrEmpty($cachedHash)) {
+        return $cachedHash
     }
+    return (Get-BridgeImageMd5Hash -Bytes $Bytes)
 }
 
 <#
@@ -112,17 +185,18 @@ function Get-BridgeImageBuffer {
     }
     $response = Invoke-WebRequest -Uri $Url -TimeoutSec $TimeoutSec -UseBasicParsing -MaximumRedirection 0 -ErrorAction Stop -Method Get
     try {
-        $rawStream = ($response.PSObject.Properties.Match('RawContentStream') | Select-Object -ExpandProperty Value -First 1) -as [System.IO.MemoryStream]
-        $rawBytes = [byte[]]@($rawStream | Where-Object -Property Length -GT -Value 0 | ForEach-Object -MemberName ToArray)
-        $content = @{
-            $false = $response.Content
-            $true  = $rawBytes
-        }[$rawBytes.Length -gt 0]
-        if ($content -is [byte[]]) {
-            return $content
-        } else {
-            return [System.Text.Encoding]::UTF8.GetBytes($content)
+        $rawStreamProp = $response.PSObject.Properties['RawContentStream']
+        $rawStream = if ($null -ne $rawStreamProp) { $rawStreamProp.Value -as [System.IO.MemoryStream] } else { $null }
+        if ($null -ne $rawStream -and $rawStream.Length -gt 0) {
+            $PSCmdlet.WriteObject([byte[]]($rawStream.ToArray()), $false)
+            return
         }
+        $content = $response.Content
+        if ($content -is [byte[]]) {
+            $PSCmdlet.WriteObject($content, $false)
+            return
+        }
+        $PSCmdlet.WriteObject([System.Text.Encoding]::UTF8.GetBytes([string]$content), $false)
     } finally {
         if ($response -is [System.IDisposable]) {
             $response.Dispose()
@@ -160,10 +234,12 @@ function Get-BridgeCachedImageBytes {
     $cacheKey = Get-BridgeImageCacheKey -Url $Url
     [byte[]]$cachedBytes = $null
     if ($script:BridgeImageBytesByUrl.TryGetValue($cacheKey, [ref]$cachedBytes) -and $null -ne $cachedBytes -and $cachedBytes.Count -gt 0) {
-        return [byte[]]$cachedBytes
+        $PSCmdlet.WriteObject($cachedBytes, $false)
+        return
     }
 
-    return [byte[]](Get-BridgeImageBuffer -Url $Url -TimeoutSec $TimeoutSec)
+    [byte[]]$downloadedBytes = Get-BridgeImageBuffer -Url $Url -TimeoutSec $TimeoutSec
+    $PSCmdlet.WriteObject($downloadedBytes, $false)
 }
 
 <#
@@ -180,17 +256,18 @@ The raw or resolved URL string to sanitize for diagnostic output.
 The trusted base URL used to resolve relative and scheme-relative image URLs.
 #>
 function Get-BridgeSanitizedDisplayUrl {
-    [CmdletBinding()]
-    [OutputType([string])]
     param (
-        [Parameter(Mandatory)][AllowEmptyString()][string]$Url,
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$BaseUrl
+        [string]$Url,
+        [string]$BaseUrl
     )
 
     if ([string]::IsNullOrWhiteSpace($Url)) {
         return '<unparseable-uri>'
     }
-    $baseUri = [uri]("$($BaseUrl.TrimEnd('/'))/")
+    if ($BaseUrl -cne $script:LastBaseUrlString) {
+        Resolve-BridgeCachedBaseUri -BaseUrl $BaseUrl
+    }
+    $baseUri = $script:LastBaseUriObject
     $parsedUri = $null
     $resolved = [uri]::TryCreate($baseUri, $Url, [ref]$parsedUri)
     if (-not $resolved -or $null -eq $parsedUri -or -not $parsedUri.IsAbsoluteUri) {
@@ -222,23 +299,29 @@ The raw image src attribute value from the bridge webpage.
 The calling PSCmdlet used to emit INVALID_IMAGE_HOST terminating errors.
 #>
 function Resolve-BridgeTrustedImageUrl {
-    [CmdletBinding()]
-    [OutputType([string])]
     param (
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$BaseUrl,
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ImageSrc,
-        [Parameter(Mandatory)][ValidateNotNull()][System.Management.Automation.PSCmdlet]$Cmdlet
+        [string]$BaseUrl,
+        [string]$ImageSrc,
+        [System.Management.Automation.PSCmdlet]$Cmdlet
     )
 
-    $baseUri = [uri]("$($BaseUrl.TrimEnd('/'))/")
-    $baseHost = $baseUri.Host -replace '^www\.', ''
+    if ($BaseUrl -cne $script:LastBaseUrlString) {
+        Resolve-BridgeCachedBaseUri -BaseUrl $BaseUrl
+    }
+    $baseUri = $script:LastBaseUriObject
+    $baseHost = $script:LastBaseHostStripped
     $imageUriObj = $null
     $resolved = [uri]::TryCreate($baseUri, $ImageSrc, [ref]$imageUriObj)
+    $imageHost = if ($resolved) {
+        if ($imageUriObj.Host.StartsWith('www.', [System.StringComparison]::OrdinalIgnoreCase)) { $imageUriObj.Host.Substring(4) } else { $imageUriObj.Host }
+    } else {
+        ''
+    }
     $isTrusted = $resolved -and
         $imageUriObj.Scheme -eq 'https' -and
         $imageUriObj.Port -eq $baseUri.Port -and
         [string]::IsNullOrEmpty($imageUriObj.UserInfo) -and
-        (($imageUriObj.Host -replace '^www\.', '') -eq $baseHost)
+        [string]::Equals($imageHost, $baseHost, [System.StringComparison]::OrdinalIgnoreCase)
     if (-not $isTrusted) {
         $displayUrl = Get-BridgeSanitizedDisplayUrl -Url $ImageSrc -BaseUrl $BaseUrl
         $Cmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(
@@ -293,36 +376,32 @@ function Get-BridgeStatusObject {
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Location,
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Status,
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Timestamp,
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ImageSrc, [Parameter()][ValidateScript({
-                if ([string]::IsNullOrEmpty($_) -or [Uri]::IsWellFormedUriString($_, [UriKind]::Absolute)) {
-                    $true
-                } else {
-                    throw "The parameter '$_' is not a valid absolute URI."
-                }
-            })][string]$BaseUrl,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ImageSrc,
+        [Parameter()][ValidateNotNull()][string]$BaseUrl,
         [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration
     )
 
-
-    if (-not $BaseUrl) {
+    if ([string]::IsNullOrEmpty($BaseUrl)) {
         $BaseUrl = $Configuration.Urls.BaseImage
+    } elseif (-not [Uri]::IsWellFormedUriString($BaseUrl, [UriKind]::Absolute)) {
+        throw [System.ArgumentException]::new("The parameter '$BaseUrl' is not a valid absolute URI.", 'BaseUrl')
     }
     $ImageUrl = Resolve-BridgeTrustedImageUrl -BaseUrl $BaseUrl -ImageSrc $ImageSrc -Cmdlet $PSCmdlet
 
     $ImageHash = $null
     if ($Status -eq $Configuration.Statuses.ClosedWithSchedule) {
         try {
-            $bytes = Get-BridgeImageBuffer -Url $ImageUrl -TimeoutSec $Configuration.Defaults.HttpRequestTimeout
+            [byte[]]$bytes = Get-BridgeImageBuffer -Url $ImageUrl -TimeoutSec $Configuration.Defaults.HttpRequestTimeout
             $ImageHash = Get-BridgeImageMd5Hash -Bytes $bytes
-            Save-BridgeImageCacheEntry -Url $ImageUrl -Bytes $bytes
+            Save-BridgeImageCacheEntry -Url $ImageUrl -Bytes $bytes -ImageHash $ImageHash
         } catch {
             $cacheKey = Get-BridgeImageCacheKey -Url $ImageUrl
             $null = $script:BridgeImageCacheOrder.Remove($cacheKey)
             $null = $script:BridgeImageBytesByUrl.Remove($cacheKey)
+            $null = $script:BridgeImageHashByUrl.Remove($cacheKey)
             $safeImageUrl = Get-BridgeSanitizedDisplayUrl -Url $ImageUrl -BaseUrl $BaseUrl
-            $safeErrorMessage = [regex]::Replace(
+            $safeErrorMessage = $script:ErrorUrlSanitizeRegex.Replace(
                 [string]$_.Exception.Message,
-                '(?i)(?:(?:[a-z][a-z0-9+.-]*:)?//|mailto:)[^\s''")<>]+',
                 { param($match) Get-BridgeSanitizedDisplayUrl -Url $match.Value -BaseUrl $BaseUrl }
             )
             $writeBridgeLogSplat = @{

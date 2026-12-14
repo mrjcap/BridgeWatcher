@@ -30,7 +30,10 @@ function Send-BridgePushoverRequest {
     )
 
 
-    [ValidateScript({ ([uri]$_).Scheme -eq 'https' -and [string]::IsNullOrEmpty(([uri]$_).UserInfo) })][string]$pushoverApiUrl = $Configuration.Urls.PushoverApi
+    $pushoverApiUrl = [string]$Configuration.Urls.PushoverApi
+    if (-not (Test-BridgeHttpsUrl -Url $pushoverApiUrl)) {
+        throw [System.ArgumentException]::new('The Pushover API URL must be an absolute HTTPS URL without embedded credentials.')
+    }
 
     $errorMessagePrefix = $Configuration.PushoverMessages.SendFailed
 

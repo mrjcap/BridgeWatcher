@@ -12,17 +12,56 @@ The value to assign.
 #>
 function Set-BridgeEntryProperty {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Updates an in-memory bridge status object without external side effects.')]
-    [CmdletBinding()]
     param(
-        [Parameter(Mandatory)][ValidateNotNull()][object]$Entry,
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$PropertyName,
-        [Parameter()][AllowNull()][object]$Value
+        [object]$Entry,
+        [string]$PropertyName,
+        [object]$Value
     )
     if ($Entry -is [System.Collections.IDictionary]) {
         $Entry[$PropertyName] = $Value
     } else {
-        $Entry | Add-Member -MemberType NoteProperty -Name $PropertyName -Value $Value -Force
+        $Entry.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new($PropertyName, $Value))
     }
+}
+
+$script:BridgeOcrMetadataProps = @('ScheduleState', 'From', 'To', 'ClosedFor', 'OpensIn', 'Note1', 'Note2')
+
+<#
+.SYNOPSIS
+Extracts the standard OCR schedule properties from a dictionary or PSObject into a hashtable.
+
+.DESCRIPTION
+Reads all seven schedule metadata keys in a single pass without StrictMode errors or repeated per-property helper calls.
+
+.PARAMETER InputObject
+The OCR result dictionary or PSObject to inspect.
+#>
+function Get-BridgeOcrFieldMap {
+    param (
+        [object]$InputObject
+    )
+
+    $map = @{
+        ScheduleState = $null
+        From          = $null
+        To            = $null
+        ClosedFor     = $null
+        OpensIn       = $null
+        Note1         = $null
+        Note2         = $null
+    }
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        foreach ($k in $script:BridgeOcrMetadataProps) {
+            $map[$k] = $InputObject[$k]
+        }
+        return $map
+    }
+    foreach ($p in $InputObject.PSObject.Properties) {
+        if ($map.ContainsKey($p.Name)) {
+            $map[$p.Name] = $p.Value
+        }
+    }
+    return $map
 }
 
 <#
@@ -38,15 +77,18 @@ The parsed OCR schedule.
 function Set-BridgeEntryOcrMetadata {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Ενημερώνει μόνο αντικείμενο στη μνήμη χωρίς εξωτερικές αλλαγές συστήματος.')]
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Το Metadata αποτελεί καθιερωμένο συλλογικό όρο.')]
-    [CmdletBinding()]
     param(
         [Parameter(Mandatory)][ValidateNotNull()][object]$Entry,
         [Parameter(Mandatory)][ValidateNotNull()][object]$OcrResult
     )
-    $ocrProperties = @('ScheduleState', 'From', 'To', 'ClosedFor', 'OpensIn', 'Note1', 'Note2')
-    foreach ($prop in $ocrProperties) {
-        $val = Get-BridgeOptionalProperty -InputObject $OcrResult -PropertyName $prop
-        Set-BridgeEntryProperty -Entry $Entry -PropertyName $prop -Value $val
+    $fields = Get-BridgeOcrFieldMap -InputObject $OcrResult
+    $entryIsDict = $Entry -is [System.Collections.IDictionary]
+    foreach ($prop in $script:BridgeOcrMetadataProps) {
+        if ($entryIsDict) {
+            $Entry[$prop] = $fields[$prop]
+        } else {
+            $Entry.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new($prop, $fields[$prop]))
+        }
     }
     $entryHash = Get-BridgeOptionalProperty -InputObject $Entry -PropertyName 'ImageHash'
     $ocrHash = Get-BridgeOptionalProperty -InputObject $OcrResult -PropertyName 'ImageHash'
@@ -71,13 +113,14 @@ function Get-BridgeScheduledNotificationContent {
         [Parameter(Mandatory)][ValidateNotNull()][object]$OcrResult
     )
 
-    $fromVal = Get-BridgeOptionalProperty -InputObject $OcrResult -PropertyName 'From'
-    $toVal = Get-BridgeOptionalProperty -InputObject $OcrResult -PropertyName 'To'
-    $closedForVal = Get-BridgeOptionalProperty -InputObject $OcrResult -PropertyName 'ClosedFor'
-    $opensInVal = Get-BridgeOptionalProperty -InputObject $OcrResult -PropertyName 'OpensIn'
-    $note1Val = Get-BridgeOptionalProperty -InputObject $OcrResult -PropertyName 'Note1'
-    $note2Val = Get-BridgeOptionalProperty -InputObject $OcrResult -PropertyName 'Note2'
-    $scheduleState = Get-BridgeOptionalProperty -InputObject $OcrResult -PropertyName 'ScheduleState'
+    $fields = Get-BridgeOcrFieldMap -InputObject $OcrResult
+    $fromVal = $fields['From']
+    $toVal = $fields['To']
+    $closedForVal = $fields['ClosedFor']
+    $opensInVal = $fields['OpensIn']
+    $note1Val = $fields['Note1']
+    $note2Val = $fields['Note2']
+    $scheduleState = $fields['ScheduleState']
 
     $isExpired = ($scheduleState -eq 'Expired') -or ($closedForVal -eq 'Ολοκληρώθηκε')
     $isFuture = (-not $isExpired) -and (($scheduleState -eq 'Future') -or ($note2Val -match 'θα κλείσει'))

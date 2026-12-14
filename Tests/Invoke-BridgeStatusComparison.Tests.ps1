@@ -569,9 +569,9 @@ Describe -Name 'Invoke-BridgeStatusComparison - Ειδοποιήσεις' -Fixtu
 
     }
 
-    It -Name 'Γράφει Write-Verbose όταν δεν υπάρχουν διαφορές (mocked Compare-Object)' -Test {
+    It -Name 'Γράφει Write-Verbose όταν δεν υπάρχουν διαφορές (mocked raw diff)' -Test {
 
-        Mock -CommandName Compare-Object -MockWith { @() }
+        Mock -CommandName Get-BridgeRawComparisonDiff -MockWith { @() }
 
         $state = @{
 
@@ -822,7 +822,7 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
 
         It -Name 'γράφει εξαίρεση στο log όταν αποτυγχάνει εσωτερικά' -Test {
 
-            Mock -CommandName Compare-Object -MockWith { throw 'mock fail' }
+            Mock -CommandName Get-BridgeRawComparisonDiff -MockWith { throw 'mock fail' }
 
             { Invoke-BridgeStatusComparison @defaultParams -PreviousState @(@{ GefyraName = 'X'; GefyraStatus = 'Y' }) -CurrentState @(@{ GefyraName = 'X'; GefyraStatus = 'Y' }) } | Should -Throw
 

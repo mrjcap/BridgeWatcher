@@ -1,4 +1,62 @@
-﻿<#
+﻿$script:InfoPhpImagePattern = 'info\.php\?\d+'
+$script:ScheduleImageSrcPattern = '(?:^|/)image-bridge-open-with-schedule[^/?#]*\.php(?:[?#]|$)'
+$script:StatusPatternStrings = @{
+    Maintenance        = 'image-bridge-close-for-maintenance\.php(\?\d+)?'
+    SchedulePoseidonia = 'image-bridge-open-with-schedule-posidonia\.php(\?\d+)?'
+    ScheduleIsthmia    = 'image-bridge-open-with-schedule-isthmia\.php(\?\d+)?'
+    AlwaysClose        = 'image-bridge-always-close\.php(\?\d+)?'
+    OpenNoSchedule     = 'image-bridge-open-no-schedule\.php(\?\d+)?'
+}
+
+<#
+.SYNOPSIS
+Matches bridge images against ordered status patterns and detects auxiliary info and schedule images in one call.
+
+.DESCRIPTION
+Scans BridgeImages for info.php and schedule image flags while locating the first matching status pattern without per-pattern helper calls.
+
+.PARAMETER BridgeImages
+The bridge image entries extracted from a location panel.
+
+.PARAMETER StatusPatterns
+Ordered map of localized status labels to regex pattern strings.
+#>
+function Find-BridgeStatusPatternMatch {
+    param (
+        [object[]]$BridgeImages,
+        [System.Collections.IDictionary]$StatusPatterns
+    )
+
+    $hasInfo = $false
+    $hasSchedule = $false
+    $srcs = [string[]]::new($BridgeImages.Count)
+    for ($i = 0; $i -lt $BridgeImages.Count; $i++) {
+        $s = [string]$BridgeImages[$i].src
+        $srcs[$i] = $s
+        if ($s -match $script:InfoPhpImagePattern) {
+            $hasInfo = $true
+        }
+        if ($s -match $script:ScheduleImageSrcPattern) {
+            $hasSchedule = $true
+        }
+    }
+    foreach ($statusEntry in $StatusPatterns.GetEnumerator()) {
+        $pattern = [string]$statusEntry.Value
+        for ($i = 0; $i -lt $srcs.Length; $i++) {
+            if ($srcs[$i] -match $pattern) {
+                return @{
+                    Status      = $statusEntry.Key
+                    Image       = $BridgeImages[$i]
+                    HasInfo     = $hasInfo
+                    HasSchedule = $hasSchedule
+                }
+            }
+        }
+    }
+    return $null
+}
+
+<#
 .SYNOPSIS
 Αντιστοιχίζει τις εικόνες μιας τοποθεσίας με την ενεργή κατάσταση γέφυρας.
 
@@ -33,42 +91,29 @@ function Resolve-BridgeLocationStatus {
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$BaseUrl,
         [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration
     )
-    $hasInfoImage = [bool]($BridgeImages | Where-Object -FilterScript { $_.src -match 'info\.php\?\d+' })
-    foreach ($statusEntry in $StatusPatterns.GetEnumerator()) {
-        $status = $statusEntry.Key
-        $pattern = $statusEntry.Value
-        $image = $BridgeImages | Where-Object -FilterScript { $_.src -match $pattern } | Select-Object -First 1
-        if ($image) {
-            if ($status -eq $Configuration.Statuses.Open -and -not $hasInfoImage) {
-                $writeBridgeLogSplat = @{
-                    Stage   = 'Ανάλυση'
-                    Message = "Λείπει η εικόνα info.php για $Location ($status). Η γέφυρα θα θεωρηθεί Ανοιχτή, αλλά ενδέχεται να υπάρχει σφάλμα."
-                    Level   = 'Warning'
-                }
-                Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Missing info image log write failed'
-            }
-            $writeBridgeLogSplat = @{
-                Stage   = 'Ανάλυση'
-                Message = "✅ Εντοπίστηκε: Γέφυρα: $Location Κατάσταση: $status"
-                Level   = 'Debug'
-            }
-            Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Bridge detection log write failed'
-            $newBridgeStatusObjectSplat = @{
-                Location      = $Location
-                Status        = $status
-                Timestamp     = $Timestamp
-                ImageSrc      = $image.src
-                BaseUrl       = $BaseUrl
-                Configuration = $Configuration
-            }
-            $entry = Get-BridgeStatusObject @newBridgeStatusObjectSplat
-            if ($status -eq $Configuration.Statuses.Open -and ($BridgeImages.src -match '(?:^|/)image-bridge-open-with-schedule[^/?#]*\.php(?:[?#]|$)')) {
-                $entry | Add-Member -NotePropertyName HasScheduleImage -NotePropertyValue $true
-            }
-            return $entry
-        }
+    $match = Find-BridgeStatusPatternMatch -BridgeImages $BridgeImages -StatusPatterns $StatusPatterns
+    if ($null -eq $match) {
+        return $null
     }
-    return $null
+    $status = $match.Status
+    $isOpen = $status -eq $Configuration.Statuses.Open
+    if ($isOpen -and -not $match.HasInfo) {
+        Write-BridgeLogSafe -Stage 'Ανάλυση' -Message "Λείπει η εικόνα info.php για $Location ($status). Η γέφυρα θα θεωρηθεί Ανοιχτή, αλλά ενδέχεται να υπάρχει σφάλμα." -Level 'Warning' -Configuration $Configuration -WarningPrefix 'Missing info image log write failed'
+    }
+    Write-BridgeLogSafe -Stage 'Ανάλυση' -Message "✅ Εντοπίστηκε: Γέφυρα: $Location Κατάσταση: $status" -Level 'Debug' -Configuration $Configuration -WarningPrefix 'Bridge detection log write failed'
+    $newBridgeStatusObjectSplat = @{
+        Location      = $Location
+        Status        = $status
+        Timestamp     = $Timestamp
+        ImageSrc      = $match.Image.src
+        BaseUrl       = $BaseUrl
+        Configuration = $Configuration
+    }
+    $entry = Get-BridgeStatusObject @newBridgeStatusObjectSplat
+    if ($isOpen -and $match.HasSchedule) {
+        $entry.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new('HasScheduleImage', $true))
+    }
+    return $entry
 }
 
 <#
@@ -107,87 +152,57 @@ function Get-BridgeStatusFromHtml {
     $baseUrl = $Configuration.Urls.BaseImage
     $patterns = [ordered]@{
         'poseidonia' = [ordered]@{
-            ($Configuration.Statuses.ClosedForMaintenance) = 'image-bridge-close-for-maintenance\.php(\?\d+)?'
-            ($Configuration.Statuses.ClosedWithSchedule)   = 'image-bridge-open-with-schedule-posidonia\.php(\?\d+)?'
-            ($Configuration.Statuses.PermanentlyClosed)    = 'image-bridge-always-close\.php(\?\d+)?'
-            ($Configuration.Statuses.Open)                 = 'image-bridge-open-no-schedule\.php(\?\d+)?'
+            ($Configuration.Statuses.ClosedForMaintenance) = $script:StatusPatternStrings.Maintenance
+            ($Configuration.Statuses.ClosedWithSchedule)   = $script:StatusPatternStrings.SchedulePoseidonia
+            ($Configuration.Statuses.PermanentlyClosed)    = $script:StatusPatternStrings.AlwaysClose
+            ($Configuration.Statuses.Open)                 = $script:StatusPatternStrings.OpenNoSchedule
         }
         'isthmia'    = [ordered]@{
-            ($Configuration.Statuses.ClosedForMaintenance) = 'image-bridge-close-for-maintenance\.php(\?\d+)?'
-            ($Configuration.Statuses.ClosedWithSchedule)   = 'image-bridge-open-with-schedule-isthmia\.php(\?\d+)?'
-            ($Configuration.Statuses.PermanentlyClosed)    = 'image-bridge-always-close\.php(\?\d+)?'
-            ($Configuration.Statuses.Open)                 = 'image-bridge-open-no-schedule\.php(\?\d+)?'
+            ($Configuration.Statuses.ClosedForMaintenance) = $script:StatusPatternStrings.Maintenance
+            ($Configuration.Statuses.ClosedWithSchedule)   = $script:StatusPatternStrings.ScheduleIsthmia
+            ($Configuration.Statuses.PermanentlyClosed)    = $script:StatusPatternStrings.AlwaysClose
+            ($Configuration.Statuses.Open)                 = $script:StatusPatternStrings.OpenNoSchedule
         }
     }
     $result = [System.Collections.Generic.List[PSCustomObject]]::new()
-    foreach ($location in $patterns.Keys) {
-        $writeBridgeLogSplat = @{
-            Stage   = 'Ανάλυση'
-            Message = "➤ Επεξεργασία: $location"
-            Level   = 'Debug'
-        }
-        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Location processing log write failed'
-        $getBridgeImagesSplat = @{
-            HtmlContent   = $Html
-            Location      = $location
-            Configuration = $Configuration
-        }
-        $bridgeImages = Get-BridgeImage @getBridgeImagesSplat
-        if (-not $bridgeImages) {
-            $writeBridgeLogSplat = @{
-                Stage   = 'Σφάλμα'
-                Message = "❌ Δεν εντοπίστηκαν εικόνες για $location"
-                Level   = 'Warning'
+    Enter-BridgeLogBatch
+    try {
+        foreach ($location in $patterns.Keys) {
+            Write-BridgeLogSafe -Stage 'Ανάλυση' -Message "➤ Επεξεργασία: $location" -Level 'Debug' -Configuration $Configuration -WarningPrefix 'Location processing log write failed'
+            $bridgeImages = Get-BridgeImage -HtmlContent $Html -Location $location -Configuration $Configuration
+            if (-not $bridgeImages) {
+                Write-BridgeLogSafe -Stage 'Σφάλμα' -Message "❌ Δεν εντοπίστηκαν εικόνες για $location" -Level 'Warning' -Configuration $Configuration -WarningPrefix 'Missing bridge images log write failed'
+                $errorRecord = [System.Management.Automation.ErrorRecord]::new(
+                    ([System.Exception]::new("Δεν βρέθηκαν εικόνες για το $location.")),
+                    'BridgeImagesNotFound',
+                    [System.Management.Automation.ErrorCategory]::ObjectNotFound,
+                    $location
+                )
+                $PSCmdlet.WriteError($errorRecord)
+                continue
             }
-            Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Missing bridge images log write failed'
-            $errorRecord = [System.Management.Automation.ErrorRecord]::new(
-                ([System.Exception]::new("Δεν βρέθηκαν εικόνες για το $location.")),
-                'BridgeImagesNotFound',
-                [System.Management.Automation.ErrorCategory]::ObjectNotFound,
-                $location
-            )
-            $PSCmdlet.WriteError($errorRecord)
-            continue
-        }
-        $writeBridgeLogSplat = @{
-            Stage   = 'Ανάλυση'
-            Message = '✔ Εικόνες:'
-            Level   = 'Debug'
-        }
-        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Bridge image list header log write failed'
-        $imageList = ($bridgeImages | ForEach-Object -Process { "  • $(Get-BridgeSanitizedDisplayUrl -Url ([string]$_.src) -BaseUrl $baseUrl)" }) -join "`n"
-        $writeBridgeLogSplat = @{
-            Stage   = 'Ανάλυση'
-            Message = $imageList
-            Level   = 'Debug'
-        }
-        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Bridge image list log write failed'
-        $resolveLocationSplat = @{
-            Location       = $location
-            BridgeImages   = @($bridgeImages)
-            StatusPatterns = $patterns[$location]
-            Timestamp      = $Timestamp
-            BaseUrl        = $baseUrl
-            Configuration  = $Configuration
-        }
-        $statusObject = Resolve-BridgeLocationStatus @resolveLocationSplat
-        if ($null -ne $statusObject) {
-            $result.Add($statusObject)
-        } else {
-            $writeBridgeLogSplat = @{
-                Stage   = 'Σφάλμα'
-                Message = "❌ Δεν βρέθηκε έγκυρη εικόνα κατάστασης για $location"
-                Level   = 'Warning'
+            Write-BridgeLogSafe -Stage 'Ανάλυση' -Message '✔ Εικόνες:' -Level 'Debug' -Configuration $Configuration -WarningPrefix 'Bridge image list header log write failed'
+            $imageLines = [System.Collections.Generic.List[string]]::new()
+            foreach ($imgEntry in $bridgeImages) {
+                $imageLines.Add("  • $(Get-BridgeSanitizedDisplayUrl -Url ([string]$imgEntry.src) -BaseUrl $baseUrl)")
             }
-            Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Invalid bridge status pattern log write failed'
-            $errorRecord = [System.Management.Automation.ErrorRecord]::new(
-                ([System.Exception]::new("Δεν βρέθηκε έγκυρη εικόνα κατάστασης για το $location.")),
-                'BridgeStatusPatternNotFound',
-                [System.Management.Automation.ErrorCategory]::ParserError,
-                $location
-            )
-            $PSCmdlet.WriteError($errorRecord)
+            Write-BridgeLogSafe -Stage 'Ανάλυση' -Message ($imageLines -join "`n") -Level 'Debug' -Configuration $Configuration -WarningPrefix 'Bridge image list log write failed'
+            $statusObject = Resolve-BridgeLocationStatus -Location $location -BridgeImages @($bridgeImages) -StatusPatterns $patterns[$location] -Timestamp $Timestamp -BaseUrl $baseUrl -Configuration $Configuration
+            if ($null -ne $statusObject) {
+                $result.Add($statusObject)
+            } else {
+                Write-BridgeLogSafe -Stage 'Σφάλμα' -Message "❌ Δεν βρέθηκε έγκυρη εικόνα κατάστασης για $location" -Level 'Warning' -Configuration $Configuration -WarningPrefix 'Invalid bridge status pattern log write failed'
+                $errorRecord = [System.Management.Automation.ErrorRecord]::new(
+                    ([System.Exception]::new("Δεν βρέθηκε έγκυρη εικόνα κατάστασης για το $location.")),
+                    'BridgeStatusPatternNotFound',
+                    [System.Management.Automation.ErrorCategory]::ParserError,
+                    $location
+                )
+                $PSCmdlet.WriteError($errorRecord)
+            }
         }
+    } finally {
+        Exit-BridgeLogBatch
     }
     return $result.ToArray()
 }

@@ -1,4 +1,8 @@
-﻿<#
+﻿$script:OcrTokenRegex = [regex]::new('\d+/\d+/\d+\s+\d+:\d+(?::\d+)*', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+$script:OcrRangeRegex = [regex]::new('(?i)(?<From>\d+/\d+/\d+\s+\d+:\d+(?::\d+)*)\s*(?:[-–—]|έως|εως|μέχρι|μεχρι|to)\s*(?<To>\d+/\d+/\d+\s+\d+:\d+(?::\d+)*)', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+$script:OcrWhitespaceRegex = [regex]::new('\s+', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+
+<#
 .SYNOPSIS
 Εξάγει χρονικό εύρος από κείμενο OCR.
 
@@ -23,9 +27,8 @@ function ConvertTo-BridgeTimeRange {
     )
     try {
         $text = $Lines -join ' '
-        $tokenPattern = '\d+/\d+/\d+\s+\d+:\d+(?::\d+)*'
 
-        $bmatches = [regex]::Matches($text, $tokenPattern)
+        $bmatches = $script:OcrTokenRegex.Matches($text)
 
         if ($bmatches.Count -lt 2) {
             Write-Verbose -Message "Δεν βρέθηκαν επαρκείς ημερομηνίες και ώρες για ανάλυση στο κείμενο OCR."
@@ -35,18 +38,17 @@ function ConvertTo-BridgeTimeRange {
         $culture = [System.Globalization.CultureInfo]::InvariantCulture
 
         if ($bmatches.Count -gt 2) {
-            $rangePattern = "(?i)(?<From>$tokenPattern)\s*(?:[-–—]|έως|εως|μέχρι|μεχρι|to)\s*(?<To>$tokenPattern)"
-            $rangeMatch = [regex]::Match($text, $rangePattern)
+            $rangeMatch = $script:OcrRangeRegex.Match($text)
             if ($rangeMatch.Success) {
-                $dateStr1 = $rangeMatch.Groups['From'].Value -replace '\s+', ' '
-                $dateStr2 = $rangeMatch.Groups['To'].Value -replace '\s+', ' '
+                $dateStr1 = $script:OcrWhitespaceRegex.Replace($rangeMatch.Groups['From'].Value, ' ')
+                $dateStr2 = $script:OcrWhitespaceRegex.Replace($rangeMatch.Groups['To'].Value, ' ')
             } else {
-                $dateStr1 = $bmatches[$bmatches.Count - 2].Value -replace '\s+', ' '
-                $dateStr2 = $bmatches[$bmatches.Count - 1].Value -replace '\s+', ' '
+                $dateStr1 = $script:OcrWhitespaceRegex.Replace($bmatches[$bmatches.Count - 2].Value, ' ')
+                $dateStr2 = $script:OcrWhitespaceRegex.Replace($bmatches[$bmatches.Count - 1].Value, ' ')
             }
         } else {
-            $dateStr1 = $bmatches[0].Value -replace '\s+', ' '
-            $dateStr2 = $bmatches[1].Value -replace '\s+', ' '
+            $dateStr1 = $script:OcrWhitespaceRegex.Replace($bmatches[0].Value, ' ')
+            $dateStr2 = $script:OcrWhitespaceRegex.Replace($bmatches[1].Value, ' ')
         }
 
         $date1 = [datetime]::ParseExact($dateStr1, 'dd/MM/yyyy HH:mm', $culture)

@@ -1,4 +1,245 @@
-﻿<#
+﻿$script:BridgeLockHashByInput = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+$script:BridgeLockPathByKey = [System.Collections.Generic.Dictionary[string, hashtable]]::new([System.StringComparer]::Ordinal)
+$script:BridgeLogUtf8Bom = [System.Text.UTF8Encoding]::new($true)
+$script:BridgeLogUtf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$script:BridgeLogBatchDepth = 0
+$script:BridgeLogBatchByPath = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]]::new([System.StringComparer]::Ordinal)
+$script:BridgeLogBatchDirByPath = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+$script:BridgeLogLastRawDir = $null
+$script:BridgeLogLastResolvedDir = $null
+$script:BridgeLogLastDateTicks = [long]-1
+$script:BridgeLogLastDateStr = $null
+$script:BridgeLogLastSecondTicks = [long]-1
+$script:BridgeLogLastTimeStr = $null
+$script:BridgeLogLastPathDir = $null
+$script:BridgeLogLastPathDateTicks = [long]-1
+$script:BridgeLogLastLogPath = $null
+$script:BridgeLogBatchActivePath = $null
+$script:BridgeLogBatchActiveList = $null
+
+<#
+.SYNOPSIS
+Begins a nested scoped log batch so synchronous bursts of log lines flush in one locked disk append.
+
+.DESCRIPTION
+Increments the module-scoped log batch depth counter. Nested calls remain balanced with Exit-BridgeLogBatch.
+
+.OUTPUTS
+None.
+#>
+function Enter-BridgeLogBatch {
+    $script:BridgeLogBatchDepth++
+}
+
+<#
+.SYNOPSIS
+Flushes any buffered log entries to their daily log files under Wait-BridgePathLock.
+
+.DESCRIPTION
+Drains the in-memory log batch buffers and appends each file's queued lines in a single locked File.AppendAllText operation, emitting a warning instead of throwing if a flush fails.
+
+.OUTPUTS
+None.
+#>
+function Write-BridgeLogBatchFlush {
+    if ($script:BridgeLogBatchByPath.Count -eq 0) {
+        return
+    }
+
+    $pendingItems = [System.Collections.Generic.List[object]]::new($script:BridgeLogBatchByPath.Count)
+    foreach ($entry in $script:BridgeLogBatchByPath.GetEnumerator()) {
+        $pendingItems.Add(@{
+            LogPath = $entry.Key
+            LogDir  = $script:BridgeLogBatchDirByPath[$entry.Key]
+            Line    = ($entry.Value.ToArray() -join [System.Environment]::NewLine)
+        })
+    }
+    $script:BridgeLogBatchByPath.Clear()
+    $script:BridgeLogBatchDirByPath.Clear()
+    $script:BridgeLogBatchActivePath = $null
+    $script:BridgeLogBatchActiveList = $null
+
+    foreach ($item in $pendingItems) {
+        $logPath = $item.LogPath
+        $logDir = $item.LogDir
+        $joinedLine = $item.Line
+        $lockStream = $null
+        $isNewDailyLog = $false
+        $flushFailure = $null
+        try {
+            Initialize-BridgeLogDirectory -LogDirectory $logDir -ErrorAction Stop
+            $lockStream = Wait-BridgePathLock -Prefix 'BridgeWatcherLog' -PathKey $logPath -TimeoutSeconds 30
+            $isNewDailyLog = -not [System.IO.File]::Exists($logPath)
+            Add-BridgeLogLine -Path $logPath -Line $joinedLine -IsNewFile $isNewDailyLog -ErrorAction Stop
+        } catch {
+            $flushFailure = $_
+        } finally {
+            if ($null -ne $lockStream) {
+                $lockStream.Dispose()
+            }
+        }
+        if ($null -ne $flushFailure) {
+            Write-Warning -Message "Failed to write to log file '$logPath': $($flushFailure.Exception.Message)"
+        } elseif ($isNewDailyLog) {
+            Remove-BridgeExpiredLogFile -LogDirectory $logDir
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+Ends a nested scoped log batch and flushes buffered lines when the outermost scope closes.
+
+.DESCRIPTION
+Decrements the module-scoped log batch depth counter and invokes Write-BridgeLogBatchFlush once depth returns to zero.
+
+.OUTPUTS
+None.
+#>
+function Exit-BridgeLogBatch {
+    if ($script:BridgeLogBatchDepth -gt 0) {
+        $script:BridgeLogBatchDepth--
+    }
+    if ($script:BridgeLogBatchDepth -eq 0) {
+        Write-BridgeLogBatchFlush
+    }
+}
+
+<#
+.SYNOPSIS
+Computes and caches the uppercase SHA-256 hex digest for a lock key input.
+
+.DESCRIPTION
+Returns a cached SHA-256 hex digest for the lowercased lock input string, evicting the cache when it reaches 64 entries so memory stays bounded.
+
+.PARAMETER InputKey
+The logical lock key string to hash.
+
+.OUTPUTS
+[string]
+#>
+function Get-BridgeLockHashHex {
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$InputKey
+    )
+
+    $normalizedKey = $InputKey.ToLowerInvariant()
+    $hashHex = $null
+    if ($script:BridgeLockHashByInput.TryGetValue($normalizedKey, [ref]$hashHex)) {
+        return $hashHex
+    }
+
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashHex = ([System.BitConverter]::ToString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($normalizedKey))) -replace '-')
+    } finally {
+        $sha256.Dispose()
+    }
+
+    if ($script:BridgeLockHashByInput.Count -ge 64) {
+        $script:BridgeLockHashByInput.Clear()
+    }
+    $script:BridgeLockHashByInput[$normalizedKey] = $hashHex
+    return $hashHex
+}
+
+<#
+.SYNOPSIS
+Ensures the target log directory exists on disk.
+
+.DESCRIPTION
+Creates the specified directory tree via .NET Directory.CreateDirectory when it does not already exist.
+
+.PARAMETER LogDirectory
+The resolved filesystem path of the log directory.
+
+.OUTPUTS
+None.
+#>
+function Initialize-BridgeLogDirectory {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$LogDirectory
+    )
+
+    if (-not [System.IO.Directory]::Exists($LogDirectory)) {
+        $null = [System.IO.Directory]::CreateDirectory($LogDirectory)
+    }
+}
+
+<#
+.SYNOPSIS
+Appends a single log line to the daily log file with UTF-8 BOM on creation.
+
+.DESCRIPTION
+Writes one formatted log entry terminated by Environment.NewLine using UTF-8 with BOM when creating a new daily file and UTF-8 without BOM when appending to an existing file.
+
+.PARAMETER Path
+The resolved filesystem path of the daily log file.
+
+.PARAMETER Line
+The formatted log entry text to append.
+
+.PARAMETER IsNewFile
+Indicates whether the log file did not exist prior to this append.
+
+.OUTPUTS
+None.
+#>
+function Add-BridgeLogLine {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Path,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Line,
+        [Parameter(Mandatory)][bool]$IsNewFile
+    )
+
+    $encoding = if ($IsNewFile) { $script:BridgeLogUtf8Bom } else { $script:BridgeLogUtf8NoBom }
+    [System.IO.File]::AppendAllText($Path, "$Line$([System.Environment]::NewLine)", $encoding)
+}
+
+<#
+.SYNOPSIS
+Resolves and caches the deterministic lock file path for a prefix and full target key.
+
+.DESCRIPTION
+Places the SHA-256 lock file beside the target when its parent directory exists (caching the result in a bounded 64-entry map), or falls back to the system temporary directory when the parent does not yet exist.
+
+.PARAMETER Prefix
+Short namespace prefix for the lock file name.
+
+.PARAMETER FullKey
+Normalized full filesystem path of the locked resource.
+
+.PARAMETER LockCacheKey
+Composite cache key combining Prefix and FullKey.
+#>
+function Resolve-BridgeLockFilePath {
+    param (
+        [string]$Prefix,
+        [string]$FullKey,
+        [string]$LockCacheKey
+    )
+
+    $parentDir = [System.IO.Path]::GetDirectoryName($FullKey)
+    $leafName = [System.IO.Path]::GetFileName($FullKey)
+    $useParentDir = -not [string]::IsNullOrEmpty($parentDir) -and -not [string]::IsNullOrEmpty($leafName) -and [System.IO.Directory]::Exists($parentDir)
+    $lockDir = if ($useParentDir) { $parentDir } else { [System.IO.Path]::GetTempPath() }
+    $hashInput = if ($useParentDir) { $leafName } else { $FullKey }
+    $hashHex = Get-BridgeLockHashHex -InputKey $hashInput
+    $lockPath = [System.IO.Path]::Combine($lockDir, ".${Prefix}_$hashHex.lock")
+    if ($useParentDir) {
+        if ($script:BridgeLockPathByKey.Count -ge 64) {
+            $script:BridgeLockPathByKey.Clear()
+        }
+        $script:BridgeLockPathByKey[$LockCacheKey] = @{ ParentDir = $parentDir; LockPath = $lockPath }
+    }
+    return $lockPath
+}
+
+<#
 .SYNOPSIS
 Acquires an exclusive cross-process file lock for a logical target file path.
 
@@ -27,20 +268,13 @@ function Wait-BridgePathLock {
     )
 
     $fullKey = [System.IO.Path]::GetFullPath($PathKey)
-    $parentDir = [System.IO.Path]::GetDirectoryName($fullKey)
-    $leafName = [System.IO.Path]::GetFileName($fullKey)
-    $useParentDir = -not [string]::IsNullOrEmpty($parentDir) -and -not [string]::IsNullOrEmpty($leafName) -and [System.IO.Directory]::Exists($parentDir)
-    $lockDir = if ($useParentDir) { $parentDir } else { [System.IO.Path]::GetTempPath() }
-    $hashInput = if ($useParentDir) { $leafName } else { $fullKey }
-
-    $sha256 = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $hashHex = ([System.BitConverter]::ToString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($hashInput.ToLowerInvariant()))) -replace '-')
-    } finally {
-        $sha256.Dispose()
+    $lockCacheKey = "$Prefix`0$fullKey"
+    $cachedEntry = $null
+    if ($script:BridgeLockPathByKey.TryGetValue($lockCacheKey, [ref]$cachedEntry) -and [System.IO.Directory]::Exists($cachedEntry.ParentDir)) {
+        $lockPath = $cachedEntry.LockPath
+    } else {
+        $lockPath = Resolve-BridgeLockFilePath -Prefix $Prefix -FullKey $fullKey -LockCacheKey $lockCacheKey
     }
-
-    $lockPath = Join-Path -Path $lockDir -ChildPath ".${Prefix}_$hashHex.lock"
     $lockStream = $null
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     while ($null -eq $lockStream) {
@@ -97,6 +331,185 @@ function Remove-BridgeExpiredLogFile {
 
 <#
 .SYNOPSIS
+Resolves a configured log directory path and caches rooted filesystem paths.
+
+.DESCRIPTION
+Translates RawLogDirectory via GetUnresolvedProviderPathFromPSPath and caches absolute filesystem paths (excluding PowerShell drives such as TestDrive) to avoid repeated provider resolution during poll bursts.
+
+.PARAMETER RawLogDirectory
+The raw LogDirectory string from configuration defaults.
+#>
+function Resolve-BridgeLogDirectory {
+    param (
+        [string]$RawLogDirectory
+    )
+
+    $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RawLogDirectory)
+    $isWinRooted = $RawLogDirectory.Length -ge 3 -and $RawLogDirectory[1] -eq ':' -and ($RawLogDirectory[2] -eq '\' -or $RawLogDirectory[2] -eq '/')
+    $isUnixRooted = $RawLogDirectory.Length -ge 1 -and $RawLogDirectory[0] -eq '/'
+    if ($isWinRooted -or $isUnixRooted) {
+        $script:BridgeLogLastRawDir = $RawLogDirectory
+        $script:BridgeLogLastResolvedDir = $resolved
+    }
+    return $resolved
+}
+
+<#
+.SYNOPSIS
+Resolves and caches the formatted date, second timestamp, and daily log file path for Write-BridgeLog.
+
+.DESCRIPTION
+Refreshes the cached yyyy-MM-dd date string, HH:mm:ss time string, and combined daily log path only when the current second or target directory changes.
+
+.PARAMETER Now
+The current DateTime reading.
+
+.PARAMETER SecondTicks
+The DateTime ticks truncated to whole seconds.
+
+.PARAMETER LogDirectory
+The resolved filesystem directory for daily log files.
+#>
+function Resolve-BridgeLogPathCache {
+    param (
+        [datetime]$Now,
+        [long]$SecondTicks,
+        [string]$LogDirectory
+    )
+
+    $dateTicks = $Now.Date.Ticks
+    if ($dateTicks -ne $script:BridgeLogLastDateTicks) {
+        $script:BridgeLogLastDateStr = $Now.ToString('yyyy-MM-dd')
+        $script:BridgeLogLastDateTicks = $dateTicks
+    }
+    if ($SecondTicks -ne $script:BridgeLogLastSecondTicks) {
+        $script:BridgeLogLastTimeStr = $Now.ToString('HH:mm:ss')
+        $script:BridgeLogLastSecondTicks = $SecondTicks
+    }
+    if ($dateTicks -ne $script:BridgeLogLastPathDateTicks -or $LogDirectory -cne $script:BridgeLogLastPathDir) {
+        $script:BridgeLogLastLogPath = [System.IO.Path]::Combine($LogDirectory, "BridgeWatcher-$($script:BridgeLogLastDateStr).log")
+        $script:BridgeLogLastPathDir = $LogDirectory
+        $script:BridgeLogLastPathDateTicks = $dateTicks
+    }
+}
+
+<#
+.SYNOPSIS
+Appends a log entry into the batch buffer dictionary for a daily log path and updates the active path cache.
+
+.DESCRIPTION
+Initializes the per-path list in BridgeLogBatchByPath on first encounter during a batch, caches it as the active batch target, and appends LogLine.
+
+.PARAMETER LogPath
+The resolved daily log file path.
+
+.PARAMETER LogDirectory
+The resolved log directory path.
+
+.PARAMETER LogLine
+The formatted log entry text to enqueue.
+#>
+function Add-BridgeLogBatchEntry {
+    param (
+        [string]$LogPath,
+        [string]$LogDirectory,
+        [string]$LogLine
+    )
+
+    $entries = $null
+    if (-not $script:BridgeLogBatchByPath.TryGetValue($LogPath, [ref]$entries)) {
+        $entries = [System.Collections.Generic.List[string]]::new()
+        $script:BridgeLogBatchByPath[$LogPath] = $entries
+        $script:BridgeLogBatchDirByPath[$LogPath] = $LogDirectory
+    }
+    $script:BridgeLogBatchActivePath = $LogPath
+    $script:BridgeLogBatchActiveList = $entries
+    $entries.Add($LogLine)
+}
+
+<#
+.SYNOPSIS
+Emits a formatted bridge log message to the matching PowerShell stream.
+
+.DESCRIPTION
+Dispatches Verbose, Debug, or Warning stream output for Write-BridgeLog while inheriting the caller's stream preferences.
+
+.PARAMETER Stage
+The operation stage label.
+
+.PARAMETER Message
+The sanitized single-line log message.
+
+.PARAMETER Level
+The PowerShell stream level (Verbose, Debug, or Warning).
+#>
+function Write-BridgeLogStream {
+    param (
+        [string]$Stage,
+        [string]$Message,
+        [string]$Level
+    )
+
+    $output = "[Bridge:$Stage] $Message"
+    switch ($Level) {
+        'Verbose' { Write-Verbose -Message $output }
+        'Debug' { Write-Debug -Message $output }
+        'Warning' { Write-Warning -Message $output }
+    }
+}
+
+<#
+.SYNOPSIS
+Appends a single log line directly to disk under Wait-BridgePathLock and prunes expired logs on daily rollover.
+
+.DESCRIPTION
+Handles unbatched Write-BridgeLog disk persistence, propagating I/O failures as terminating errors via the caller's PSCmdlet after emitting a warning.
+
+.PARAMETER LogDirectory
+The resolved filesystem path of the log directory.
+
+.PARAMETER LogPath
+The resolved filesystem path of the daily log file.
+
+.PARAMETER LogLine
+The formatted log entry text to append.
+
+.PARAMETER Cmdlet
+The calling PSCmdlet used to emit terminating errors on write failure.
+#>
+function Write-BridgeLogEntryToDisk {
+    param (
+        [string]$LogDirectory,
+        [string]$LogPath,
+        [string]$LogLine,
+        [System.Management.Automation.PSCmdlet]$Cmdlet
+    )
+
+    $lockStream = $null
+    $isNewDailyLog = $false
+    try {
+        Initialize-BridgeLogDirectory -LogDirectory $LogDirectory -ErrorAction Stop
+        $lockStream = Wait-BridgePathLock -Prefix 'BridgeWatcherLog' -PathKey $LogPath -TimeoutSeconds 30
+        $isNewDailyLog = -not [System.IO.File]::Exists($LogPath)
+        Add-BridgeLogLine -Path $LogPath -Line $LogLine -IsNewFile $isNewDailyLog -ErrorAction Stop
+    }
+    catch {
+        Write-Warning -Message "Failed to write to log file '$LogPath': $($_.Exception.Message)"
+        $Cmdlet.ThrowTerminatingError($_)
+    }
+    finally {
+        if ($null -ne $lockStream) {
+            $lockStream.Dispose()
+        }
+    }
+
+    if ($isNewDailyLog) {
+        Remove-BridgeExpiredLogFile -LogDirectory $LogDirectory
+    }
+}
+
+<#
+.SYNOPSIS
 Καταγράφει μηνύματα λειτουργίας του συστήματος.
 
 .DESCRIPTION
@@ -136,63 +549,37 @@ function Write-BridgeLog {
         [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration
     )
 
-    $Message = $Message -replace "`r`n", " " -replace "`n", " " -replace "`r", " "
-    $prefix = "[Bridge:$Stage]"
-    $output = "$prefix $Message"
-    switch ($Level) {
-        'Verbose' { Write-Verbose -Message $output }
-        'Debug' { Write-Debug -Message $output }
-        'Warning' { Write-Warning -Message $output }
+    if ($Message -match '[\r\n]') {
+        $Message = $Message -replace '\r\n|\r|\n', ' '
     }
-    $logDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Configuration.Defaults.LogDirectory)
-    $now = Get-Date
-    $dateStr = $now.ToString('yyyy-MM-dd')
-    $timeStr = $now.ToString('HH:mm:ss')
-
-    $joinPathSplat = @{
-        Path      = $logDir
-        ChildPath = "BridgeWatcher-$dateStr.log"
-    }
-    $logPath = Join-Path @joinPathSplat
-    $logLine = "[$timeStr] [$Stage] $Message"
-
-    $lockStream = $null
-    try {
-        if (-not (Test-Path -LiteralPath $logDir)) {
-            $newItemSplat = @{
-                Path        = $logDir
-                ItemType    = 'Directory'
-                Force       = $true
-                ErrorAction = 'Stop'
-            }
-            [void](New-Item @newItemSplat)
-        }
-        $lockStream = Wait-BridgePathLock -Prefix 'BridgeWatcherLog' -PathKey $logPath -TimeoutSeconds 30
-        $isNewDailyLog = -not (Test-Path -LiteralPath $logPath)
-        $isLegacy = $null -ne $env:IsLegacyPowerShell
-        $isLegacyPowerShell = if ($isLegacy) { $env:IsLegacyPowerShell -eq 'true' } else { $PSVersionTable.PSVersion.Major -lt 6 }
-        $encodingVal = if ($isLegacyPowerShell) { 'utf8' } else { 'utf8BOM' }
-        $addContentSplat = @{
-            LiteralPath = $logPath
-            Value       = $logLine
-            Encoding    = $encodingVal
-            ErrorAction = 'Stop'
-        }
-        Add-Content @addContentSplat
-    }
-    catch {
-        Write-Warning -Message "Failed to write to log file '$logPath': $($_.Exception.Message)"
-        $PSCmdlet.ThrowTerminatingError($_)
-    }
-    finally {
-        if ($null -ne $lockStream) {
-            $lockStream.Dispose()
-        }
+    $isBatched = $script:BridgeLogBatchDepth -gt 0
+    $emitStream = (-not $isBatched) -or ($Level -eq 'Warning') -or
+        ($Level -eq 'Verbose' -and $VerbosePreference -ne 'SilentlyContinue') -or
+        ($Level -eq 'Debug' -and $DebugPreference -ne 'SilentlyContinue')
+    if ($emitStream) {
+        Write-BridgeLogStream -Stage $Stage -Message $Message -Level $Level
     }
 
-    if ($isNewDailyLog) {
-        Remove-BridgeExpiredLogFile -LogDirectory $logDir
+    $rawLogDir = $Configuration.Defaults.LogDirectory
+    $logDir = if ($rawLogDir -ceq $script:BridgeLogLastRawDir) { $script:BridgeLogLastResolvedDir } else { Resolve-BridgeLogDirectory -RawLogDirectory $rawLogDir }
+    $now = if ($isBatched) { [DateTime]::Now } else { Get-Date }
+    $secTicks = $now.Ticks - ($now.Ticks % 10000000L)
+    if ($secTicks -ne $script:BridgeLogLastSecondTicks -or $logDir -cne $script:BridgeLogLastPathDir) {
+        Resolve-BridgeLogPathCache -Now $now -SecondTicks $secTicks -LogDirectory $logDir
     }
+
+    $logPath = $script:BridgeLogLastLogPath
+    $logLine = "[$($script:BridgeLogLastTimeStr)] [$Stage] $Message"
+
+    if (-not $isBatched) {
+        Write-BridgeLogEntryToDisk -LogDirectory $logDir -LogPath $logPath -LogLine $logLine -Cmdlet $PSCmdlet
+        return
+    }
+    if ($logPath -ceq $script:BridgeLogBatchActivePath) {
+        $script:BridgeLogBatchActiveList.Add($logLine)
+        return
+    }
+    Add-BridgeLogBatchEntry -LogPath $logPath -LogDirectory $logDir -LogLine $logLine
 }
 
 <#
@@ -218,16 +605,12 @@ The BridgeWatcher configuration object.
 Prefix prepended to the warning message if writing the log file fails.
 #>
 function Write-BridgeLogSafe {
-    [CmdletBinding()]
-    [OutputType([void])]
     param (
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][ValidateSet('Ανάλυση', 'Απόφαση', 'Ειδοποίηση', 'Σφάλμα')]
         [string]$Stage,
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Message,
-        [Parameter()][ValidateSet('Verbose', 'Debug', 'Warning')]
+        [string]$Message,
         [string]$Level = 'Verbose',
-        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration,
-        [Parameter()][ValidateNotNullOrEmpty()][string]$WarningPrefix = 'Log write failed'
+        [PSCustomObject]$Configuration,
+        [string]$WarningPrefix = 'Log write failed'
     )
 
     $appendFailure = $null

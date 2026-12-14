@@ -148,4 +148,15 @@ Import-Module '$moduleManifest' -Force
         $previous.Count | Should -Be -ExpectedValue 0
         { Invoke-BridgeStatusComparison -PreviousState $previous -CurrentState $current -Configuration $script:Config } | Should -Not -Throw
     }
+
+    It -Name 'Skips null array entries in snapshot JSON while keeping valid bridge records' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+        $nullRowPath = Join-Path -Path $caseDir -ChildPath 'with-null.json'
+        Set-Content -LiteralPath $nullRowPath -Value '[null,{"GefyraName":"Ισθμία","GefyraStatus":"Ανοιχτή"}]' -Encoding utf8
+
+        $previous = @(Get-BridgePreviousStatus -InputFile $nullRowPath -Configuration $script:Config)
+        $previous.Count | Should -Be -ExpectedValue 1
+        $previous[0].GefyraName | Should -BeExactly -ExpectedValue 'Ισθμία'
+    }
 }

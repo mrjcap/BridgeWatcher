@@ -1,4 +1,95 @@
-﻿<#
+﻿$script:BridgeComparisonOcrProps = @('ScheduleState', 'From', 'To', 'MinimumTo', 'ClosedFor', 'OpensIn', 'Note1', 'Note2', 'ImageHash', 'FallbackNotifiedImageHash')
+$script:BridgeComparisonOcrPropSet = [System.Collections.Generic.HashSet[string]]::new([string[]]$script:BridgeComparisonOcrProps, [System.StringComparer]::OrdinalIgnoreCase)
+$script:BridgeComparisonTzCache = [System.Collections.Generic.Dictionary[string, System.TimeZoneInfo]]::new([System.StringComparer]::Ordinal)
+$script:BridgeCleanOpenPathRegex = [regex]::new('(?i)(?:^|/)image-bridge-open-no-schedule\.php$', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+$script:BridgeUrlQueryChars = [char[]]@('?', '#')
+
+<#
+.SYNOPSIS
+Returns the first bridge record whose GefyraName matches the requested name.
+
+.DESCRIPTION
+Scans Records directly with a foreach loop to avoid Where-Object pipeline overhead during status comparison.
+
+.PARAMETER Records
+The collection of bridge records to search.
+
+.PARAMETER Name
+The bridge name to match.
+#>
+function Find-BridgeRecordByName {
+    param (
+        [object[]]$Records = @(),
+        [string]$Name
+    )
+
+    foreach ($record in $Records) {
+        if ($record.GefyraName -eq $Name) {
+            return $record
+        }
+    }
+    return $null
+}
+
+<#
+.SYNOPSIS
+Filters null elements from a bridge state input collection into an object array.
+
+.DESCRIPTION
+Materializes non-null items using a direct List loop instead of a Where-Object pipeline.
+
+.PARAMETER Items
+The raw bridge state input object or collection.
+#>
+function Get-BridgeNonNullRecordList {
+    param (
+        [object]$Items = @()
+    )
+
+    $list = [System.Collections.Generic.List[object]]::new()
+    foreach ($item in @($Items)) {
+        if ($null -ne $item) {
+            $list.Add($item)
+        }
+    }
+    return ,$list.ToArray()
+}
+
+<#
+.SYNOPSIS
+Computes the comparison identity key for a bridge status record.
+
+.DESCRIPTION
+Combines GefyraName, GefyraStatus, and either ImageHash (for scheduled closures defining ImageHash) or ImageUrl into a single composite comparison key matching Compare-Object semantics.
+
+.PARAMETER Record
+The bridge status record to inspect.
+
+.PARAMETER ScheduledStatus
+The localized ClosedWithSchedule status string.
+#>
+function Get-BridgeComparisonIdentityKey {
+    param (
+        [object]$Record,
+        [string]$ScheduledStatus
+    )
+
+    $imagePart = ''
+    if ($Record.GefyraStatus -eq $ScheduledStatus -and (Test-BridgeRecordHasProperty -InputObject $Record -PropertyName 'ImageHash')) {
+        $hash = Get-BridgeOptionalProperty -InputObject $Record -PropertyName 'ImageHash'
+        if (-not [string]::IsNullOrEmpty([string]$hash)) {
+            $imagePart = [string]$hash
+        }
+    } else {
+        $urlVal = Get-BridgeOptionalProperty -InputObject $Record -PropertyName 'ImageUrl'
+        if ($null -ne $urlVal) {
+            $imagePart = [string]$urlVal
+        }
+    }
+    return "$($Record.GefyraName)`0$($Record.GefyraStatus)`0$imagePart"
+}
+
+<#
     .SYNOPSIS
     Checks whether a bridge record defines the specified property or key.
 
@@ -12,16 +103,47 @@
     The property or dictionary key name to look up.
     #>
 function Test-BridgeRecordHasProperty {
-    [CmdletBinding()]
-    [OutputType([bool])]
     param (
-        [Parameter(Mandatory)][object]$InputObject,
-        [Parameter(Mandatory)][string]$PropertyName
+        [object]$InputObject,
+        [string]$PropertyName
     )
     if ($InputObject -is [System.Collections.IDictionary]) {
         return $InputObject.Contains($PropertyName)
     }
     return ($null -ne $InputObject.PSObject.Properties[$PropertyName])
+}
+
+<#
+.SYNOPSIS
+Copies a property value onto Target only when Target does not already hold a non-empty value for that property.
+
+.DESCRIPTION
+Handles both IDictionary and PSObject targets without pipeline or Add-Member overhead.
+
+.PARAMETER Target
+The destination bridge record to update.
+
+.PARAMETER PropertyName
+The property or dictionary key name to populate.
+
+.PARAMETER Value
+The non-null source value to copy when missing.
+#>
+function Copy-BridgePropertyIfEmpty {
+    param (
+        [object]$Target,
+        [string]$PropertyName,
+        [object]$Value
+    )
+
+    $currVal = Get-BridgeOptionalProperty -InputObject $Target -PropertyName $PropertyName
+    if ([string]::IsNullOrEmpty([string]$currVal)) {
+        if ($Target -is [System.Collections.IDictionary]) {
+            $Target[$PropertyName] = $Value
+        } else {
+            $Target.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new($PropertyName, $Value))
+        }
+    }
 }
 
 <#
@@ -41,24 +163,26 @@ function Test-BridgeRecordHasProperty {
     Τα ονόματα των ιδιοτήτων προς αντιγραφή.
     #>
 function Copy-BridgePreviousOcrProperty {
-    [CmdletBinding()]
     param (
-        [Parameter()][AllowNull()][object]$PreviousBridge,
-        [Parameter()][AllowNull()][object]$CurrentBridge,
-        [Parameter(Mandatory)][string[]]$PropertyNames
+        [object]$PreviousBridge,
+        [object]$CurrentBridge,
+        [string[]]$PropertyNames
     )
     if (-not $PreviousBridge -or -not $CurrentBridge) {
         return
     }
+    if ($PreviousBridge -isnot [System.Collections.IDictionary] -and $PropertyNames.Count -gt 1) {
+        foreach ($p in $PreviousBridge.PSObject.Properties) {
+            if ($null -ne $p.Value -and $script:BridgeComparisonOcrPropSet.Contains($p.Name)) {
+                Copy-BridgePropertyIfEmpty -Target $CurrentBridge -PropertyName $p.Name -Value $p.Value
+            }
+        }
+        return
+    }
     foreach ($prop in $PropertyNames) {
         $prevVal = Get-BridgeOptionalProperty -InputObject $PreviousBridge -PropertyName $prop
-        $currVal = Get-BridgeOptionalProperty -InputObject $CurrentBridge -PropertyName $prop
-        if ($null -ne $prevVal -and [string]::IsNullOrEmpty([string]$currVal)) {
-            if ($CurrentBridge -is [System.Collections.IDictionary]) {
-                $CurrentBridge[$prop] = $prevVal
-            } else {
-                $CurrentBridge | Add-Member -MemberType NoteProperty -Name $prop -Value $prevVal -Force
-            }
+        if ($null -ne $prevVal) {
+            Copy-BridgePropertyIfEmpty -Target $CurrentBridge -PropertyName $prop -Value $prevVal
         }
     }
 }
@@ -80,42 +204,72 @@ function Copy-BridgePreviousOcrProperty {
     Το αντικείμενο διαμόρφωσης.
     #>
 function Get-BridgeRawComparisonDiff {
-    [CmdletBinding()]
-    [OutputType([object[]])]
     param (
-        [Parameter()][AllowEmptyCollection()][object[]]$PreviousStateArray = @(),
-        [Parameter(Mandatory)][object[]]$CurrentStateArray,
-        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration
+        [object[]]$PreviousStateArray = @(),
+        [object[]]$CurrentStateArray,
+        [PSCustomObject]$Configuration
     )
     if ($PreviousStateArray.Count -eq 0) {
-        return @($CurrentStateArray | ForEach-Object -Process {
-            [PSCustomObject]@{
-                GefyraName    = $_.GefyraName
-                GefyraStatus  = $_.GefyraStatus
-                ImageUrl      = (Get-BridgeOptionalProperty -InputObject $_ -PropertyName 'ImageUrl')
-                ImageHash     = (Get-BridgeOptionalProperty -InputObject $_ -PropertyName 'ImageHash')
+        $coldDiff = [System.Collections.Generic.List[object]]::new($CurrentStateArray.Count)
+        foreach ($item in $CurrentStateArray) {
+            $coldDiff.Add([PSCustomObject]@{
+                GefyraName    = $item.GefyraName
+                GefyraStatus  = $item.GefyraStatus
+                ImageUrl      = (Get-BridgeOptionalProperty -InputObject $item -PropertyName 'ImageUrl')
+                ImageHash     = (Get-BridgeOptionalProperty -InputObject $item -PropertyName 'ImageHash')
                 SideIndicator = '=>'
-            }
-        })
+            })
+        }
+        return ,$coldDiff.ToArray()
     }
 
     $scheduledStatus = $Configuration.Statuses.ClosedWithSchedule
-    $imageProperty = {
-        $hasHashProperty = Test-BridgeRecordHasProperty -InputObject $_ -PropertyName 'ImageHash'
-        if ($_.GefyraStatus -eq $scheduledStatus -and $hasHashProperty) {
-            $hash = Get-BridgeOptionalProperty -InputObject $_ -PropertyName 'ImageHash'
-            if (-not [string]::IsNullOrEmpty([string]$hash)) { $hash }
+    $prevCounts = [System.Collections.Generic.Dictionary[string, int]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $prevKeys = [string[]]::new($PreviousStateArray.Count)
+    for ($i = 0; $i -lt $PreviousStateArray.Count; $i++) {
+        $key = Get-BridgeComparisonIdentityKey -Record $PreviousStateArray[$i] -ScheduledStatus $scheduledStatus
+        $prevKeys[$i] = $key
+        $existing = 0
+        $null = $prevCounts.TryGetValue($key, [ref]$existing)
+        $prevCounts[$key] = $existing + 1
+    }
+
+    $results = [System.Collections.Generic.List[object]]::new($PreviousStateArray.Count + $CurrentStateArray.Count)
+    $matchedCount = 0
+    foreach ($item in $CurrentStateArray) {
+        $key = Get-BridgeComparisonIdentityKey -Record $item -ScheduledStatus $scheduledStatus
+        $remaining = 0
+        if ($prevCounts.TryGetValue($key, [ref]$remaining) -and $remaining -gt 0) {
+            $prevCounts[$key] = $remaining - 1
+            $matchedCount++
+            $indicator = '=='
         } else {
-            Get-BridgeOptionalProperty -InputObject $_ -PropertyName 'ImageUrl'
+            $indicator = '=>'
+        }
+        $results.Add([PSCustomObject]@{
+            GefyraName    = $item.GefyraName
+            GefyraStatus  = $item.GefyraStatus
+            SideIndicator = $indicator
+        })
+    }
+
+    if ($matchedCount -eq $PreviousStateArray.Count) {
+        return ,$results.ToArray()
+    }
+    for ($i = 0; $i -lt $PreviousStateArray.Count; $i++) {
+        $key = $prevKeys[$i]
+        $remaining = 0
+        if ($prevCounts.TryGetValue($key, [ref]$remaining) -and $remaining -gt 0) {
+            $prevCounts[$key] = $remaining - 1
+            $prevItem = $PreviousStateArray[$i]
+            $results.Add([PSCustomObject]@{
+                GefyraName    = $prevItem.GefyraName
+                GefyraStatus  = $prevItem.GefyraStatus
+                SideIndicator = '<='
+            })
         }
     }
-    $compareSplat = @{
-        ReferenceObject  = $PreviousStateArray
-        DifferenceObject = $CurrentStateArray
-        Property         = @('GefyraName', 'GefyraStatus', $imageProperty)
-        IncludeEqual     = $true
-    }
-    return @(Compare-Object @compareSplat)
+    return ,$results.ToArray()
 }
 
 <#
@@ -146,7 +300,7 @@ function Copy-BridgePreviousScheduleBound {
         if ($CurrentBridge -is [System.Collections.IDictionary]) {
             $CurrentBridge['MinimumTo'] = $previousBound
         } else {
-            $CurrentBridge | Add-Member -MemberType NoteProperty -Name 'MinimumTo' -Value $previousBound -Force
+            $CurrentBridge.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new('MinimumTo', $previousBound))
         }
     }
 }
@@ -172,30 +326,22 @@ function Copy-BridgePreviousScheduleBound {
     Το αντικείμενο διαμόρφωσης.
     #>
 function Test-BridgeChangeIsActionable {
-    [CmdletBinding()]
-    [OutputType([bool])]
     param (
-        [Parameter(Mandatory)][object]$Change,
-        [Parameter()][AllowEmptyCollection()][object[]]$PreviousStateArray = @(),
-        [Parameter(Mandatory)][object[]]$CurrentStateArray,
-        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration
+        [object]$Change,
+        [object[]]$PreviousStateArray = @(),
+        [object[]]$CurrentStateArray,
+        [PSCustomObject]$Configuration
     )
-    $logSplat = @{
-        Level = 'Verbose'
-        Stage = 'Ανάλυση'
-    }
-    $prevBridge = $PreviousStateArray | Where-Object -FilterScript { $_.GefyraName -eq $Change.GefyraName } | Select-Object -First 1
-    $currentBridge = $CurrentStateArray | Where-Object -FilterScript { $_.GefyraName -eq $Change.GefyraName } | Select-Object -First 1
-    $ocrProps = @('ScheduleState', 'From', 'To', 'MinimumTo', 'ClosedFor', 'OpensIn', 'Note1', 'Note2', 'ImageHash', 'FallbackNotifiedImageHash')
-
-    if ($Change.SideIndicator -eq '==') {
-        $logSplat.Message = "Καμία ουσιαστική αλλαγή στην $($Change.GefyraName)."
-        Write-BridgeLogSafe @logSplat -Configuration $Configuration -WarningPrefix 'Comparison unchanged log write failed'
-        Copy-BridgePreviousOcrProperty -PreviousBridge $prevBridge -CurrentBridge $currentBridge -PropertyNames $ocrProps
+    if ($Change.SideIndicator -ne '==' -and $Change.SideIndicator -ne '=>') {
         return $false
     }
+    $prevBridge = Find-BridgeRecordByName -Records $PreviousStateArray -Name $Change.GefyraName
+    $currentBridge = Find-BridgeRecordByName -Records $CurrentStateArray -Name $Change.GefyraName
+    $ocrProps = $script:BridgeComparisonOcrProps
 
-    if ($Change.SideIndicator -ne '=>') {
+    if ($Change.SideIndicator -eq '==') {
+        Write-BridgeLogSafe -Level 'Verbose' -Stage 'Ανάλυση' -Message "Καμία ουσιαστική αλλαγή στην $($Change.GefyraName)." -Configuration $Configuration -WarningPrefix 'Comparison unchanged log write failed'
+        Copy-BridgePreviousOcrProperty -PreviousBridge $prevBridge -CurrentBridge $currentBridge -PropertyNames $ocrProps
         return $false
     }
 
@@ -204,8 +350,7 @@ function Test-BridgeChangeIsActionable {
     }
 
     if ($Change.GefyraStatus -ne $Configuration.Statuses.ClosedWithSchedule) {
-        $logSplat.Message = "Καμία ουσιαστική αλλαγή στην $($Change.GefyraName)."
-        Write-BridgeLogSafe @logSplat -Configuration $Configuration -WarningPrefix 'Comparison unchanged log write failed'
+        Write-BridgeLogSafe -Level 'Verbose' -Stage 'Ανάλυση' -Message "Καμία ουσιαστική αλλαγή στην $($Change.GefyraName)." -Configuration $Configuration -WarningPrefix 'Comparison unchanged log write failed'
         return $false
     }
 
@@ -216,8 +361,7 @@ function Test-BridgeChangeIsActionable {
     $currUrl = Get-BridgeOptionalProperty -InputObject $currentBridge -PropertyName 'ImageUrl'
     $unchangedLegacyUrl = (-not $currentHasHashProperty) -and ($currUrl -eq $prevUrl)
     if ($missingCurrentHash -or $unchangedLegacyUrl) {
-        $logSplat.Message = "Αποτυχία λήψης νέου hash. Επαναχρησιμοποίηση προηγούμενου hash για την $($Change.GefyraName)."
-        Write-BridgeLogSafe @logSplat -Configuration $Configuration -WarningPrefix 'Comparison hash reuse log write failed'
+        Write-BridgeLogSafe -Level 'Verbose' -Stage 'Ανάλυση' -Message "Αποτυχία λήψης νέου hash. Επαναχρησιμοποίηση προηγούμενου hash για την $($Change.GefyraName)." -Configuration $Configuration -WarningPrefix 'Comparison hash reuse log write failed'
         Copy-BridgePreviousOcrProperty -PreviousBridge $prevBridge -CurrentBridge $currentBridge -PropertyNames $ocrProps
         return $false
     }
@@ -229,8 +373,7 @@ function Test-BridgeChangeIsActionable {
     }
     Copy-BridgePreviousScheduleBound -PreviousBridge $prevBridge -CurrentBridge $currentBridge
 
-    $logSplat.Message = "Εντοπίστηκε ενημέρωση του προγράμματος κλεισίματος για την $($Change.GefyraName)."
-    Write-BridgeLogSafe @logSplat -Configuration $Configuration -WarningPrefix 'Comparison schedule update log write failed'
+    Write-BridgeLogSafe -Level 'Verbose' -Stage 'Ανάλυση' -Message "Εντοπίστηκε ενημέρωση του προγράμματος κλεισίματος για την $($Change.GefyraName)." -Configuration $Configuration -WarningPrefix 'Comparison schedule update log write failed'
     return $true
 }
 
@@ -254,12 +397,20 @@ function Test-BridgeCleanOpenPage {
         [Parameter(Mandatory)][object]$PreviousBridge,
         [Parameter(Mandatory)][object]$CurrentBridge
     )
-    $previousPath = (Get-BridgeOptionalProperty -InputObject $PreviousBridge -PropertyName 'ImageUrl') -replace '[?#].*$', ''
-    $currentPath = (Get-BridgeOptionalProperty -InputObject $CurrentBridge -PropertyName 'ImageUrl') -replace '[?#].*$', ''
+    $previousPath = [string](Get-BridgeOptionalProperty -InputObject $PreviousBridge -PropertyName 'ImageUrl')
+    $prevIdx = $previousPath.IndexOfAny($script:BridgeUrlQueryChars)
+    if ($prevIdx -ge 0) {
+        $previousPath = $previousPath.Substring(0, $prevIdx)
+    }
+    $currentPath = [string](Get-BridgeOptionalProperty -InputObject $CurrentBridge -PropertyName 'ImageUrl')
+    $currIdx = $currentPath.IndexOfAny($script:BridgeUrlQueryChars)
+    if ($currIdx -ge 0) {
+        $currentPath = $currentPath.Substring(0, $currIdx)
+    }
     return [bool](
         $previousPath -and
         $currentPath -ne $previousPath -and
-        $currentPath -match '(?:^|/)image-bridge-open-no-schedule\.php$' -and
+        $script:BridgeCleanOpenPathRegex.IsMatch($currentPath) -and
         -not (Get-BridgeOptionalProperty -InputObject $CurrentBridge -PropertyName 'HasScheduleImage')
     )
 }
@@ -326,11 +477,15 @@ function Test-BridgeTimestampPassed {
     $timezoneIds = $Configuration.Defaults.TimezoneIds
     if (-not $timezoneIds) { $timezoneIds = @('GTB Standard Time', 'Europe/Athens') }
     foreach ($id in $timezoneIds) {
-        try {
-            $zone = [TimeZoneInfo]::FindSystemTimeZoneById($id)
-        } catch {
-            Write-Verbose -Message "Cannot resolve configured time zone '$id': $_"
-            continue
+        $zone = $null
+        if (-not $script:BridgeComparisonTzCache.TryGetValue($id, [ref]$zone)) {
+            try {
+                $zone = [TimeZoneInfo]::FindSystemTimeZoneById($id)
+                $script:BridgeComparisonTzCache[$id] = $zone
+            } catch {
+                Write-Verbose -Message "Cannot resolve configured time zone '$id': $_"
+                continue
+            }
         }
         if ($zone.IsInvalidTime($end)) {
             return [PSCustomObject]@{ Valid = $true; Passed = $false }
@@ -532,32 +687,22 @@ function Invoke-BridgeStatusComparison {
         [ValidateNotNull()]
         [hashtable]$DeferredOpenings = @{}
     )
+    Enter-BridgeLogBatch
     try {
-        $previousStateArray = @($PreviousState | Where-Object -FilterScript { $null -ne $_ })
-        $currentStateArray = @($CurrentState | Where-Object -FilterScript { $null -ne $_ })
+        $previousStateArray = Get-BridgeNonNullRecordList -Items $PreviousState
+        $currentStateArray = Get-BridgeNonNullRecordList -Items $CurrentState
 
-        $diffEvents = @()
+        $diffEvents = [System.Collections.Generic.List[object]]::new()
         $diff = Get-BridgeRawComparisonDiff -PreviousStateArray $previousStateArray -CurrentStateArray $currentStateArray -Configuration $Configuration
-
-        $closedStatuses = @(
-            $Configuration.Statuses.ClosedForMaintenance,
-            $Configuration.Statuses.ClosedWithSchedule,
-            $Configuration.Statuses.PermanentlyClosed
-        )
-
-        $handlerMap = @{}
-        foreach ($status in $closedStatuses) {
-            $handlerMap["$status|=>"] = 'Closed'
+        $handlerMap = @{
+            "$($Configuration.Statuses.ClosedForMaintenance)|=>" = 'Closed'
+            "$($Configuration.Statuses.ClosedWithSchedule)|=>"   = 'Closed'
+            "$($Configuration.Statuses.PermanentlyClosed)|=>"    = 'Closed'
+            "$($Configuration.Statuses.Open)|=>"                 = 'Opened'
         }
-        $handlerMap["$($Configuration.Statuses.Open)|=>"] = 'Opened'
 
         foreach ($change in $diff) {
-            $writeBridgeLogSplat = @{
-                Level   = 'Verbose'
-                Stage   = 'Ανάλυση'
-                Message = "🌉 $($change.GefyraName) ➜ $($change.GefyraStatus) ($($change.SideIndicator))"
-            }
-            Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Comparison diff log write failed'
+            Write-BridgeLogSafe -Level 'Verbose' -Stage 'Ανάλυση' -Message "🌉 $($change.GefyraName) ➜ $($change.GefyraStatus) ($($change.SideIndicator))" -Configuration $Configuration -WarningPrefix 'Comparison diff log write failed'
 
             $actionableSplat = @{
                 Change             = $change
@@ -585,21 +730,21 @@ function Invoke-BridgeStatusComparison {
             if ($changedBridgeState.Count -eq 0) { continue }
 
             if ($type -eq 'Opened') {
-                $saved = $previousStateArray | Where-Object -Property GefyraName -EQ -Value $change.GefyraName | Select-Object -First 1
+                $saved = Find-BridgeRecordByName -Records $previousStateArray -Name $change.GefyraName
                 if ($saved -and $saved.GefyraStatus -eq $Configuration.Statuses.ClosedWithSchedule -and
                     -not (Test-BridgeScheduledOpening -PreviousBridge $saved -CurrentBridge $changedBridgeState[0] -Configuration $Configuration)) {
                     $DeferredOpenings[$change.GefyraName] = $saved
                     continue
                 }
             }
-            $diffEvents += [PSCustomObject]@{
+            $diffEvents.Add([PSCustomObject]@{
                 BridgeName = $change.GefyraName
                 Status     = $change.GefyraStatus
                 Type       = $type
                 StateInfo  = $changedBridgeState
-            }
+            })
         }
-        return $diffEvents
+        return $diffEvents.ToArray()
     } catch {
         $writeBridgeLogSplat = @{
             Level         = 'Warning'
@@ -609,5 +754,7 @@ function Invoke-BridgeStatusComparison {
         }
         Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
         throw
+    } finally {
+        Exit-BridgeLogBatch
     }
 }

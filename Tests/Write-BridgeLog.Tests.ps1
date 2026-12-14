@@ -12,15 +12,14 @@ Describe -Name 'Write-BridgeLog' -Fixture {
         Mock -CommandName Write-Verbose
         Mock -CommandName Write-Debug
         Mock -CommandName Write-Warning
-        Mock -CommandName Add-Content
-        Mock -CommandName New-Item
-        Mock -CommandName Test-Path -MockWith { $false }
+        Mock -CommandName Add-BridgeLogLine
+        Mock -CommandName Initialize-BridgeLogDirectory
     }
     It -Name 'Γράφει log με Verbose level και δημιουργεί τον φάκελο' -Test {
         Write-BridgeLog -Configuration $script:Config -Stage 'Ανάλυση' -Message 'δοκιμή' -Level 'Verbose'
         Should -Invoke -CommandName Write-Verbose -Times 1 -Exactly
-        Should -Invoke -CommandName Add-Content -Times 1 -Exactly
-        Should -Invoke -CommandName New-Item -Times 1 -Exactly
+        Should -Invoke -CommandName Add-BridgeLogLine -Times 1 -Exactly
+        Should -Invoke -CommandName Initialize-BridgeLogDirectory -Times 1 -Exactly
     }
     It -Name 'Γράφει log με Debug level' -Test {
         Write-BridgeLog -Configuration $script:Config -Stage 'Απόφαση' -Message 'λογική' -Level 'Debug'
@@ -59,8 +58,8 @@ Describe -Name 'Write-BridgeLog' -Fixture {
     }
 
     Context -Name 'Error Handling για File Operations' -Fixture {
-        It -Name 'Γράφει Write-Warning όταν αποτυγχάνει το Add-Content' -Test {
-            Mock -CommandName Add-Content -MockWith { throw [System.IO.IOException]::new('Access denied') }
+        It -Name 'Γράφει Write-Warning όταν αποτυγχάνει η εγγραφή γραμμής log' -Test {
+            Mock -CommandName Add-BridgeLogLine -MockWith { throw [System.IO.IOException]::new('Access denied') }
             Mock -CommandName Write-Warning -MockWith {}
 
             { Write-BridgeLog -Configuration $script:Config -Stage 'Ανάλυση' -Message 'Test message' } | Should -Throw
@@ -71,13 +70,13 @@ Describe -Name 'Write-BridgeLog' -Fixture {
         }
 
         It -Name 'Stops cleanly inside try/catch with one warning when log directory creation fails' -Test {
-            Mock -CommandName New-Item -MockWith { Write-Error -Message 'Cannot create log directory' }
-            Mock -CommandName Add-Content -MockWith {}
+            Mock -CommandName Initialize-BridgeLogDirectory -MockWith { Write-Error -Message 'Cannot create log directory' }
+            Mock -CommandName Add-BridgeLogLine -MockWith {}
             Mock -CommandName Write-Warning -MockWith {}
 
             { Write-BridgeLog -Configuration $script:Config -Stage 'Ανάλυση' -Message 'Test message' -ErrorAction Continue } | Should -Throw -ExpectedMessage '*Cannot create log directory*'
 
-            Should -Invoke -CommandName Add-Content -Times 0 -Exactly -Scope It
+            Should -Invoke -CommandName Add-BridgeLogLine -Times 0 -Exactly -Scope It
             Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter {
                 $Message -like '*Failed to write to log file*Cannot create log directory*'
             }
@@ -262,9 +261,9 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
     It -Name 'Keeps the same log lock identity when creating a missing log directory before releasing' -Test {
         $freshLogDir = Join-Path -Path (Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))) -ChildPath 'created-on-demand'
         $script:observedLockContention = $false
-        Mock -CommandName Add-Content -MockWith {
-            param([string[]]$LiteralPath)
-            $targetPath = $LiteralPath[0]
+        Mock -CommandName Add-BridgeLogLine -MockWith {
+            param([string]$Path)
+            $targetPath = $Path
             [System.IO.Directory]::Exists([System.IO.Path]::GetDirectoryName($targetPath)) | Should -BeTrue
             { Wait-BridgePathLock -Prefix 'BridgeWatcherLog' -PathKey $targetPath -TimeoutSeconds 0.08 } | Should -Throw -ExceptionType ([System.TimeoutException])
             $script:observedLockContention = $true
@@ -274,6 +273,26 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         Write-BridgeLog -Configuration $cfg -Stage 'Ανάλυση' -Message 'init lock test'
 
         $script:observedLockContention | Should -BeTrue
+    }
+
+    It -Name 'Bounds the lock hash cache at 64 entries and preserves UTF-8 BOM on daily log creation' -Test {
+        $script:BridgeLockHashByInput.Clear()
+        for ($idx = 0; $idx -le 65; $idx++) {
+            $hex = Get-BridgeLockHashHex -InputKey "lock-key-$idx"
+            $hex.Length | Should -Be -ExpectedValue 64
+        }
+        $script:BridgeLockHashByInput.Count | Should -BeLessOrEqual -ExpectedValue 64
+
+        $bomDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $cfg = New-BridgeConfiguration -LogDirectory $bomDir
+        Write-BridgeLog -Configuration $cfg -Stage 'Ανάλυση' -Message 'Πρώτη εγγραφή'
+        Write-BridgeLog -Configuration $cfg -Stage 'Ανάλυση' -Message 'Δεύτερη εγγραφή'
+        $todayLog = Join-Path -Path $bomDir -ChildPath ("BridgeWatcher-{0}.log" -f (Get-Date -Format 'yyyy-MM-dd'))
+        $rawBytes = [System.IO.File]::ReadAllBytes($todayLog)
+        $rawBytes[0] | Should -Be -ExpectedValue 0xEF
+        $rawBytes[1] | Should -Be -ExpectedValue 0xBB
+        $rawBytes[2] | Should -Be -ExpectedValue 0xBF
+        @(Get-Content -LiteralPath $todayLog -Encoding utf8).Count | Should -Be -ExpectedValue 2
     }
 
     It -Name 'Retries Wait-BridgePathLock on contention, places locks beside existing targets, and falls back when parent is absent' -Test {
@@ -325,6 +344,49 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
             $ps.Dispose()
             $acquiredEvent.Dispose()
         }
+    }
+
+    It -Name 'Batches nested log writes into a single locked append, isolates flush warnings, prunes expired logs, and bounds the lock path cache' -Test {
+        $batchDirA = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $batchDirB = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $batchDirA, $batchDirB -Force
+        $expiredLog = Join-Path -Path $batchDirA -ChildPath 'BridgeWatcher-2020-01-01.log'
+        Set-Content -LiteralPath $expiredLog -Value 'old' -Encoding utf8
+        (Get-Item -LiteralPath $expiredLog).LastWriteTime = (Get-Date).AddDays(-10)
+
+        $cfgA = New-BridgeConfiguration -LogDirectory $batchDirA
+        $cfgB = New-BridgeConfiguration -LogDirectory $batchDirB
+
+        Enter-BridgeLogBatch
+        Enter-BridgeLogBatch
+        Write-BridgeLog -Configuration $cfgA -Stage 'Ανάλυση' -Message 'Batch line 1' -Level 'Verbose'
+        Write-BridgeLog -Configuration $cfgA -Stage 'Ανάλυση' -Message 'Batch line 2' -Level 'Debug'
+        Write-BridgeLog -Configuration $cfgB -Stage 'Σφάλμα' -Message 'Batch dir B' -Level 'Warning' -WarningAction SilentlyContinue
+        Exit-BridgeLogBatch
+        $todayStr = (Get-Date).ToString('yyyy-MM-dd')
+        $logA = Join-Path -Path $batchDirA -ChildPath "BridgeWatcher-$todayStr.log"
+        $logB = Join-Path -Path $batchDirB -ChildPath "BridgeWatcher-$todayStr.log"
+        Test-Path -LiteralPath $logA | Should -BeFalse
+        Exit-BridgeLogBatch
+
+        @(Get-Content -LiteralPath $logA -Encoding utf8).Count | Should -Be -ExpectedValue 2
+        @(Get-Content -LiteralPath $logB -Encoding utf8).Count | Should -Be -ExpectedValue 1
+        Test-Path -LiteralPath $expiredLog | Should -BeFalse
+
+        Mock -CommandName Add-BridgeLogLine -MockWith { throw [System.IO.IOException]::new('Batch disk full') }
+        Mock -CommandName Write-Warning -MockWith {}
+        Enter-BridgeLogBatch
+        Write-BridgeLog -Configuration $cfgA -Stage 'Ανάλυση' -Message 'Flush error line' -Level 'Verbose'
+        { Exit-BridgeLogBatch } | Should -Not -Throw
+        Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Batch disk full*' }
+
+        $script:BridgeLockPathByKey.Clear()
+        for ($idx = 0; $idx -le 65; $idx++) {
+            $keyFile = Join-Path -Path $batchDirA -ChildPath "item-$idx.json"
+            $resolvedLock = Resolve-BridgeLockFilePath -Prefix 'BridgeWatcherCap' -FullKey $keyFile -LockCacheKey "BridgeWatcherCap`0$keyFile"
+            $resolvedLock | Should -Not -BeNullOrEmpty
+        }
+        $script:BridgeLockPathByKey.Count | Should -BeLessOrEqual -ExpectedValue 64
     }
 }
 

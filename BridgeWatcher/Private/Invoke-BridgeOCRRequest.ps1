@@ -1,4 +1,6 @@
-﻿<#
+﻿$script:LastGeneratedOcrRequestBody = $null
+
+<#
 .SYNOPSIS
 Validates that an OCR request body is non-empty valid JSON.
 .DESCRIPTION
@@ -31,6 +33,45 @@ function ConvertFrom-BridgeOCRRequestBody {
 
 <#
 .SYNOPSIS
+Validates the OCR request payload and endpoint URL and resolves the effective HTTP timeout.
+
+.DESCRIPTION
+Skips re-parsing RequestBody when it matches the trusted body just built by Invoke-BridgeOCRGoogleCloud, enforces an HTTPS OCRApi URL without credentials, and returns the resolved Url and TimeoutSec.
+
+.PARAMETER RequestBody
+The JSON request body string to validate.
+
+.PARAMETER Configuration
+The BridgeWatcher configuration object.
+#>
+function Resolve-BridgeOCRRequestContext {
+    param (
+        [string]$RequestBody,
+        [PSCustomObject]$Configuration
+    )
+
+    $isTrustedBody = ($null -ne $script:LastGeneratedOcrRequestBody) -and ($RequestBody -ceq $script:LastGeneratedOcrRequestBody)
+    $script:LastGeneratedOcrRequestBody = $null
+    if (-not $isTrustedBody) {
+        $null = ConvertFrom-BridgeOCRRequestBody -RequestBody $RequestBody
+    }
+    $url = [string]$Configuration.Urls.OCRApi
+    if (-not (Test-BridgeHttpsUrl -Url $url)) {
+        throw [System.ArgumentException]::new('The OCR API URL must be an absolute HTTPS URL without embedded credentials.')
+    }
+    $timeout = 60
+    $configuredTimeout = $Configuration.Defaults.HttpRequestTimeout
+    if ($null -ne $configuredTimeout -and [int]$configuredTimeout -gt 0) {
+        $timeout = [int]$configuredTimeout
+    }
+    return @{
+        Url        = $url
+        TimeoutSec = $timeout
+    }
+}
+
+<#
+.SYNOPSIS
 Αποστέλλει OCR αίτημα σε υπηρεσία.
 .DESCRIPTION
 Η Invoke-BridgeOCRRequest στέλνει HTTP POST αίτημα με σώμα εικόνας
@@ -53,25 +94,21 @@ function Invoke-BridgeOCRRequest {
         [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration
     )
 
-    $null = ConvertFrom-BridgeOCRRequestBody -RequestBody $RequestBody
-
-    [ValidateScript({ ([uri]$_).Scheme -eq 'https' -and [string]::IsNullOrEmpty(([uri]$_).UserInfo) })][string]$url = $Configuration.Urls.OCRApi
+    $reqCtx = Resolve-BridgeOCRRequestContext -RequestBody $RequestBody -Configuration $Configuration
     $startMessage = $Configuration.OCRMessages.StartOCR
     $failedMessagePrefix = $Configuration.OCRMessages.OCRFailed
     $successMessage = $Configuration.ExportMessages.Success
     $analysisStage = $Configuration.LoggingConfig.InfoStage
     $errorStage = $Configuration.LoggingConfig.ErrorStage
 
-    $timeout = @($Configuration.Defaults.HttpRequestTimeout, 60) | Where-Object -FilterScript { $_ -gt 0 } | Select-Object -First 1
-
     try {
         $invokeRestMethodSplat = @{
-            Uri                = $url
+            Uri                = $reqCtx.Url
             Method             = 'Post'
             Body               = $RequestBody
             ContentType        = 'application/json'
             Headers            = @{ 'X-Goog-Api-Key' = $ApiKey }
-            TimeoutSec         = $timeout
+            TimeoutSec         = $reqCtx.TimeoutSec
             MaximumRedirection = 0
             ErrorAction        = 'Stop'
         }

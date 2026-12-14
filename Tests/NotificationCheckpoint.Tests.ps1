@@ -852,4 +852,24 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
         $afterFailedOpen = @(Get-BridgePreviousStatus -InputFile $caseSnap -Configuration $cfgBreak) | Where-Object -Property GefyraName -EQ -Value $cfgBreak.BridgeNames.poseidonia
         $afterFailedOpen.Observation.ConsecutiveOpenCount | Should -Be -ExpectedValue 1
     }
+
+    It -Name 'Bounds pending checkpoint path caches at 64 entries and returns null when reading a missing journal file directly' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+        $cfgCap = New-BridgeConfiguration -LogDirectory $caseDir
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $caseDir; Cfg = $cfgCap } -ScriptBlock {
+            $script:PendingPathHashByKey.Clear()
+            $script:PendingJournalPathByKey.Clear()
+            for ($idx = 0; $idx -le 65; $idx++) {
+                $snapPath = Join-Path -Path $Dir -ChildPath "snap-$idx.json"
+                $jPath = Get-BridgePendingCheckpointPath -ResolvedSnapshot $snapPath -Configuration $Cfg
+                $jPath | Should -Match -RegularExpression '\.pending\.json$'
+            }
+            $script:PendingPathHashByKey.Count | Should -BeLessOrEqual -ExpectedValue 64
+            $script:PendingJournalPathByKey.Count | Should -BeLessOrEqual -ExpectedValue 64
+
+            $missingJournal = Join-Path -Path $Dir -ChildPath 'does-not-exist.pending.json'
+            (Read-BridgePendingCheckpointFile -JournalPath $missingJournal -CurrentStamp 'MISSING') | Should -BeNullOrEmpty
+        }
+    }
 }
