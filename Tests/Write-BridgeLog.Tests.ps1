@@ -265,7 +265,8 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
             param([string]$Path)
             $targetPath = $Path
             [System.IO.Directory]::Exists([System.IO.Path]::GetDirectoryName($targetPath)) | Should -BeTrue
-            { Wait-BridgePathLock -Prefix 'BridgeWatcherLog' -PathKey $targetPath -TimeoutSeconds 0.08 } | Should -Throw -ExceptionType ([System.TimeoutException])
+            $dirLockKey = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($targetPath), 'BridgeWatcher.log')
+            { Wait-BridgePathLock -Prefix 'BridgeWatcherLog' -PathKey $dirLockKey -TimeoutSeconds 0.08 } | Should -Throw -ExceptionType ([System.TimeoutException])
             $script:observedLockContention = $true
         }
 
@@ -367,6 +368,8 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         $logA = Join-Path -Path $batchDirA -ChildPath "BridgeWatcher-$todayStr.log"
         $logB = Join-Path -Path $batchDirB -ChildPath "BridgeWatcher-$todayStr.log"
         Test-Path -LiteralPath $logA | Should -BeFalse
+        Test-Path -LiteralPath $logB | Should -BeTrue
+        @(Get-Content -LiteralPath $logB -Encoding utf8).Count | Should -Be -ExpectedValue 1
         Exit-BridgeLogBatch
 
         @(Get-Content -LiteralPath $logA -Encoding utf8).Count | Should -Be -ExpectedValue 2
@@ -387,6 +390,47 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
             $resolvedLock | Should -Not -BeNullOrEmpty
         }
         $script:BridgeLockPathByKey.Count | Should -BeLessOrEqual -ExpectedValue 64
+    }
+
+    It -Name 'Flushes batched Warning logs immediately in chronological order and bounds daily lock files across rollover' -Test {
+        $rolloverDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $rolloverDir -Force
+        $legacyExpiredLock = Join-Path -Path $rolloverDir -ChildPath '.BridgeWatcherLog_0000000000000000000000000000000000000000000000000000000000000001.lock'
+        Set-Content -LiteralPath $legacyExpiredLock -Value '' -Encoding ascii
+        (Get-Item -LiteralPath $legacyExpiredLock -Force).LastWriteTime = (Get-Date).AddDays(-10)
+
+        $cfgRoll = New-BridgeConfiguration -LogDirectory $rolloverDir
+        $todayStr = (Get-Date).ToString('yyyy-MM-dd')
+        $todayLog = Join-Path -Path $rolloverDir -ChildPath "BridgeWatcher-$todayStr.log"
+
+        Enter-BridgeLogBatch
+        try {
+            Write-BridgeLog -Configuration $cfgRoll -Stage 'Ανάλυση' -Message 'Before warning context' -Level 'Verbose'
+            Write-BridgeLog -Configuration $cfgRoll -Stage 'Σφάλμα' -Message 'Mid-poll warning' -Level 'Warning' -WarningAction SilentlyContinue
+            Test-Path -LiteralPath $todayLog | Should -BeTrue
+            $linesNow = @(Get-Content -LiteralPath $todayLog -Encoding utf8)
+            $linesNow.Count | Should -Be -ExpectedValue 2
+            $linesNow[0] | Should -Match -RegularExpression 'Before warning context'
+            $linesNow[1] | Should -Match -RegularExpression 'Mid-poll warning'
+            Write-BridgeLog -Configuration $cfgRoll -Stage 'Ανάλυση' -Message 'After warning entry' -Level 'Verbose'
+        } finally {
+            Exit-BridgeLogBatch
+        }
+        @(Get-Content -LiteralPath $todayLog -Encoding utf8).Count | Should -Be -ExpectedValue 3
+
+        $dayClock = @{ Current = [datetime]::new(2030, 5, 1, 23, 59, 0) }
+        Mock -CommandName Get-Date -MockWith {
+            param([string]$Format)
+            if ($Format) { return $dayClock.Current.ToString($Format) }
+            return $dayClock.Current
+        }
+        Write-BridgeLog -Configuration $cfgRoll -Stage 'Ανάλυση' -Message 'Day 1 rollover entry' -Level 'Verbose'
+        $dayClock.Current = [datetime]::new(2030, 5, 2, 0, 5, 0)
+        Write-BridgeLog -Configuration $cfgRoll -Stage 'Ανάλυση' -Message 'Day 2 rollover entry' -Level 'Verbose'
+
+        $locks = @(Get-ChildItem -LiteralPath $rolloverDir -Filter '.BridgeWatcherLog_*.lock' -File -Force)
+        $locks.Count | Should -Be -ExpectedValue 1
+        Test-Path -LiteralPath $legacyExpiredLock | Should -BeFalse
     }
 }
 

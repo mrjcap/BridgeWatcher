@@ -33,20 +33,43 @@ function Enter-BridgeLogBatch {
 
 <#
 .SYNOPSIS
-Flushes any buffered log entries to their daily log files under Wait-BridgePathLock.
+Drains queued log batch entries for one log path or all buffered paths.
 
 .DESCRIPTION
-Drains the in-memory log batch buffers and appends each file's queued lines in a single locked File.AppendAllText operation, emitting a warning instead of throwing if a flush fails.
+Removes and returns pending log batch records from BridgeLogBatchByPath for a specific LogPath when supplied, or drains every buffered path when LogPath is empty, resetting the active path cache accordingly.
+
+.PARAMETER LogPath
+Optional resolved daily log path to drain individually; empty drains all buffered paths.
 
 .OUTPUTS
-None.
+[object[]]
 #>
-function Write-BridgeLogBatchFlush {
-    if ($script:BridgeLogBatchByPath.Count -eq 0) {
-        return
+function Get-BridgeLogBatchPendingItem {
+    [CmdletBinding()]
+    [OutputType([object[]])]
+    param (
+        [Parameter()][AllowEmptyString()][string]$LogPath = ''
+    )
+
+    $pendingItems = [System.Collections.Generic.List[object]]::new()
+    if (-not [string]::IsNullOrEmpty($LogPath)) {
+        $singleEntries = $null
+        if ($script:BridgeLogBatchByPath.TryGetValue($LogPath, [ref]$singleEntries)) {
+            $pendingItems.Add(@{
+                LogPath = $LogPath
+                LogDir  = $script:BridgeLogBatchDirByPath[$LogPath]
+                Line    = ($singleEntries.ToArray() -join [System.Environment]::NewLine)
+            })
+            $null = $script:BridgeLogBatchByPath.Remove($LogPath)
+            $null = $script:BridgeLogBatchDirByPath.Remove($LogPath)
+            if ($LogPath -ceq $script:BridgeLogBatchActivePath) {
+                $script:BridgeLogBatchActivePath = $null
+                $script:BridgeLogBatchActiveList = $null
+            }
+        }
+        return $pendingItems.ToArray()
     }
 
-    $pendingItems = [System.Collections.Generic.List[object]]::new($script:BridgeLogBatchByPath.Count)
     foreach ($entry in $script:BridgeLogBatchByPath.GetEnumerator()) {
         $pendingItems.Add(@{
             LogPath = $entry.Key
@@ -58,19 +81,47 @@ function Write-BridgeLogBatchFlush {
     $script:BridgeLogBatchDirByPath.Clear()
     $script:BridgeLogBatchActivePath = $null
     $script:BridgeLogBatchActiveList = $null
+    return $pendingItems.ToArray()
+}
 
+<#
+.SYNOPSIS
+Flushes any buffered log entries to their daily log files under Wait-BridgePathLock.
+
+.DESCRIPTION
+Drains one buffered daily log path or all in-memory log batch buffers and appends each file's queued lines in a single locked File.AppendAllText operation, emitting a warning instead of throwing if a flush fails.
+
+.PARAMETER LogPath
+Optional resolved daily log path to flush immediately while leaving other buffered paths queued.
+
+.OUTPUTS
+None.
+#>
+function Write-BridgeLogBatchFlush {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter()][AllowEmptyString()][string]$LogPath = ''
+    )
+
+    if ($script:BridgeLogBatchByPath.Count -eq 0) {
+        return
+    }
+
+    $pendingItems = @(Get-BridgeLogBatchPendingItem -LogPath $LogPath)
     foreach ($item in $pendingItems) {
-        $logPath = $item.LogPath
+        $targetLogPath = $item.LogPath
         $logDir = $item.LogDir
         $joinedLine = $item.Line
+        $lockKey = [System.IO.Path]::Combine($logDir, 'BridgeWatcher.log')
         $lockStream = $null
         $isNewDailyLog = $false
         $flushFailure = $null
         try {
             Initialize-BridgeLogDirectory -LogDirectory $logDir -ErrorAction Stop
-            $lockStream = Wait-BridgePathLock -Prefix 'BridgeWatcherLog' -PathKey $logPath -TimeoutSeconds 30
-            $isNewDailyLog = -not [System.IO.File]::Exists($logPath)
-            Add-BridgeLogLine -Path $logPath -Line $joinedLine -IsNewFile $isNewDailyLog -ErrorAction Stop
+            $lockStream = Wait-BridgePathLock -Prefix 'BridgeWatcherLog' -PathKey $lockKey -TimeoutSeconds 30
+            $isNewDailyLog = -not [System.IO.File]::Exists($targetLogPath)
+            Add-BridgeLogLine -Path $targetLogPath -Line $joinedLine -IsNewFile $isNewDailyLog -ErrorAction Stop
         } catch {
             $flushFailure = $_
         } finally {
@@ -79,7 +130,7 @@ function Write-BridgeLogBatchFlush {
             }
         }
         if ($null -ne $flushFailure) {
-            Write-Warning -Message "Failed to write to log file '$logPath': $($flushFailure.Exception.Message)"
+            Write-Warning -Message "Failed to write to log file '$targetLogPath': $($flushFailure.Exception.Message)"
         } elseif ($isNewDailyLog) {
             Remove-BridgeExpiredLogFile -LogDirectory $logDir
         }
@@ -324,8 +375,12 @@ function Remove-BridgeExpiredLogFile {
     )
 
     $cutoff = (Get-Date).AddDays(-$RetentionDays)
+    $activeLockName = ".BridgeWatcherLog_$(Get-BridgeLockHashHex -InputKey 'BridgeWatcher.log').lock"
     Get-ChildItem -LiteralPath $LogDirectory -Filter 'BridgeWatcher-*.log' -File -ErrorAction SilentlyContinue |
         Where-Object -FilterScript { $_.LastWriteTime -lt $cutoff } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $LogDirectory -Filter '.BridgeWatcherLog_*.lock' -File -Force -ErrorAction SilentlyContinue |
+        Where-Object -FilterScript { $_.Name -ne $activeLockName -and $_.LastWriteTime -lt $cutoff } |
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
@@ -485,11 +540,12 @@ function Write-BridgeLogEntryToDisk {
         [System.Management.Automation.PSCmdlet]$Cmdlet
     )
 
+    $lockKey = [System.IO.Path]::Combine($LogDirectory, 'BridgeWatcher.log')
     $lockStream = $null
     $isNewDailyLog = $false
     try {
         Initialize-BridgeLogDirectory -LogDirectory $LogDirectory -ErrorAction Stop
-        $lockStream = Wait-BridgePathLock -Prefix 'BridgeWatcherLog' -PathKey $LogPath -TimeoutSeconds 30
+        $lockStream = Wait-BridgePathLock -Prefix 'BridgeWatcherLog' -PathKey $lockKey -TimeoutSeconds 30
         $isNewDailyLog = -not [System.IO.File]::Exists($LogPath)
         Add-BridgeLogLine -Path $LogPath -Line $LogLine -IsNewFile $isNewDailyLog -ErrorAction Stop
     }
@@ -553,10 +609,12 @@ function Write-BridgeLog {
         $Message = $Message -replace '\r\n|\r|\n', ' '
     }
     $isBatched = $script:BridgeLogBatchDepth -gt 0
-    $emitStream = (-not $isBatched) -or ($Level -eq 'Warning') -or
-        ($Level -eq 'Verbose' -and $VerbosePreference -ne 'SilentlyContinue') -or
-        ($Level -eq 'Debug' -and $DebugPreference -ne 'SilentlyContinue')
-    if ($emitStream) {
+    $streamPrefByLevel = @{
+        Verbose = $VerbosePreference
+        Debug   = $DebugPreference
+        Warning = 'Continue'
+    }
+    if ((-not $isBatched) -or ($streamPrefByLevel[$Level] -ne 'SilentlyContinue')) {
         Write-BridgeLogStream -Stage $Stage -Message $Message -Level $Level
     }
 
@@ -577,9 +635,12 @@ function Write-BridgeLog {
     }
     if ($logPath -ceq $script:BridgeLogBatchActivePath) {
         $script:BridgeLogBatchActiveList.Add($logLine)
-        return
+    } else {
+        Add-BridgeLogBatchEntry -LogPath $logPath -LogDirectory $logDir -LogLine $logLine
     }
-    Add-BridgeLogBatchEntry -LogPath $logPath -LogDirectory $logDir -LogLine $logLine
+    if ($Level -eq 'Warning') {
+        Write-BridgeLogBatchFlush -LogPath $logPath
+    }
 }
 
 <#

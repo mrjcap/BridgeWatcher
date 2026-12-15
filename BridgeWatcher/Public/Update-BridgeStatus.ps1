@@ -192,6 +192,9 @@ function Get-BridgeUnixPathMeta {
     param (
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Path
     )
+    if ($script:IsWindowsPlatform) {
+        return $null
+    }
     $statCmd = Get-Command -Name 'stat' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $idCmd = Get-Command -Name 'id' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $statCmd -or $null -eq $idCmd) {
@@ -237,6 +240,9 @@ function Set-BridgePrivatePathMode {
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Path,
         [Parameter(Mandatory)][ValidatePattern('^[0-7]{3,4}$')][string]$Mode
     )
+    if ($script:IsWindowsPlatform) {
+        return
+    }
     $chmodCmd = Get-Command -Name 'chmod' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -ne $chmodCmd) {
         $fullPath = [System.IO.Path]::GetFullPath($Path)
@@ -428,8 +434,21 @@ function Write-BridgePendingCheckpointFile {
         }
         $json = ConvertTo-Json -InputObject $payload -Depth 10 -Compress
         $encoding = Get-BridgeJournalEncoding
-        Set-Content -LiteralPath $tmpPath -Value $json -Encoding $encoding -Force -ErrorAction Stop
+        $tmpStream = $null
+        try {
+            $tmpStream = [System.IO.File]::Open(
+                $tmpPath,
+                [System.IO.FileMode]::CreateNew,
+                [System.IO.FileAccess]::Write,
+                [System.IO.FileShare]::None
+            )
+        } finally {
+            if ($null -ne $tmpStream) {
+                $tmpStream.Dispose()
+            }
+        }
         Set-BridgePrivatePathMode -Path $tmpPath -Mode '600'
+        Set-Content -LiteralPath $tmpPath -Value $json -Encoding $encoding -Force -ErrorAction Stop
         Move-Item -LiteralPath $tmpPath -Destination $JournalPath -Force -ErrorAction Stop
     } catch {
         $journalError = $_

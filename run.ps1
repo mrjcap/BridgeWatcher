@@ -6,44 +6,60 @@
     Import-Module -Name $ModulePath -Force -Verbose
 }
 
-$API_KEY = if ($Env:API_KEY) { $Env:API_KEY.Trim() } else { $null }
-$POAPI_KEY = if ($Env:POAPI_KEY) { $Env:POAPI_KEY.Trim() } else { $null }
-$POUSER_KEY = if ($Env:POUSER_KEY) { $Env:POUSER_KEY.Trim() } else { $null }
+<#
+.SYNOPSIS
+Reads one trimmed secret value from an environment variable or ordered candidate secret files.
+
+.DESCRIPTION
+Returns the trimmed environment variable when non-whitespace; otherwise scans CandidateNames inside SecretsDir for the first existing regular file with non-whitespace content, safely skipping empty files and directory mounts.
+
+.PARAMETER EnvValue
+Optional environment variable value taking precedence over secret files.
+
+.PARAMETER SecretsDir
+Directory containing mounted secret files.
+
+.PARAMETER CandidateNames
+Ordered secret filenames checked inside SecretsDir.
+
+.OUTPUTS
+[string]
+#>
+function Read-BridgeSecretValue {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter()][AllowNull()][AllowEmptyString()][string]$EnvValue,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$SecretsDir,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string[]]$CandidateNames
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($EnvValue)) {
+        return $EnvValue.Trim()
+    }
+    foreach ($secretName in $CandidateNames) {
+        $secretPath = Join-Path -Path $SecretsDir -ChildPath $secretName
+        if (-not (Test-Path -LiteralPath $secretPath -PathType Leaf)) {
+            continue
+        }
+        $rawSecret = Get-Content -LiteralPath $secretPath -Raw
+        if (-not [string]::IsNullOrWhiteSpace($rawSecret)) {
+            return $rawSecret.Trim()
+        }
+    }
+    return $null
+}
 
 $SecretsDir = $Env:BRIDGEWATCHER_SECRETS_DIR
 if ([string]::IsNullOrWhiteSpace($SecretsDir)) {
     $SecretsDir = '/run/secrets'
 }
 
-if ([string]::IsNullOrWhiteSpace($API_KEY)) {
-    foreach ($secretName in @('api_key', 'API_KEY')) {
-        $secretPath = Join-Path -Path $SecretsDir -ChildPath $secretName
-        if (Test-Path -LiteralPath $secretPath) {
-            $API_KEY = (Get-Content -LiteralPath $secretPath -Raw).Trim()
-            break
-        }
-    }
-}
-if ([string]::IsNullOrWhiteSpace($POAPI_KEY)) {
-    foreach ($secretName in @('pushover_token', 'PUSHOVER_TOKEN')) {
-        $secretPath = Join-Path -Path $SecretsDir -ChildPath $secretName
-        if (Test-Path -LiteralPath $secretPath) {
-            $POAPI_KEY = (Get-Content -LiteralPath $secretPath -Raw).Trim()
-            break
-        }
-    }
-}
-if ([string]::IsNullOrWhiteSpace($POUSER_KEY)) {
-    foreach ($secretName in @('pushover_user', 'PUSHOVER_USER')) {
-        $secretPath = Join-Path -Path $SecretsDir -ChildPath $secretName
-        if (Test-Path -LiteralPath $secretPath) {
-            $POUSER_KEY = (Get-Content -LiteralPath $secretPath -Raw).Trim()
-            break
-        }
-    }
-}
+$API_KEY = Read-BridgeSecretValue -EnvValue $Env:API_KEY -SecretsDir $SecretsDir -CandidateNames @('api_key', 'API_KEY')
+$POAPI_KEY = Read-BridgeSecretValue -EnvValue $Env:POAPI_KEY -SecretsDir $SecretsDir -CandidateNames @('pushover_token', 'PUSHOVER_TOKEN')
+$POUSER_KEY = Read-BridgeSecretValue -EnvValue $Env:POUSER_KEY -SecretsDir $SecretsDir -CandidateNames @('pushover_user', 'PUSHOVER_USER')
 
-if (-not $API_KEY -or -not $POAPI_KEY -or -not $POUSER_KEY) {
+if ([string]::IsNullOrWhiteSpace($API_KEY) -or [string]::IsNullOrWhiteSpace($POAPI_KEY) -or [string]::IsNullOrWhiteSpace($POUSER_KEY)) {
     throw 'One or more secrets are missing or empty'
 }
 
@@ -52,11 +68,10 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = '/app/logs'
 }
 
-if (-not (Test-Path -LiteralPath $OutDir)) {
-    New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
-}
 $configurationSplat = @{
-    LogDirectory = $OutDir
+    DefaultIntervalSeconds = 300
+    DefaultMaxIterations   = 0
+    LogDirectory           = $OutDir
 }
 $ConfigurationPath = $Env:BRIDGEWATCHER_CONFIG_PATH
 if (-not [string]::IsNullOrWhiteSpace($ConfigurationPath)) {
@@ -67,12 +82,16 @@ if (-not [string]::IsNullOrWhiteSpace($ConfigurationPath)) {
     $configurationSplat['ConfigurationPath'] = $ConfigurationPath
 }
 $Configuration = New-BridgeConfiguration @configurationSplat
+$EffectiveOutDir = $Configuration.Defaults.LogDirectory
+if (-not (Test-Path -LiteralPath $EffectiveOutDir)) {
+    New-Item -ItemType Directory -Path $EffectiveOutDir -Force | Out-Null
+}
 try {
     $startBridgeStatusMonitorSplat = @{
         Configuration   = $Configuration
-        IntervalSeconds = 300
-        MaxIterations   = 0
-        OutputFile      = "$OutDir/bridge_status.json"
+        IntervalSeconds = $Configuration.Defaults.IntervalSeconds
+        MaxIterations   = $Configuration.Defaults.MaxIterations
+        OutputFile      = (Join-Path -Path $EffectiveOutDir -ChildPath 'bridge_status.json')
         ApiKey          = $API_KEY
         PoApiKey        = $POAPI_KEY
         PoUserKey       = $POUSER_KEY
@@ -80,7 +99,7 @@ try {
     }
     Get-BridgeStatusMonitor @startBridgeStatusMonitorSplat
 } catch {
-    Write-Error -Message "Monitor failed: $_"
+    Write-Error -Message "Monitor failed: $_" -ErrorAction Continue
     try {
         Send-BridgePushover -Configuration $Configuration -PoUserKey $POUSER_KEY -PoApiKey $POAPI_KEY -Message "⚠️ BridgeWatcher monitor failed: $($_.Exception.Message)" -Title 'BridgeWatcher Alert' -Priority 1
     } catch {
