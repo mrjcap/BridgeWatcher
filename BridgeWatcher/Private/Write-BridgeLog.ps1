@@ -256,7 +256,7 @@ function Add-BridgeLogLine {
 Resolves and caches the deterministic lock file path for a prefix and full target key.
 
 .DESCRIPTION
-Places the SHA-256 lock file beside the target when its parent directory exists (caching the result in a bounded 64-entry map), or falls back to the system temporary directory when the parent does not yet exist.
+Creates the target parent directory when missing so concurrent workers share one canonical lock path beside the target (caching the result in a bounded 64-entry map), falling back to the system temporary directory only if the parent directory cannot be created.
 
 .PARAMETER Prefix
 Short namespace prefix for the lock file name.
@@ -276,7 +276,16 @@ function Resolve-BridgeLockFilePath {
 
     $parentDir = [System.IO.Path]::GetDirectoryName($FullKey)
     $leafName = [System.IO.Path]::GetFileName($FullKey)
-    $useParentDir = -not [string]::IsNullOrEmpty($parentDir) -and -not [string]::IsNullOrEmpty($leafName) -and [System.IO.Directory]::Exists($parentDir)
+    $parentReady = -not [string]::IsNullOrEmpty($parentDir) -and -not [string]::IsNullOrEmpty($leafName)
+    if ($parentReady -and -not [System.IO.Directory]::Exists($parentDir)) {
+        try {
+            $null = [System.IO.Directory]::CreateDirectory($parentDir)
+        } catch {
+            $parentReady = $false
+            Write-Verbose -Message "Could not create lock parent directory '$parentDir': $($_.Exception.Message)"
+        }
+    }
+    $useParentDir = $parentReady -and [System.IO.Directory]::Exists($parentDir)
     $lockDir = if ($useParentDir) { $parentDir } else { [System.IO.Path]::GetTempPath() }
     $hashInput = if ($useParentDir) { $leafName } else { $FullKey }
     $hashHex = Get-BridgeLockHashHex -InputKey $hashInput
@@ -295,7 +304,7 @@ function Resolve-BridgeLockFilePath {
 Acquires an exclusive cross-process file lock for a logical target file path.
 
 .DESCRIPTION
-Places a deterministic SHA-256 lock file beside the target file when its parent directory exists so workers share the same underlying lock inode regardless of temporary-directory settings or directory symlinks, falling back to the system temporary directory only when the parent directory does not yet exist. Retries with jitter until an exclusive FileStream handle is obtained or the timeout elapses.
+Places a deterministic SHA-256 lock file beside the target file (creating its parent directory when absent so concurrent workers share the same underlying lock inode regardless of temporary-directory settings, initialization ordering, or directory symlinks), falling back to the system temporary directory only when the parent directory cannot be created. Retries with jitter until an exclusive FileStream handle is obtained or the timeout elapses.
 
 .PARAMETER Prefix
 Short namespace prefix for the lock file name.

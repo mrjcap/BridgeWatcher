@@ -113,9 +113,18 @@ Describe -Name 'ConvertTo-BridgeTimeRange' -Fixture {
             @{ Case = 'header with malformed range start'; Text = '15/01/2030 08:00 Από 15/01/2030 10:000 έως 15/01/2030 12:00' }
             @{ Case = 'header with malformed range end'; Text = '15/01/2030 08:00 Από 15/01/2030 10:00 έως 15/01/2030 12:000' }
             @{ Case = 'header with malformed start and no separator'; Text = '15/01/2030 08:00 15/01/2030 10:000 15/01/2030 12:00' }
+            @{ Case = 'invalid seconds in range'; Text = '15/01/2030 10:00:99 - 15/01/2030 12:00:00' }
         ) -Test {
             $result = ConvertTo-BridgeTimeRange -Lines @($Text)
             $result | Should -BeNullOrEmpty
+        }
+
+        It -Name 'Parses valid HH:mm:ss timestamps cleanly' -Test {
+            $result = ConvertTo-BridgeTimeRange -Lines @('15/01/2030 10:00:15 έως 15/01/2030 12:00:45')
+            $result | Should -Not -BeNullOrEmpty
+            $result.From | Should -Be -ExpectedValue ([datetime]::ParseExact('15/01/2030 10:00:15', 'dd/MM/yyyy HH:mm:ss', $null))
+            $result.To | Should -Be -ExpectedValue ([datetime]::ParseExact('15/01/2030 12:00:45', 'dd/MM/yyyy HH:mm:ss', $null))
+            $result.ClosedFor | Should -Be -ExpectedValue ([timespan]'02:00:30')
         }
     }
 

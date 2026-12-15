@@ -388,8 +388,16 @@
         It -Name 'Publishes Greek-only GitHub Release notes without auto-appended English PR lists and pins release target_commitish' -Test {
             $script:publishWorkflow | Should -Match -RegularExpression '(?s)Get-ReleaseNotes\.ps1.{0,200}-IncludeCompareLink'
             $script:publishWorkflow | Should -Match -RegularExpression 'generate_release_notes:\s*false'
-            $script:publishWorkflow | Should -Match -RegularExpression 'git fetch origin "\$REF_NAME"'
+            $script:publishWorkflow | Should -Match -RegularExpression 'git fetch origin "\+refs/heads/\$REF_NAME:refs/remotes/origin/\$REF_NAME"'
+            $script:publishWorkflow | Should -Match -RegularExpression 'git merge --ff-only "origin/\$REF_NAME"'
             $script:publishWorkflow | Should -Match -RegularExpression 'target_commitish:\s*\$\{\{\s*steps\.push_changes\.outputs\.commit_sha\s*\}\}'
+            $script:publishWorkflow | Should -Match -RegularExpression 'steps\.set_failure_output\.outputs\.published'
+            $script:publishWorkflow | Should -Not -Match -RegularExpression 'Find-Module[^\r\n]*-ErrorAction\s+SilentlyContinue'
+            $script:publishWorkflow.IndexOf('- name: Create GitHub Release') | Should -BeGreaterThan -ExpectedValue ($script:publishWorkflow.IndexOf('- name: Verify module publication'))
+            $script:releaseWorkflow | Should -Match -RegularExpression "needs\.docs-generation\.result\s*==\s*'success'"
+            $script:releaseWorkflow | Should -Not -Match -RegularExpression 'git describe --tags --abbrev=0'
+            $script:releaseWorkflow | Should -Match -RegularExpression 'resume_version:'
+            $script:releaseWorkflow | Should -Match -RegularExpression 'git pull --rebase origin "\$REF_NAME"'
         }
     }
 }

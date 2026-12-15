@@ -1,6 +1,7 @@
 ﻿$script:OcrTokenRegex = [regex]::new('\d+/\d+/\d+\s+\d+:\d+(?::\d+)*', [System.Text.RegularExpressions.RegexOptions]::Compiled)
 $script:OcrRangeRegex = [regex]::new('(?i)(?<From>\d+/\d+/\d+\s+\d+:\d+(?::\d+)*)\s*(?:[-–—]|έως|εως|μέχρι|μεχρι|to)\s*(?<To>\d+/\d+/\d+\s+\d+:\d+(?::\d+)*)', [System.Text.RegularExpressions.RegexOptions]::Compiled)
 $script:OcrWhitespaceRegex = [regex]::new('\s+', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+$script:OcrDateFormats = [string[]]@('dd/MM/yyyy HH:mm', 'dd/MM/yyyy HH:mm:ss')
 
 <#
 .SYNOPSIS
@@ -51,8 +52,8 @@ function ConvertTo-BridgeTimeRange {
             $dateStr2 = $script:OcrWhitespaceRegex.Replace($bmatches[1].Value, ' ')
         }
 
-        $date1 = [datetime]::ParseExact($dateStr1, 'dd/MM/yyyy HH:mm', $culture)
-        $date2 = [datetime]::ParseExact($dateStr2, 'dd/MM/yyyy HH:mm', $culture)
+        $date1 = [datetime]::ParseExact($dateStr1, $script:OcrDateFormats, $culture, [System.Globalization.DateTimeStyles]::None)
+        $date2 = [datetime]::ParseExact($dateStr2, $script:OcrDateFormats, $culture, [System.Globalization.DateTimeStyles]::None)
 
         if ($date1 -eq $date2) {
             Write-Verbose -Message 'Οι ημερομηνίες OCR είναι ταυτόσημες και δεν ορίζουν θετικό χρονικό διάστημα.'

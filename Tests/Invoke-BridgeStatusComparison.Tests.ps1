@@ -1112,6 +1112,15 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
         $resBefore = Test-BridgeTimestampPassed -TimestampText '15/01/2030 12:00' -Configuration $script:Config -ReferenceTimestamp $dto
         $resBefore.Valid | Should -BeTrue
         $resBefore.Passed | Should -BeFalse
+
+        $exactBoundaryUtc = [datetime]::new(2030, 1, 15, 10, 0, 0, [DateTimeKind]::Utc)
+        $resExact = Test-BridgeTimestampPassed -TimestampText '15/01/2030 12:00' -Configuration $script:Config -ReferenceTimestamp $exactBoundaryUtc
+        $resExact.Valid | Should -BeTrue
+        $resExact.Passed | Should -BeFalse
+
+        $resAfter = Test-BridgeTimestampPassed -TimestampText '15/01/2030 12:00' -Configuration $script:Config -ReferenceTimestamp ($exactBoundaryUtc.AddSeconds(1))
+        $resAfter.Valid | Should -BeTrue
+        $resAfter.Passed | Should -BeTrue
     }
 }
 }

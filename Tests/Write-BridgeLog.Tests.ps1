@@ -308,8 +308,21 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
             $held.Dispose()
         }
 
-        $missingParentKey = Join-Path -Path (Join-Path -Path $caseDir -ChildPath 'not-created-yet') -ChildPath 'future.log'
-        $fallbackLock = Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $missingParentKey -TimeoutSeconds 5
+        $missingParentDir = Join-Path -Path $caseDir -ChildPath 'not-created-yet'
+        $missingParentKey = Join-Path -Path $missingParentDir -ChildPath 'future.log'
+        $createdParentLock = Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $missingParentKey -TimeoutSeconds 5
+        try {
+            [System.IO.Directory]::Exists($missingParentDir) | Should -BeTrue
+            [System.IO.Path]::GetDirectoryName($createdParentLock.Name) | Should -Be -ExpectedValue ([System.IO.Path]::GetFullPath($missingParentDir))
+            { Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $missingParentKey -TimeoutSeconds 0.08 } | Should -Throw -ExceptionType ([System.TimeoutException])
+        } finally {
+            $createdParentLock.Dispose()
+        }
+
+        $blockingFile = Join-Path -Path $caseDir -ChildPath 'blocked-parent'
+        Set-Content -LiteralPath $blockingFile -Value 'file' -Encoding utf8
+        $uncreatableParentKey = Join-Path -Path $blockingFile -ChildPath 'future.log'
+        $fallbackLock = Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $uncreatableParentKey -TimeoutSeconds 5
         try {
             [System.IO.Path]::GetDirectoryName($fallbackLock.Name).TrimEnd([System.IO.Path]::DirectorySeparatorChar) | Should -Be -ExpectedValue ([System.IO.Path]::GetTempPath().TrimEnd([System.IO.Path]::DirectorySeparatorChar))
         } finally {

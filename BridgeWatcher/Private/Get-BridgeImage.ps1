@@ -12,12 +12,12 @@ $script:HtmlStripEvaluator = [System.Text.RegularExpressions.MatchEvaluator]{
     }
     return $match.Value
 }
-$script:PanelPrimarySplitPattern = '(?i)<div[^>]+class=["''][^"'']*panel-primary[^"'']*["''][^>]*>'
+$script:PanelPrimarySplitPattern = '(?is)<div(?=\s)(?>"[^"]*"|''[^'']*''|\s+|[^''">\s]+)*?(?<=[\s"''])class\s*=\s*(?:"[^"]*\bpanel-primary\b[^"]*"|''[^'']*\bpanel-primary\b[^'']*'')(?>"[^"]*"|''[^'']*''|[^''">]+)*>'
 $script:TrailingDivRegex = [regex]::new('(?i)class=["''][^"'']*(?:\bpanel-(?!heading\b|body\b|title\b)[a-z0-9_-]+|\bfooter\b)[^"'']*["'']', [System.Text.RegularExpressions.RegexOptions]::Compiled)
 $script:PanelBodyRegex = [regex]::new('(?i)class=["''][^"'']*panel-body[^"'']*["'']', [System.Text.RegularExpressions.RegexOptions]::Compiled)
 $script:HeadingOnlyRegex = [regex]::new('(?is)^\s*<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?</h\1\s*>\s*$', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:NextPanelBodyRegex = [regex]::new('(?is)^\s*<div[^>]+class=["''][^"'']*panel-body[^"'']*["'']', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:DivTagRegex = [regex]::new('(?i)<(/?)div\b[^>]*>', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+$script:NextPanelBodyRegex = [regex]::new('(?is)^\s*<div(?=\s)(?>"[^"]*"|''[^'']*''|\s+|[^''">\s]+)*?(?<=[\s"''])class\s*=\s*(?:"[^"]*\bpanel-body\b[^"]*"|''[^'']*\bpanel-body\b[^'']*'')', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+$script:DivTagRegex = [regex]::new('(?is)(?<divtag><(?<close>/?)div(?=[\s/>])(?>"[^"]*"|''[^'']*''|[^''">]+)*>)|<[a-z/!][^\s/>]*(?>"[^"]*"|''[^'']*''|[^''">]+)*>', [System.Text.RegularExpressions.RegexOptions]::Compiled)
 $script:FallbackLandmarkRegex = [regex]::new('(?i)<(?:footer|nav|aside|section)\b', [System.Text.RegularExpressions.RegexOptions]::Compiled)
 $script:AnyHeadingTagPattern = '(?i)<h[1-6]\b'
 $script:ImgTagRegex = [regex]::new('(?is)<img\b(?=\s)(?<attrs>(?>"[^"]*"|''[^'']*''|[^''">])*)>', [System.Text.RegularExpressions.RegexOptions]::Compiled)
@@ -65,6 +65,36 @@ function Get-BridgeHtmlWithoutComment {
 
 <#
 .SYNOPSIS
+Checks whether a depth-zero closing div tag represents a malformed panel-heading close before a panel-body div.
+
+.DESCRIPTION
+Returns true when no panel-body has been seen yet, the fragment before the closing tag contains only a single heading element, and the following markup begins with a panel-body div.
+
+.PARAMETER ScanHtml
+The comment-stripped panel fragment being scanned.
+
+.PARAMETER Tag
+The regex Match object for the closing div tag.
+
+.PARAMETER SeenPanelBody
+Indicates whether an opening panel-body div has already been encountered.
+#>
+function Test-BridgeMalformedHeadingClose {
+    param (
+        [string]$ScanHtml,
+        [System.Text.RegularExpressions.Match]$Tag,
+        [bool]$SeenPanelBody
+    )
+
+    if ($SeenPanelBody) {
+        return $false
+    }
+    return $script:HeadingOnlyRegex.IsMatch($ScanHtml.Substring(0, $Tag.Index)) -and
+        $script:NextPanelBodyRegex.IsMatch($ScanHtml.Substring($Tag.Index + $Tag.Length))
+}
+
+<#
+.SYNOPSIS
 Trims a panel-primary HTML fragment at the end of the bridge panel.
 
 .DESCRIPTION
@@ -89,11 +119,13 @@ function Select-BridgePanelScopeHtml {
     $depth = 1
     $seenPanelBody = $false
     foreach ($tag in $divMatches) {
-        $isOpen = $tag.Groups[1].Value -ne '/'
+        if (-not $tag.Groups['divtag'].Success) {
+            continue
+        }
+        $isOpen = $tag.Groups['close'].Value -ne '/'
         if ($isOpen -and $script:TrailingDivRegex.IsMatch($tag.Value)) {
             return $scanHtml.Substring(0, $tag.Index)
-        }
-        if ($isOpen) {
+        } elseif ($isOpen) {
             $seenPanelBody = $seenPanelBody -or $script:PanelBodyRegex.IsMatch($tag.Value)
             $depth++
             continue
@@ -101,11 +133,7 @@ function Select-BridgePanelScopeHtml {
         $depth--
         if ($depth -gt 0) {
             continue
-        }
-        $isMalformedHeading = (-not $seenPanelBody) -and
-            $script:HeadingOnlyRegex.IsMatch($scanHtml.Substring(0, $tag.Index)) -and
-            $script:NextPanelBodyRegex.IsMatch($scanHtml.Substring($tag.Index + $tag.Length))
-        if ($isMalformedHeading) {
+        } elseif (Test-BridgeMalformedHeadingClose -ScanHtml $scanHtml -Tag $tag -SeenPanelBody $seenPanelBody) {
             $depth = 1
             continue
         }
