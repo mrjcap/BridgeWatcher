@@ -15,15 +15,14 @@
 [object]
 #>
 function Get-BridgeOptionalProperty {
-    [CmdletBinding()]
     param (
-        [Parameter(Mandatory)]
         [object]$InputObject,
-
-        [Parameter(Mandatory)]
-        [ValidateNotNullOrEmpty()]
         [string]$PropertyName
     )
+
+    if ($null -eq $InputObject) {
+        return $null
+    }
 
     if ($InputObject -is [System.Collections.IDictionary]) {
         return $InputObject[$PropertyName]

@@ -33,49 +33,33 @@ function Invoke-BridgeOCRGoogleCloud {
     param (
         [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration,
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ApiKey,
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][ValidateScript({
-                if (Test-BridgeHttpsUrl -Url $_) {
-                    $true
-                } else {
-                    throw 'The OCR image must have an absolute HTTPS URL without embedded credentials.'
-                }
-            })][string]$ImageUri,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ImageUri,
         [Parameter()][ref]$DownloadedImageHash
     )
 
+    if (-not (Test-BridgeHttpsUrl -Url $ImageUri)) {
+        throw [System.ArgumentException]::new('The OCR image must have an absolute HTTPS URL without embedded credentials.', 'ImageUri')
+    }
+
     try {
         [byte[]]$imageBytes = Get-BridgeCachedImageBytes -Url $ImageUri -TimeoutSec $Configuration.Defaults.HttpRequestTimeout
-        $md5 = [System.Security.Cryptography.MD5]::Create()
-        try {
-            $imageHash = [System.BitConverter]::ToString($md5.ComputeHash($imageBytes)) -replace '-'
-        } finally {
-            if ($null -ne $md5) { $md5.Dispose() }
-        }
+        $imageHash = Get-BridgeCachedImageHash -Url $ImageUri -Bytes $imageBytes
         if ($PSBoundParameters.ContainsKey('DownloadedImageHash')) {
             $DownloadedImageHash.Value = $imageHash
         }
         $base64Image = [System.Convert]::ToBase64String($imageBytes)
-        $requestObject = @{
-            requests = @(
-                @{
-                    image    = @{ content = $base64Image }
-                    features = @(
-                        @{
-                            type       = 'DOCUMENT_TEXT_DETECTION'
-                            model      = 'builtin/latest'
-                            maxResults = 50
-                        }
-                    )
-                }
-            )
-        }
-        $requestBody = $requestObject | ConvertTo-Json -Depth 5
+        $requestBody = '{"requests":[{"image":{"content":"' + $base64Image + '"},"features":[{"type":"DOCUMENT_TEXT_DETECTION","model":"builtin/latest","maxResults":50}]}]}'
         $invokeOCRRequestSplat = @{
             ApiKey        = $ApiKey
             RequestBody   = $requestBody
             Configuration = $Configuration
         }
-        $apiResponse = Invoke-BridgeOCRRequest @invokeOCRRequestSplat
+        $script:LastGeneratedOcrRequestBody = $requestBody
+        try {
+            $apiResponse = Invoke-BridgeOCRRequest @invokeOCRRequestSplat
+        } finally {
+            $script:LastGeneratedOcrRequestBody = $null
+        }
         $convertFromOCRResultSplat = @{
             ApiResponse   = $apiResponse
             Configuration = $Configuration
@@ -85,7 +69,7 @@ function Invoke-BridgeOCRGoogleCloud {
             if ($result -is [System.Collections.IDictionary]) {
                 $result['ImageHash'] = $imageHash
             } else {
-                $result | Add-Member -MemberType NoteProperty -Name 'ImageHash' -Value $imageHash -Force
+                $result.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new('ImageHash', $imageHash))
             }
         }
         return $result

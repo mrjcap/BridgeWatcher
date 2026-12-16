@@ -193,6 +193,20 @@ Describe -Name 'Get-BridgeStatusFromHtml' -Fixture {
             Should -Invoke -CommandName Write-Warning -Scope It -ParameterFilter { $Message -like '*Daily log locked*' }
         }
 
+        It -Name 'Accepts plain string regex patterns in Resolve-BridgeLocationStatus' -Test {
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            $images = @(
+                [pscustomobject]@{ src = 'image-bridge-open-no-schedule.php?1' },
+                [pscustomobject]@{ src = 'info.php?1' }
+            )
+            $stringPatterns = [ordered]@{
+                ($script:Config.Statuses.ClosedForMaintenance) = 'image-bridge-close-for-maintenance\.php(\?\d+)?'
+                ($script:Config.Statuses.Open)                 = 'image-bridge-open-no-schedule\.php(\?\d+)?'
+            }
+            $entry = Resolve-BridgeLocationStatus -Location 'isthmia' -BridgeImages $images -StatusPatterns $stringPatterns -Timestamp '2025-04-18T08:00:00' -BaseUrl $script:Config.Urls.BaseImage -Configuration $script:Config
+            $entry.GefyraStatus | Should -BeExactly -ExpectedValue $script:Config.Statuses.Open
+        }
+
     }
 
 }

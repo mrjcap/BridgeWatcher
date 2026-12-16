@@ -38,11 +38,22 @@ function Resolve-BridgeStateForChange {
         [Parameter(Mandatory)][object]$CurrentState
     )
 
-    $currentMatches = @([array]$CurrentState | Where-Object -FilterScript { $null -ne $_ -and $_.GefyraName -eq $Change.GefyraName })
+    $targetName = $Change.GefyraName
+    $currentMatches = [System.Collections.Generic.List[object]]::new()
+    foreach ($entry in @($CurrentState)) {
+        if ($null -ne $entry -and $entry.GefyraName -eq $targetName) {
+            $currentMatches.Add($entry)
+        }
+    }
     if ($currentMatches.Count -gt 0 -or $Change.SideIndicator -ne '<=') {
-        return , $currentMatches
+        return ,$currentMatches.ToArray()
     }
 
-    $previousMatches = @([array]$PreviousState | Where-Object -FilterScript { $null -ne $_ -and $_.GefyraName -eq $Change.GefyraName })
-    return , $previousMatches
+    $previousMatches = [System.Collections.Generic.List[object]]::new()
+    foreach ($entry in @($PreviousState)) {
+        if ($null -ne $entry -and $entry.GefyraName -eq $targetName) {
+            $previousMatches.Add($entry)
+        }
+    }
+    return ,$previousMatches.ToArray()
 }

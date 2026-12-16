@@ -1,5 +1,30 @@
 ﻿<#
 .SYNOPSIS
+Returns the first non-whitespace trimmed string from a candidate sequence.
+
+.DESCRIPTION
+Scans Candidates directly with a foreach loop instead of a Where-Object and Select-Object pipeline to speed up configuration initialization.
+
+.PARAMETER Candidates
+Ordered candidate strings evaluated from highest to lowest priority.
+#>
+function Resolve-BridgeFirstNonEmptyString {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][AllowNull()][AllowEmptyString()][AllowEmptyCollection()][string[]]$Candidates
+    )
+
+    foreach ($candidate in $Candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+            return $candidate.Trim()
+        }
+    }
+    return ''
+}
+
+<#
+.SYNOPSIS
 Validates numeric bounds and required string settings on configuration defaults loaded from overrides.
 
 .DESCRIPTION
@@ -109,9 +134,7 @@ Returns true for well-formed absolute HTTPS URLs with a host and without embedde
 The candidate URL string.
 #>
 function Test-BridgeHttpsUrl {
-    [CmdletBinding()]
-    [OutputType([bool])]
-    param([Parameter()][AllowNull()][object]$Url)
+    param([object]$Url)
 
     $parsed = $null
     return ($Url -is [string] -and [uri]::IsWellFormedUriString($Url, [UriKind]::Absolute) -and
@@ -285,25 +308,20 @@ function New-BridgeConfiguration {
         [string]$ConfigurationPath = ''
     )
 
-    $testDriveLog = if (Test-Path -Path 'TestDrive:\') { 'TestDrive:\logs' } else { '' }
-    $defaultLogDir = Join-Path -Path (Split-Path -Path (Split-Path -Path $PSScriptRoot -Parent) -Parent) -ChildPath 'logs'
-    $LogDirectory = @($LogDirectory, $Env:BRIDGEWATCHER_OUT, $testDriveLog, $defaultLogDir) |
-        Where-Object -FilterScript { -not [string]::IsNullOrWhiteSpace($_) } |
-        ForEach-Object -Process { $_.Trim() } |
-        Select-Object -First 1
+    $hasTestDrive = Test-Path -Path 'TestDrive:\'
+    $testDriveLog = if ($hasTestDrive) { 'TestDrive:\logs' } else { '' }
+    $defaultLogDir = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName($PSScriptRoot)), 'logs')
+    $LogDirectory = Resolve-BridgeFirstNonEmptyString -Candidates @($LogDirectory, $Env:BRIDGEWATCHER_OUT, $testDriveLog, $defaultLogDir)
 
-    $testDrivePending = if (Test-Path -Path 'TestDrive:\') { 'TestDrive:\pending-checkpoints' } else { '' }
+    $testDrivePending = if ($hasTestDrive) { 'TestDrive:\pending-checkpoints' } else { '' }
     $localAppData = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)
-    $userPendingBase = @($localAppData, $LogDirectory) | Where-Object -FilterScript { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
-    $defaultPendingDir = Join-Path -Path (Join-Path -Path $userPendingBase -ChildPath 'BridgeWatcher') -ChildPath 'pending-checkpoints'
-    $pendingCheckpointDir = @($Env:BRIDGEWATCHER_PENDING_DIR, $testDrivePending, $defaultPendingDir) |
-        Where-Object -FilterScript { -not [string]::IsNullOrWhiteSpace($_) } |
-        ForEach-Object -Process { $_.Trim() } |
-        Select-Object -First 1
+    $userPendingBase = Resolve-BridgeFirstNonEmptyString -Candidates @($localAppData, $LogDirectory)
+    $defaultPendingDir = [System.IO.Path]::Combine($userPendingBase, 'BridgeWatcher', 'pending-checkpoints')
+    $pendingCheckpointDir = Resolve-BridgeFirstNonEmptyString -Candidates @($Env:BRIDGEWATCHER_PENDING_DIR, $testDrivePending, $defaultPendingDir)
 
-    $sourceUrl = @($BaseUrl, 'https://www.topvision.gr/dioriga') | Where-Object -FilterScript { $_ } | Select-Object -First 1
-    $ocrUrl = @($OCRApiUrl, 'https://vision.googleapis.com/v1/images:annotate') | Where-Object -FilterScript { $_ } | Select-Object -First 1
-    $poUrl = @($PushoverApiUrl, 'https://api.pushover.net/1/messages.json') | Where-Object -FilterScript { $_ } | Select-Object -First 1
+    $sourceUrl = Resolve-BridgeFirstNonEmptyString -Candidates @($BaseUrl, 'https://www.topvision.gr/dioriga')
+    $ocrUrl = Resolve-BridgeFirstNonEmptyString -Candidates @($OCRApiUrl, 'https://vision.googleapis.com/v1/images:annotate')
+    $poUrl = Resolve-BridgeFirstNonEmptyString -Candidates @($PushoverApiUrl, 'https://api.pushover.net/1/messages.json')
 
     $config = [PSCustomObject]@{
         Urls                      = [PSCustomObject]@{

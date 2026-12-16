@@ -569,9 +569,9 @@ Describe -Name 'Invoke-BridgeStatusComparison - Ειδοποιήσεις' -Fixtu
 
     }
 
-    It -Name 'Γράφει Write-Verbose όταν δεν υπάρχουν διαφορές (mocked Compare-Object)' -Test {
+    It -Name 'Γράφει Write-Verbose όταν δεν υπάρχουν διαφορές (mocked raw diff)' -Test {
 
-        Mock -CommandName Compare-Object -MockWith { @() }
+        Mock -CommandName Get-BridgeRawComparisonDiff -MockWith { @() }
 
         $state = @{
 
@@ -822,7 +822,7 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
 
         It -Name 'γράφει εξαίρεση στο log όταν αποτυγχάνει εσωτερικά' -Test {
 
-            Mock -CommandName Compare-Object -MockWith { throw 'mock fail' }
+            Mock -CommandName Get-BridgeRawComparisonDiff -MockWith { throw 'mock fail' }
 
             { Invoke-BridgeStatusComparison @defaultParams -PreviousState @(@{ GefyraName = 'X'; GefyraStatus = 'Y' }) -CurrentState @(@{ GefyraName = 'X'; GefyraStatus = 'Y' }) } | Should -Throw
 
@@ -1112,6 +1112,72 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
         $resBefore = Test-BridgeTimestampPassed -TimestampText '15/01/2030 12:00' -Configuration $script:Config -ReferenceTimestamp $dto
         $resBefore.Valid | Should -BeTrue
         $resBefore.Passed | Should -BeFalse
+
+        $exactBoundaryUtc = [datetime]::new(2030, 1, 15, 10, 0, 0, [DateTimeKind]::Utc)
+        $resExact = Test-BridgeTimestampPassed -TimestampText '15/01/2030 12:00' -Configuration $script:Config -ReferenceTimestamp $exactBoundaryUtc
+        $resExact.Valid | Should -BeTrue
+        $resExact.Passed | Should -BeFalse
+
+        $resAfter = Test-BridgeTimestampPassed -TimestampText '15/01/2030 12:00' -Configuration $script:Config -ReferenceTimestamp ($exactBoundaryUtc.AddSeconds(1))
+        $resAfter.Valid | Should -BeTrue
+        $resAfter.Passed | Should -BeTrue
+    }
+
+    It -Name 'Honors explicit PropertyNames subset identically for PSCustomObject and Hashtable in Copy-BridgePreviousOcrProperty' -Test {
+        $prevObj = [PSCustomObject]@{ MinimumTo = '15/01/2030 12:00'; ScheduleState = 'Active' }
+        $currObj = [PSCustomObject]@{}
+        $prevHt = @{ MinimumTo = '15/01/2030 12:00'; ScheduleState = 'Active' }
+        $currHt = @{}
+        $subset = [string[]]@('ScheduleState', 'FallbackNotifiedImageHash')
+
+        Copy-BridgePreviousOcrProperty -PreviousBridge $prevObj -CurrentBridge $currObj -PropertyNames $subset
+        Copy-BridgePreviousOcrProperty -PreviousBridge $prevHt -CurrentBridge $currHt -PropertyNames $subset
+
+        (Get-BridgeOptionalProperty -InputObject $currObj -PropertyName 'ScheduleState') | Should -BeExactly -ExpectedValue 'Active'
+        (Get-BridgeOptionalProperty -InputObject $currHt -PropertyName 'ScheduleState') | Should -BeExactly -ExpectedValue 'Active'
+        (Get-BridgeOptionalProperty -InputObject $currObj -PropertyName 'MinimumTo') | Should -BeNullOrEmpty
+        (Get-BridgeOptionalProperty -InputObject $currHt -PropertyName 'MinimumTo') | Should -BeNullOrEmpty
+    }
+
+    It -Name 'Handles null InputObject and missing Defaults without throwing under StrictMode' -Test {
+        Set-StrictMode -Version Latest
+        try {
+            (Get-BridgeOptionalProperty -InputObject $null -PropertyName 'To') | Should -BeNullOrEmpty
+            (Get-BridgeReopenConfirmPollCount -Configuration $null -PropertyName 'ScheduledReopenConfirmPolls' -Fallback 2) | Should -Be -ExpectedValue 2
+            (Get-BridgeReopenConfirmPollCount -Configuration ([PSCustomObject]@{}) -PropertyName 'ScheduledReopenConfirmPolls' -Fallback 2) | Should -Be -ExpectedValue 2
+        } finally {
+            Set-StrictMode -Off
+        }
+    }
+
+    It -Name 'Stamps MinimumTo on the matching ClosedWithSchedule record regardless of duplicate GefyraName order' -Test {
+        $bn = $script:Config.BridgeNames.isthmia
+        $prevRec = [PSCustomObject]@{
+            GefyraName   = $bn
+            GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+            ImageHash    = 'hashA'
+            To           = '15/01/2030 12:00'
+            Timestamp    = '2030-01-15T09:50:00Z'
+        }
+        $openRec = [PSCustomObject]@{
+            GefyraName   = $bn
+            GefyraStatus = $script:Config.Statuses.Open
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?2'
+            Timestamp    = '2030-01-15T10:05:00Z'
+        }
+        $schedRec = [PSCustomObject]@{
+            GefyraName   = $bn
+            GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?2'
+            ImageHash    = 'hashB'
+            Timestamp    = '2030-01-15T10:05:00Z'
+        }
+
+        $null = Invoke-BridgeStatusComparison -PreviousState @($prevRec) -CurrentState @($openRec, $schedRec) -Configuration $script:Config
+
+        (Get-BridgeOptionalProperty -InputObject $openRec -PropertyName 'MinimumTo') | Should -BeNullOrEmpty
+        (Get-BridgeOptionalProperty -InputObject $schedRec -PropertyName 'MinimumTo') | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
     }
 }
 }

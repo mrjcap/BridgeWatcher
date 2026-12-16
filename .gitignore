@@ -31,7 +31,19 @@ output/
 
 HANDOFF.md
 AGENTS.md
+CONTEXT.md
 LESSONS_LEARNT.md
+CLAUDE.md
+.claude/
+.cursorrules
+.cursor/
+GEMINI.md
+.gemini/
+.github/copilot-instructions.md
+.github/instructions/
+.windsurfrules
+.clinerules
+.aider*
 config.json
 graphify-out/
 refactor.py

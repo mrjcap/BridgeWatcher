@@ -4,7 +4,7 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
     BeforeAll -ScriptBlock {
         Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath 'PowerShellStyle.psm1') -Force
         $script:RepoRoot = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../..')).ProviderPath
-        $script:LocalOnlyPattern = '^(\.agents/|docs/adr/|AGENTS\.md$|LESSONS_LEARNT\.md$|HANDOFF\.md$|prompts/|scratch/)'
+        $script:LocalOnlyPattern = '^(\.agents/|docs/adr/|AGENTS\.md$|CONTEXT\.md$|CLAUDE\.md$|\.claude/|\.cursorrules$|\.cursor/|GEMINI\.md$|\.gemini/|\.github/copilot-instructions\.md$|\.github/instructions/|\.windsurfrules$|\.clinerules$|\.aider|LESSONS_LEARNT\.md$|HANDOFF\.md$|prompts/|scratch/)'
         $script:DiagnosticOnlyCommands = @(
             'Write-Output', 'Write-Host', 'Write-Verbose', 'Write-Debug', 'Write-Information', 'Write-Warning'
         )

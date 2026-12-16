@@ -2,8 +2,73 @@
     $true  = [System.StringComparer]::OrdinalIgnoreCase
     $false = [System.StringComparer]::Ordinal
 }
-$isWindowsPlatform = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
-$script:PendingCheckpointBySnapshot = [System.Collections.Generic.Dictionary[string, hashtable]]::new($snapshotPathComparers[$isWindowsPlatform])
+$script:IsWindowsPlatform = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
+$script:PendingCheckpointBySnapshot = [System.Collections.Generic.Dictionary[string, hashtable]]::new($snapshotPathComparers[$script:IsWindowsPlatform])
+$script:PendingPathHashByKey = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+$script:PendingJournalPathByKey = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+$script:PendingClearedByLastExport = $null
+
+<#
+.SYNOPSIS
+Computes and caches the uppercase SHA-256 hex digest for a canonical pending checkpoint snapshot key.
+
+.DESCRIPTION
+Caches SHA-256 hashes of normalized snapshot paths in a bounded 64-entry dictionary so repeated polls skip hashing the same snapshot path.
+
+.PARAMETER NormalizedKey
+The platform-normalized canonical snapshot path.
+#>
+function Get-BridgePendingPathHashHex {
+    param (
+        [string]$NormalizedKey
+    )
+
+    $digest = $null
+    if ($script:PendingPathHashByKey.TryGetValue($NormalizedKey, [ref]$digest)) {
+        return $digest
+    }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($NormalizedKey)
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = ([System.BitConverter]::ToString($sha256.ComputeHash($bytes)) -replace '-')
+    } finally {
+        $sha256.Dispose()
+    }
+    if ($script:PendingPathHashByKey.Count -ge 64) {
+        $script:PendingPathHashByKey.Clear()
+    }
+    $script:PendingPathHashByKey[$NormalizedKey] = $digest
+    return $digest
+}
+
+<#
+.SYNOPSIS
+Reads the on-disk bridge snapshot file when present or returns an empty array.
+
+.DESCRIPTION
+Checks OutputFile existence and delegates parsing to Get-BridgePreviousStatus so callers share one snapshot fallback path.
+
+.PARAMETER OutputFile
+The caller-supplied snapshot file path.
+
+.PARAMETER Configuration
+The BridgeWatcher configuration object.
+#>
+function Read-BridgeDiskSnapshot {
+    param (
+        [string]$OutputFile,
+        [PSCustomObject]$Configuration
+    )
+
+    if (Test-Path -LiteralPath $OutputFile) {
+        $getDiorigaPreviousStatusSplat = @{
+            InputFile     = $OutputFile
+            Configuration = $Configuration
+        }
+        return @(Get-BridgePreviousStatus @getDiorigaPreviousStatusSplat)
+    }
+    return @()
+}
 
 <#
 .SYNOPSIS
@@ -105,14 +170,10 @@ function Get-BridgePendingCheckpointDirectory {
     )
     $defaults = if ($null -ne $Configuration) { Get-BridgeOptionalProperty -InputObject $Configuration -PropertyName 'Defaults' } else { $null }
     $configured = if ($null -ne $defaults) { Get-BridgeOptionalProperty -InputObject $defaults -PropertyName 'PendingCheckpointDirectory' } else { $null }
-    $localAppData = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)
-    $fallbackBase = @($localAppData, [System.IO.Path]::GetTempPath()) | Where-Object -FilterScript { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
-    $fallbackDir = Join-Path -Path (Join-Path -Path $fallbackBase -ChildPath 'BridgeWatcher') -ChildPath 'pending-checkpoints'
-    $candidate = @($configured, $Env:BRIDGEWATCHER_PENDING_DIR, $fallbackDir) |
-        Where-Object -FilterScript { -not [string]::IsNullOrWhiteSpace($_) } |
-        ForEach-Object -Process { $_.Trim() } |
-        Select-Object -First 1
-    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($candidate)
+    $fallbackBase = Resolve-BridgeFirstNonEmptyString -Candidates @([System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData), [System.IO.Path]::GetTempPath())
+    $fallbackDir = [System.IO.Path]::Combine($fallbackBase, 'BridgeWatcher', 'pending-checkpoints')
+    $selectedDir = Resolve-BridgeFirstNonEmptyString -Candidates @([string]$configured, [System.Environment]::GetEnvironmentVariable('BRIDGEWATCHER_PENDING_DIR'), $fallbackDir)
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($selectedDir)
 }
 
 <#
@@ -131,6 +192,9 @@ function Get-BridgeUnixPathMeta {
     param (
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Path
     )
+    if ($script:IsWindowsPlatform) {
+        return $null
+    }
     $statCmd = Get-Command -Name 'stat' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $idCmd = Get-Command -Name 'id' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $statCmd -or $null -eq $idCmd) {
@@ -176,6 +240,9 @@ function Set-BridgePrivatePathMode {
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Path,
         [Parameter(Mandatory)][ValidatePattern('^[0-7]{3,4}$')][string]$Mode
     )
+    if ($script:IsWindowsPlatform) {
+        return
+    }
     $chmodCmd = Get-Command -Name 'chmod' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -ne $chmodCmd) {
         $fullPath = [System.IO.Path]::GetFullPath($Path)
@@ -269,27 +336,36 @@ The canonical filesystem path of the snapshot file.
 Optional BridgeWatcher configuration object supplying PendingCheckpointDirectory.
 #>
 function Get-BridgePendingCheckpointPath {
-    [CmdletBinding()]
-    [OutputType([string])]
     param (
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ResolvedSnapshot,
-        [Parameter()][AllowNull()][PSCustomObject]$Configuration = $null
+        [string]$ResolvedSnapshot,
+        [PSCustomObject]$Configuration = $null
     )
     $key = [System.IO.Path]::GetFullPath($ResolvedSnapshot)
-    $isWin = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
-    $normalizedKey = @{
-        $true  = $key.ToLowerInvariant()
-        $false = $key
-    }[$isWin]
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($normalizedKey)
-    $sha256 = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $digest = ([System.BitConverter]::ToString($sha256.ComputeHash($bytes)) -replace '-')
-        $journalDir = Get-BridgePendingCheckpointDirectory -Configuration $Configuration
-        return [System.IO.Path]::Combine($journalDir, "$digest.pending.json")
-    } finally {
-        $sha256.Dispose()
+    $normalizedKey = ($key, $key.ToLowerInvariant())[[int]$script:IsWindowsPlatform]
+    $configuredDir = ''
+    if ($null -ne $Configuration) {
+        $defaultsProp = $Configuration.PSObject.Properties['Defaults']
+        if ($null -ne $defaultsProp -and $null -ne $defaultsProp.Value) {
+            $dirProp = $defaultsProp.Value.PSObject.Properties['PendingCheckpointDirectory']
+            if ($null -ne $dirProp -and $null -ne $dirProp.Value) {
+                $configuredDir = [string]$dirProp.Value
+            }
+        }
     }
+    $envPendingDir = [System.Environment]::GetEnvironmentVariable('BRIDGEWATCHER_PENDING_DIR')
+    $cacheKey = "$normalizedKey`0$configuredDir`0$envPendingDir"
+    $cachedJournal = $null
+    if ($script:PendingJournalPathByKey.TryGetValue($cacheKey, [ref]$cachedJournal)) {
+        return $cachedJournal
+    }
+    $digest = Get-BridgePendingPathHashHex -NormalizedKey $normalizedKey
+    $journalDir = Get-BridgePendingCheckpointDirectory -Configuration $Configuration
+    $journalPath = [System.IO.Path]::Combine($journalDir, "$digest.pending.json")
+    if ($script:PendingJournalPathByKey.Count -ge 64) {
+        $script:PendingJournalPathByKey.Clear()
+    }
+    $script:PendingJournalPathByKey[$cacheKey] = $journalPath
+    return $journalPath
 }
 
 <#
@@ -309,7 +385,7 @@ function Remove-BridgePendingCheckpointFile {
     param (
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$JournalPath
     )
-    if (Test-Path -LiteralPath $JournalPath) {
+    if ([System.IO.File]::Exists($JournalPath)) {
         Remove-Item -LiteralPath $JournalPath -Force -ErrorAction SilentlyContinue
     }
 }
@@ -357,10 +433,31 @@ function Write-BridgePendingCheckpointFile {
             Data  = @($CheckpointState)
         }
         $json = ConvertTo-Json -InputObject $payload -Depth 10 -Compress
-        $encoding = Get-BridgeJournalEncoding
-        Set-Content -LiteralPath $tmpPath -Value $json -Encoding $encoding -Force -ErrorAction Stop
+        $tmpStream = $null
+        try {
+            $tmpStream = [System.IO.File]::Open(
+                $tmpPath,
+                [System.IO.FileMode]::CreateNew,
+                [System.IO.FileAccess]::Write,
+                [System.IO.FileShare]::None
+            )
+        } finally {
+            if ($null -ne $tmpStream) {
+                $tmpStream.Dispose()
+            }
+        }
         Set-BridgePrivatePathMode -Path $tmpPath -Mode '600'
-        Move-Item -LiteralPath $tmpPath -Destination $JournalPath -Force -ErrorAction Stop
+        Write-BridgeTempFile -Path $tmpPath -Content $json
+        for ($moveAttempt = 1; $moveAttempt -le 2; $moveAttempt++) {
+            try {
+                Move-Item -LiteralPath $tmpPath -Destination $JournalPath -Force -ErrorAction Stop
+                break
+            } catch [System.IO.IOException] {
+                if ($moveAttempt -eq 2) { throw }
+                $delayMs = Get-Random -Minimum 15 -Maximum 45
+                Start-Sleep -Milliseconds $delayMs
+            }
+        }
     } catch {
         $journalError = $_
     } finally {
@@ -447,6 +544,7 @@ function Save-BridgePendingSnapshot {
         [Parameter(Mandatory)][ValidateNotNull()][object[]]$CheckpointState,
         [Parameter()][AllowNull()][PSCustomObject]$Configuration = $null
     )
+    $script:PendingClearedByLastExport = $null
     $key = [System.IO.Path]::GetFullPath($ResolvedSnapshot)
     $stamp = Get-BridgeSnapshotFileStamp -Path $key
     if ($script:PendingCheckpointBySnapshot.Count -ge 16 -and -not $script:PendingCheckpointBySnapshot.ContainsKey($key)) {
@@ -477,16 +575,18 @@ The resolved filesystem path of the snapshot file.
 Optional BridgeWatcher configuration object supplying PendingCheckpointDirectory.
 #>
 function Clear-BridgePendingSnapshot {
-    [CmdletBinding()]
-    [OutputType([void])]
     param (
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ResolvedSnapshot,
-        [Parameter()][AllowNull()][PSCustomObject]$Configuration = $null
+        [string]$ResolvedSnapshot,
+        [PSCustomObject]$Configuration = $null
     )
     $key = [System.IO.Path]::GetFullPath($ResolvedSnapshot)
-    $null = $script:PendingCheckpointBySnapshot.Remove($key)
+    if ($script:PendingCheckpointBySnapshot.Count -gt 0) {
+        $null = $script:PendingCheckpointBySnapshot.Remove($key)
+    }
     $journalPath = Get-BridgePendingCheckpointPath -ResolvedSnapshot $key -Configuration $Configuration
-    Remove-BridgePendingCheckpointFile -JournalPath $journalPath
+    if ([System.IO.File]::Exists($journalPath)) {
+        Remove-BridgePendingCheckpointFile -JournalPath $journalPath
+    }
 }
 
 <#
@@ -506,20 +606,22 @@ The resolved filesystem path used as the pending checkpoint key.
 The BridgeWatcher configuration object.
 #>
 function Resolve-BridgePreviousSnapshot {
-    [CmdletBinding()]
-    [OutputType([object[]])]
     param (
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$OutputFile,
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ResolvedSnapshot,
-        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration
+        [string]$OutputFile,
+        [string]$ResolvedSnapshot,
+        [PSCustomObject]$Configuration
     )
     $key = [System.IO.Path]::GetFullPath($ResolvedSnapshot)
     $journalPath = Get-BridgePendingCheckpointPath -ResolvedSnapshot $key -Configuration $Configuration
+    $pending = $null
+    $hasInMemPending = $script:PendingCheckpointBySnapshot.TryGetValue($key, [ref]$pending)
+    if (-not $hasInMemPending -and -not [System.IO.File]::Exists($journalPath)) {
+        return (Read-BridgeDiskSnapshot -OutputFile $OutputFile -Configuration $Configuration)
+    }
     $currentStamp = Get-BridgeSnapshotFileStamp -Path $key
     $currentJournalStamp = Get-BridgeJournalFileStamp -Path $journalPath
-    $pending = $null
     $hasPrimaryValidPending = $false
-    if ($script:PendingCheckpointBySnapshot.TryGetValue($key, [ref]$pending)) {
+    if ($hasInMemPending) {
         if ($currentStamp -eq $pending.Stamp) {
             $hasPrimaryValidPending = $true
             if ($currentJournalStamp -eq $pending.JournalStamp -or $currentJournalStamp -in @('MISSING', 'UNREADABLE')) {
@@ -542,14 +644,7 @@ function Resolve-BridgePreviousSnapshot {
     if ($hasPrimaryValidPending) {
         return @($pending.Data | ForEach-Object -Process { $_.PSObject.Copy() })
     }
-    if (Test-Path -LiteralPath $OutputFile) {
-        $getDiorigaPreviousStatusSplat = @{
-            InputFile     = $OutputFile
-            Configuration = $Configuration
-        }
-        return @(Get-BridgePreviousStatus @getDiorigaPreviousStatusSplat)
-    }
-    return @()
+    return (Read-BridgeDiskSnapshot -OutputFile $OutputFile -Configuration $Configuration)
 }
 
 <#
@@ -569,11 +664,10 @@ function Resolve-BridgePreviousSnapshot {
     Το αντικείμενο PSCmdlet του καλούντος.
 #>
 function Assert-BridgeSnapshotExport {
-    [CmdletBinding()]
     param (
-        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$ExportResult,
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$OutputFile,
-        [Parameter(Mandatory)][ValidateNotNull()][System.Management.Automation.PSCmdlet]$Cmdlet
+        [PSCustomObject]$ExportResult,
+        [string]$OutputFile,
+        [System.Management.Automation.PSCmdlet]$Cmdlet
     )
     if (-not $ExportResult.Success) {
         $Cmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(
@@ -631,6 +725,36 @@ function Invoke-BridgeDiffEventDelivery {
 }
 
 <#
+.SYNOPSIS
+Returns a copy of PreviousRecord without Observation when a pending bridge reverted away from its deferred observation status.
+
+.DESCRIPTION
+Clears stale deferred reopening observations when a pending bridge's current status no longer matches its recorded Observation.Status, returning PreviousRecord unchanged otherwise.
+
+.PARAMETER PreviousRecord
+The prior saved snapshot record for the pending bridge.
+
+.PARAMETER CurrentRecord
+The latest polled snapshot record for the pending bridge.
+#>
+function Resolve-BridgePendingObservationReset {
+    param (
+        [object]$PreviousRecord,
+        [object]$CurrentRecord
+    )
+
+    $prevObs = Get-BridgeOptionalProperty -InputObject $PreviousRecord -PropertyName 'Observation'
+    $currObs = Get-BridgeOptionalProperty -InputObject $CurrentRecord -PropertyName 'Observation'
+    if ($null -ne $prevObs -and $null -eq $currObs -and
+        $CurrentRecord.GefyraStatus -ne (Get-BridgeOptionalProperty -InputObject $prevObs -PropertyName 'Status')) {
+        $resetRecord = $PreviousRecord.PSObject.Copy()
+        $resetRecord.PSObject.Properties.Remove('Observation')
+        return $resetRecord
+    }
+    return $PreviousRecord
+}
+
+<#
     .SYNOPSIS
     Συνθέτει το snapshot καταστάσεων προς αποθήκευση μετά από μερική επιτυχία ειδοποιήσεων.
 
@@ -663,25 +787,23 @@ function Resolve-BridgeAlertSnapshot {
     foreach ($entry in $PreviousState) {
         $persistedByBridge[$entry.GefyraName] = $entry
     }
-    $pendingBridgeNames = @(
-        $DiffEvents |
-            ForEach-Object -Process { @($_.StateInfo) } |
-            ForEach-Object -Process { $_.GefyraName } |
-            Where-Object -FilterScript { $_ -notin $NotifiedBridgeNames }
-    )
+    $notifiedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($notifiedName in $NotifiedBridgeNames) {
+        $null = $notifiedSet.Add($notifiedName)
+    }
+    $pendingSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($evt in $DiffEvents) {
+        foreach ($info in @($evt.StateInfo)) {
+            if (-not $notifiedSet.Contains([string]$info.GefyraName)) {
+                $null = $pendingSet.Add([string]$info.GefyraName)
+            }
+        }
+    }
     foreach ($entry in $CurrentState) {
-        if ($entry.GefyraName -notin $pendingBridgeNames) {
+        if (-not $pendingSet.Contains([string]$entry.GefyraName)) {
             $persistedByBridge[$entry.GefyraName] = $entry
         } elseif ($persistedByBridge.Contains($entry.GefyraName)) {
-            $prevRecord = $persistedByBridge[$entry.GefyraName]
-            $prevObs = Get-BridgeOptionalProperty -InputObject $prevRecord -PropertyName 'Observation'
-            $currObs = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'Observation'
-            if ($null -ne $prevObs -and $null -eq $currObs -and
-                $entry.GefyraStatus -ne (Get-BridgeOptionalProperty -InputObject $prevObs -PropertyName 'Status')) {
-                $resetRecord = $prevRecord.PSObject.Copy()
-                $resetRecord.PSObject.Properties.Remove('Observation')
-                $persistedByBridge[$entry.GefyraName] = $resetRecord
-            }
+            $persistedByBridge[$entry.GefyraName] = Resolve-BridgePendingObservationReset -PreviousRecord $persistedByBridge[$entry.GefyraName] -CurrentRecord $entry
         }
     }
     return @($persistedByBridge.Values)
@@ -715,7 +837,7 @@ function Resolve-BridgeDeferredSnapshot {
                 ReopeningConfirmed   = $false
                 ConsecutiveOpenCount = $nextCount
             }
-            $saved | Add-Member -NotePropertyName Observation -NotePropertyValue $observation -Force
+            $saved.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new('Observation', $observation))
             $saved
         } else {
             $entry
@@ -841,20 +963,23 @@ The BridgeWatcher configuration object.
 The active PSCmdlet instance used to emit terminating errors.
 #>
 function Confirm-BridgeSnapshotExport {
-    [CmdletBinding()]
-    [OutputType([void])]
     param (
-        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$ExportResult,
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$OutputFile,
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ResolvedSnapshot,
-        [Parameter(Mandatory)][ValidateNotNull()][object[]]$CheckpointState,
-        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration,
-        [Parameter(Mandatory)][System.Management.Automation.PSCmdlet]$Cmdlet
+        [PSCustomObject]$ExportResult,
+        [string]$OutputFile,
+        [string]$ResolvedSnapshot,
+        [object[]]$CheckpointState,
+        [PSCustomObject]$Configuration,
+        [System.Management.Automation.PSCmdlet]$Cmdlet
     )
     if (-not $ExportResult.Success) {
+        $script:PendingClearedByLastExport = $null
         Save-BridgePendingSnapshot -ResolvedSnapshot $ResolvedSnapshot -CheckpointState $CheckpointState -Configuration $Configuration
     } else {
-        Clear-BridgePendingSnapshot -ResolvedSnapshot $ResolvedSnapshot -Configuration $Configuration
+        $alreadyCleared = ($null -ne $script:PendingClearedByLastExport) -and ($script:PendingClearedByLastExport -ceq $ResolvedSnapshot)
+        $script:PendingClearedByLastExport = $null
+        if (-not $alreadyCleared) {
+            Clear-BridgePendingSnapshot -ResolvedSnapshot $ResolvedSnapshot -Configuration $Configuration
+        }
     }
     Assert-BridgeSnapshotExport -ExportResult $ExportResult -OutputFile $OutputFile -Cmdlet $Cmdlet
 }
@@ -922,6 +1047,7 @@ function Update-BridgeStatus {
             $null = [System.IO.Directory]::CreateDirectory($snapshotDir)
         }
         $lockStream = $null
+        Enter-BridgeLogBatch
         try {
             $lockStream = Wait-BridgePathLock -Prefix 'BridgeWatcherSnapshot' -PathKey $resolvedSnapshot -TimeoutSeconds 60
             $writeBridgeLogSplat = @{
@@ -946,7 +1072,7 @@ function Update-BridgeStatus {
                 $snapshotCurrent = @(Resolve-BridgeDeferredSnapshot -CurrentState $currentState -DeferredOpenings $deferredOpenings -Configuration $Configuration)
             }
             $notifiedBridgeNames = [System.Collections.Generic.List[string]]::new()
-            $notificationFailures = @()
+            $notificationFailures = [System.Collections.Generic.List[object]]::new()
             foreach ($diffEvent in $diffEvents) {
                 $deliverySplat = @{
                     DiffEvent     = $diffEvent
@@ -958,12 +1084,13 @@ function Update-BridgeStatus {
                 try {
                     Invoke-BridgeDiffEventDelivery @deliverySplat
                 } catch {
-                    $notificationFailures += $_
+                    $notificationFailures.Add($_)
                     continue
                 }
 
-                $eventBridgeNames = [string[]]@($diffEvent.StateInfo | ForEach-Object -Process { [string]$_.GefyraName })
-                $notifiedBridgeNames.AddRange($eventBridgeNames)
+                foreach ($stateEntry in @($diffEvent.StateInfo)) {
+                    $notifiedBridgeNames.Add([string]$stateEntry.GefyraName)
+                }
                 $snapshotSplat = @{
                     PreviousState       = $previousState
                     CurrentState        = $snapshotCurrent
@@ -971,6 +1098,7 @@ function Update-BridgeStatus {
                     NotifiedBridgeNames = $notifiedBridgeNames.ToArray()
                 }
                 $checkpointState = @(Resolve-BridgeAlertSnapshot @snapshotSplat)
+                $script:PendingClearedByLastExport = $null
                 $checkpointResult = Export-BridgeStatusJson -Data $checkpointState -Path $OutputFile -Configuration $Configuration
                 $confirmCheckpointSplat = @{
                     ExportResult     = $checkpointResult
@@ -1002,6 +1130,7 @@ function Update-BridgeStatus {
                     Path          = $OutputFile
                     Configuration = $Configuration
                 }
+                $script:PendingClearedByLastExport = $null
                 $exportResult = Export-BridgeStatusJson @exportBridgeStatusJsonSplat
                 $confirmFinalSplat = @{
                     ExportResult     = $exportResult
@@ -1020,6 +1149,7 @@ function Update-BridgeStatus {
             if ($null -ne $lockStream) {
                 $lockStream.Dispose()
             }
+            Exit-BridgeLogBatch
         }
     }
 }

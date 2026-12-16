@@ -58,13 +58,14 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
             $leftoverTmp | Should -BeNullOrEmpty
         }
 
-        It -Name 'Δεν αντικαθιστά το υπάρχον snapshot όταν η Set-Content αποτυγχάνει με non-terminating σφάλμα' -Test {
+        It -Name 'Δεν αντικαθιστά το υπάρχον snapshot όταν η εγγραφή temp αποτυγχάνει με non-terminating σφάλμα' -Test {
             $targetPath = Join-Path -Path $TestDrive -ChildPath 'preserve-good-state.json'
             $originalJson = '[{"GefyraName":"Ισθμία","GefyraStatus":"Ανοιχτή"}]'
             Microsoft.PowerShell.Management\Set-Content -Path $targetPath -Value $originalJson -Encoding UTF8 -Force
 
             Mock -CommandName Write-BridgeLog -MockWith {}
-            Mock -CommandName Set-Content -MockWith {
+            Mock -CommandName Write-BridgeTempFile -MockWith {
+                param([string]$Path)
                 [System.IO.File]::WriteAllText($Path, '{"corrupt":')
                 Write-Error -Message 'Simulated non-terminating disk quota error'
             }
@@ -90,7 +91,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
             Mock -CommandName New-Item -MockWith { }
 
-            Mock -CommandName Set-Content -MockWith {}
+            Mock -CommandName Write-BridgeTempFile -MockWith {}
 
             Mock -CommandName Move-Item -MockWith {}
 
@@ -123,7 +124,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
             Mock -CommandName New-Item -MockWith { }
 
-            Mock -CommandName Set-Content -MockWith {}
+            Mock -CommandName Write-BridgeTempFile -MockWith {}
 
             Mock -CommandName Move-Item -MockWith {}
 
@@ -422,7 +423,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
             $null = New-Item -ItemType Directory -Path $caseDir -Force
             $snapshotPath = Join-Path -Path $caseDir -ChildPath 'status.json'
             Set-Content -LiteralPath $snapshotPath -Value '[{"GefyraName":"Ισθμία","GefyraStatus":"Ανοιχτή"}]' -Encoding utf8
-            Mock -CommandName Set-Content -MockWith {}
+            Mock -CommandName Write-BridgeTempFile -MockWith {}
             Mock -CommandName Write-BridgeLog -MockWith {}
 
             $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Κλειστή' }) -Path $snapshotPath -Confirm:$false
@@ -506,6 +507,37 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
             $saved = @(Get-Content -LiteralPath $snapshotPath -Raw -Encoding utf8 | ConvertFrom-Json)
             $saved[0].Observation.ReopeningConfirmed | Should -BeFalse
             $saved[0].Observation.Status | Should -Be -ExpectedValue $script:Config.Statuses.Open
+        }
+
+        It -Name 'Replaces an existing snapshot via File.Replace fallback and cleans backup when IsLegacyPowerShell is true' -Test {
+            $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $caseDir -Force
+            $snapshotPath = Join-Path -Path $caseDir -ChildPath 'legacy-replace.json'
+            Set-Content -LiteralPath $snapshotPath -Value '[{"GefyraName":"Ισθμία","GefyraStatus":"Ανοιχτή"}]' -Encoding utf8
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            $savedLegacy = $env:IsLegacyPowerShell
+            try {
+                $env:IsLegacyPowerShell = 'true'
+                $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Κλειστή' }) -Path $snapshotPath -Confirm:$false
+                $result.Success | Should -BeTrue
+                (Get-Content -LiteralPath $snapshotPath -Raw -Encoding utf8) | Should -Match -RegularExpression 'Κλειστή'
+                @(Get-ChildItem -LiteralPath $caseDir -Filter 'legacy-replace.json.*.bak').Count | Should -Be -ExpectedValue 0
+            } finally {
+                $env:IsLegacyPowerShell = $savedLegacy
+            }
+        }
+
+        It -Name 'Writes staged snapshot bytes via FileStream.Flush(true) without UTF-8 BOM' -Test {
+            $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $caseDir -Force
+            $tmpFile = Join-Path -Path $caseDir -ChildPath 'fsync-stage.tmp'
+            Write-BridgeTempFile -Path $tmpFile -Content '{"Bridge":"Ισθμία"}'
+            $bytes = [System.IO.File]::ReadAllBytes($tmpFile)
+            ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) | Should -BeFalse
+            [System.Text.Encoding]::UTF8.GetString($bytes) | Should -BeExactly -ExpectedValue '{"Bridge":"Ισθμία"}'
+
+            $fnBody = (Get-Item -Path 'Function:Write-BridgeTempFile').ScriptBlock.Ast.Extent.Text
+            $fnBody | Should -Match -RegularExpression '\.Flush\(\$true\)'
         }
     }
 

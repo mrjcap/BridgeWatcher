@@ -1,4 +1,96 @@
-﻿<#
+﻿$script:BridgeJsonUtf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$script:PendingClearedByLastExport = $null
+
+<#
+.SYNOPSIS
+Writes serialized JSON text to a staged temporary file using UTF-8 without BOM.
+
+.DESCRIPTION
+Persists staged JSON content via System.IO.File.WriteAllText to avoid provider cmdlet overhead during atomic snapshot writes.
+
+.PARAMETER Path
+The resolved filesystem path of the staged temporary file.
+
+.PARAMETER Content
+The serialized JSON string to write.
+#>
+function Write-BridgeTempFile {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Path,
+        [Parameter()][AllowNull()][AllowEmptyString()][string]$Content
+    )
+    $bytes = $script:BridgeJsonUtf8NoBom.GetBytes([string]$Content)
+    $stream = $null
+    try {
+        $stream = [System.IO.FileStream]::new(
+            $Path,
+            [System.IO.FileMode]::Create,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::None
+        )
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    } finally {
+        if ($null -ne $stream) {
+            $stream.Dispose()
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+Ensures the parent directory of an export path exists and returns a structured failure object if creation fails.
+
+.DESCRIPTION
+Splits the parent directory of Path, creates it via New-Item when missing on disk, and returns a DIRECTORY_NOT_EXISTS result after logging a warning if directory creation fails.
+
+.PARAMETER Path
+The target JSON export file path.
+
+.PARAMETER DirectoryNotExistsMessage
+The localized error prefix from configuration.
+
+.PARAMETER ErrorStage
+The error logging stage label from configuration.
+
+.PARAMETER Configuration
+The BridgeWatcher configuration object.
+#>
+function Initialize-BridgeExportDirectory {
+    param (
+        [string]$Path,
+        [string]$DirectoryNotExistsMessage,
+        [string]$ErrorStage,
+        [PSCustomObject]$Configuration
+    )
+
+    $parentDir = Split-Path -Parent -Path $Path
+    if ([string]::IsNullOrWhiteSpace($parentDir)) {
+        return $null
+    }
+    $resolvedParentDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($parentDir)
+    if ([System.IO.Directory]::Exists($resolvedParentDir)) {
+        return $null
+    }
+    try {
+        $null = New-Item -ItemType Directory -Force -Path $parentDir -ErrorAction Stop
+        return $null
+    } catch {
+        $errorMessage = "$DirectoryNotExistsMessage ($parentDir): $($_.Exception.Message)"
+        Write-BridgeExportLogSafe -Stage $ErrorStage -Message $errorMessage -Level 'Warning' -Configuration $Configuration
+        return [PSCustomObject]@{
+            Success      = $false
+            Data         = $null
+            ErrorMessage = $errorMessage
+            ErrorCode    = 'DIRECTORY_NOT_EXISTS'
+            Timestamp    = ([DateTime]::Now.ToString('o'))
+        }
+    }
+}
+
+<#
 .SYNOPSIS
 Υπολογίζει το ενεργό βάθος σειριοποίησης JSON από τις παραμέτρους και τις ρυθμίσεις.
 
@@ -18,8 +110,13 @@ function Get-BridgeExportJsonDepth {
     )
     $configJsonDepthProp = $Configuration.Defaults.PSObject.Properties['JsonDepth']
     $configJsonDepth = if ($null -ne $configJsonDepthProp) { $configJsonDepthProp.Value } else { 0 }
-    $resolved = @($JsonDepth, $configJsonDepth, 10) | Where-Object -FilterScript { $_ -gt 0 } | Select-Object -First 1
-    return [Math]::Max(2, [int]$resolved)
+    $resolved = 10
+    if ($JsonDepth -gt 0) {
+        $resolved = $JsonDepth
+    } elseif ($configJsonDepth -gt 0) {
+        $resolved = [int]$configJsonDepth
+    }
+    return [Math]::Max(2, $resolved)
 }
 
 <#
@@ -46,7 +143,13 @@ function Invoke-BridgeFileReplace {
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$DestinationPath,
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$BackupPath
     )
-    [System.IO.File]::Replace($SourcePath, $DestinationPath, $BackupPath)
+    $legacyEnv = [System.Environment]::GetEnvironmentVariable('IsLegacyPowerShell')
+    $isLegacy = if ($null -ne $legacyEnv) { $legacyEnv -eq 'true' } else { $PSVersionTable.PSVersion.Major -lt 7 }
+    if ($isLegacy) {
+        [System.IO.File]::Replace($SourcePath, $DestinationPath, $BackupPath)
+    } else {
+        [System.IO.File]::Move($SourcePath, $DestinationPath, $true)
+    }
 }
 
 <#
@@ -71,11 +174,12 @@ function Write-BridgeAtomicJson {
     if ([System.IO.Directory]::Exists($destination)) {
         throw [System.IO.IOException]::new("Snapshot destination '$Path' is an existing directory.")
     }
-    $tmpPath = "$destination.$([guid]::NewGuid().ToString('N')).tmp"
-    $backupPath = "$destination.$([guid]::NewGuid().ToString('N')).bak"
+    $nonce = [guid]::NewGuid().ToString('N')
+    $tmpPath = "$destination.$nonce.tmp"
+    $backupPath = "$destination.$nonce.bak"
     $replaced = $false
     try {
-        Set-Content -LiteralPath $tmpPath -Value $JsonContent -Encoding UTF8 -Force -ErrorAction Stop
+        Write-BridgeTempFile -Path $tmpPath -Content ([string]$JsonContent) -ErrorAction Stop
         if ([System.IO.File]::Exists($destination)) {
             Invoke-BridgeFileReplace -SourcePath $tmpPath -DestinationPath $destination -BackupPath $backupPath
             $replaced = $true
@@ -84,11 +188,11 @@ function Write-BridgeAtomicJson {
         }
     }
     finally {
-        if (Test-Path -LiteralPath $tmpPath) {
+        if ([System.IO.File]::Exists($tmpPath)) {
             Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
         }
         if ($replaced -and [System.IO.File]::Exists($backupPath)) {
-            Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+            [System.IO.File]::Delete($backupPath)
         } elseif (-not $replaced -and [System.IO.File]::Exists($backupPath) -and -not [System.IO.File]::Exists($destination)) {
             $restoreFailure = $null
             try {
@@ -117,11 +221,9 @@ The payload object passed to ConvertTo-Json.
 The number of non-empty items collected during pipeline processing.
 #>
 function Get-BridgeExportRecordCount {
-    [CmdletBinding()]
-    [OutputType([int])]
     param (
-        [Parameter()][AllowNull()][object]$DataToExport,
-        [Parameter(Mandatory)][int]$BufferedCount
+        [object]$DataToExport,
+        [int]$BufferedCount
     )
     if ($BufferedCount -eq 0) {
         return 0
@@ -152,14 +254,21 @@ The logging level to use.
 The BridgeWatcher configuration object.
 #>
 function Write-BridgeExportLogSafe {
-    [CmdletBinding()]
     param (
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Stage,
-        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Message,
-        [Parameter()][ValidateSet('Verbose', 'Debug', 'Warning')][string]$Level = 'Verbose',
-        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration
+        [string]$Stage,
+        [string]$Message,
+        [string]$Level = 'Verbose',
+        [PSCustomObject]$Configuration
     )
-    Write-BridgeLogSafe -Stage $Stage -Message $Message -Level $Level -Configuration $Configuration -WarningPrefix 'Export log write failed'
+    $appendFailure = $null
+    try {
+        Write-BridgeLog -Stage $Stage -Message $Message -Level $Level -Configuration $Configuration -ErrorAction Stop
+    } catch {
+        $appendFailure = $_
+    }
+    if ($null -ne $appendFailure) {
+        Write-Warning -Message "Export log write failed: $($appendFailure.Exception.Message)" -WarningAction Continue
+    }
 }
 
 <#
@@ -225,34 +334,17 @@ function Export-BridgeStatusJson {
             $dataToExport = if ($items.Count -eq 1) { $items[0] } else { $items.ToArray() }
 
             if ($PSCmdlet.ShouldProcess($Path, "Create JSON export")) {
-                $parentDir = Split-Path -Parent -Path $Path
-                if (-not [string]::IsNullOrWhiteSpace($parentDir)) {
-                try {
-                    $null = New-Item -ItemType Directory -Force -Path $parentDir -ErrorAction Stop
-                } catch {
-                    $errorMessage = "$directoryNotExistsMessage ($parentDir): $($_.Exception.Message)"
-                    $writeBridgeLogSplat = @{
-                        Stage   = $errorStage
-                        Message = $errorMessage
-                        Level   = 'Warning'
-                    }
-                    Write-BridgeExportLogSafe @writeBridgeLogSplat -Configuration $Configuration
-
-                    return [PSCustomObject]@{
-                        Success      = $false
-                        Data         = $null
-                        ErrorMessage = $errorMessage
-                        ErrorCode    = 'DIRECTORY_NOT_EXISTS'
-                        Timestamp    = (Get-Date -Format o)
-                    }
-                }
+                $dirFailure = Initialize-BridgeExportDirectory -Path $Path -DirectoryNotExistsMessage $directoryNotExistsMessage -ErrorStage $errorStage -Configuration $Configuration
+                if ($null -ne $dirFailure) {
+                    return $dirFailure
                 }
 
                 $json = ConvertTo-Json -InputObject $dataToExport -Depth $resolvedDepth -Compress
                 Write-BridgeAtomicJson -Path $Path -JsonContent $json
-                if (Get-Command -Name 'Clear-BridgePendingSnapshot' -CommandType Function -ErrorAction SilentlyContinue) {
+                if ($null -ne $ExecutionContext.InvokeCommand.GetCommand('Clear-BridgePendingSnapshot', [System.Management.Automation.CommandTypes]::Function)) {
                     $resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
                     Clear-BridgePendingSnapshot -ResolvedSnapshot $resolvedPath -Configuration $Configuration
+                    $script:PendingClearedByLastExport = $resolvedPath
                 }
 
                 $writeBridgeLogSplat = @{
@@ -268,7 +360,7 @@ function Export-BridgeStatusJson {
                 Data         = @{ ExportedPath = $Path; RecordCount = $recordCount }
                 ErrorMessage = ''
                 ErrorCode    = ''
-                Timestamp    = (Get-Date -Format o)
+                Timestamp    = ([DateTime]::Now.ToString('o'))
             }
         }
         catch {
@@ -285,7 +377,7 @@ function Export-BridgeStatusJson {
                 Data         = $null
                 ErrorMessage = $errorMessage
                 ErrorCode    = 'JSON_EXPORT_FAILURE'
-                Timestamp    = (Get-Date -Format o)
+                Timestamp    = ([DateTime]::Now.ToString('o'))
             }
         }
     }

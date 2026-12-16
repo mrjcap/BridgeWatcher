@@ -1,4 +1,15 @@
-﻿<#
+﻿$script:PushoverOptionalParamMap = @{
+    Device   = 'device'
+    Title    = 'title'
+    Url      = 'url'
+    UrlTitle = 'url_title'
+    Priority = 'priority'
+    Retry    = 'retry'
+    Expire   = 'expire'
+    Sound    = 'sound'
+}
+
+<#
     .SYNOPSIS
     Αποστέλλει ειδοποίηση μέσω Pushover για κατάσταση γέφυρας.
 
@@ -97,19 +108,9 @@ function Send-BridgePushover {
             user    = $PoUserKey
             message = $Message
         }
-        $optionalMap = @{
-            Device   = 'device'
-            Title    = 'title'
-            Url      = 'url'
-            UrlTitle = 'url_title'
-            Priority = 'priority'
-            Retry    = 'retry'
-            Expire   = 'expire'
-            Sound    = 'sound'
-        }
-        foreach ($paramName in $optionalMap.Keys) {
-            if ($PSBoundParameters.ContainsKey($paramName)) {
-                $payload[$optionalMap[$paramName]] = $PSBoundParameters[$paramName]
+        foreach ($paramName in $PSBoundParameters.Keys) {
+            if ($script:PushoverOptionalParamMap.ContainsKey($paramName)) {
+                $payload[$script:PushoverOptionalParamMap[$paramName]] = $PSBoundParameters[$paramName]
             }
         }
 
@@ -118,7 +119,11 @@ function Send-BridgePushover {
             ErrorAction   = 'Stop'
             Configuration = $Configuration
         }
-        $WhatIfPreference = [bool](@($PSBoundParameters['WhatIf'], $PSCmdlet.GetVariableValue('WhatIfPreference')) | Where-Object -FilterScript { $null -ne $_ } | Select-Object -First 1)
+        $WhatIfPreference = if ($PSBoundParameters.ContainsKey('WhatIf')) {
+            [bool]$PSBoundParameters['WhatIf']
+        } else {
+            [bool]$PSCmdlet.GetVariableValue('WhatIfPreference')
+        }
         if ($PSCmdlet.ShouldProcess('Pushover', 'Send notification')) {
             [void](Send-BridgePushoverRequest @sendPushoverRequestSplat)
         }

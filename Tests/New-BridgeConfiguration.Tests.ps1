@@ -287,5 +287,11 @@ unresolvable TimezoneIds|{"Defaults":{"TimezoneIds":["Invalid/Zone"]}}|*Timezone
 
             { New-BridgeConfiguration -ConfigurationPath $cfgPath } | Should -Throw -ExpectedMessage '*JsonDepth*'
         }
+
+        It -Name 'Returns an empty string from Resolve-BridgeFirstNonEmptyString when all candidates are blank' -Test {
+            InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
+                Resolve-BridgeFirstNonEmptyString -Candidates @('', '   ') | Should -BeExactly -ExpectedValue ''
+            }
+        }
     }
 }

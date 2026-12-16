@@ -586,40 +586,52 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
                 Test-BridgeOwnedPrivatePath -Path (Join-Path -Path $RootDir -ChildPath 'nonexistent-checkpoint-path') | Should -BeFalse
                 Test-BridgeOwnedPrivatePath -Path $ReparsePath | Should -BeFalse
 
-                Mock -CommandName Get-Command -MockWith { $null } -ParameterFilter { $Name -in @('stat', 'id', 'chmod') }
-                Get-BridgeUnixPathMeta -Path $ProbeDir | Should -BeNullOrEmpty
-                Set-BridgePrivatePathMode -Path $ProbeDir -Mode '700'
+                $savedIsWin = $script:IsWindowsPlatform
+                try {
+                    $script:IsWindowsPlatform = $true
+                    Mock -CommandName Get-Command -MockWith { throw 'Should not resolve Unix tools on Windows' } -ParameterFilter { $Name -in @('stat', 'id', 'chmod') }
+                    Get-BridgeUnixPathMeta -Path $ProbeDir | Should -BeNullOrEmpty
+                    Set-BridgePrivatePathMode -Path $ChmodProbeFile -Mode '600'
+                    [System.IO.File]::ReadAllText($ChmodProbeFile).Trim() | Should -BeExactly -ExpectedValue ''
 
-                Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'id' } -MockWith {
-                    [pscustomobject]@{ Source = { '1000' } }
-                }
-                Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'stat' } -MockWith {
-                    [pscustomobject]@{ Source = { if ($args[0] -eq '-c') { '1000:700' } } }
-                }
-                $gnuMeta = Get-BridgeUnixPathMeta -Path $ProbeDir
-                $gnuMeta.OwnerUid | Should -Be -ExpectedValue 1000
-                $gnuMeta.CurrentUid | Should -Be -ExpectedValue 1000
-                $gnuMeta.Mode | Should -Be -ExpectedValue 0x1C0
+                    $script:IsWindowsPlatform = $false
+                    Mock -CommandName Get-Command -MockWith { $null } -ParameterFilter { $Name -in @('stat', 'id', 'chmod') }
+                    Get-BridgeUnixPathMeta -Path $ProbeDir | Should -BeNullOrEmpty
+                    Set-BridgePrivatePathMode -Path $ProbeDir -Mode '700'
 
-                Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'stat' } -MockWith {
-                    [pscustomobject]@{ Source = { if ($args[0] -eq '-f') { '1000:600' } else { '' } } }
-                }
-                $bsdMeta = Get-BridgeUnixPathMeta -Path $ProbeDir
-                $bsdMeta.OwnerUid | Should -Be -ExpectedValue 1000
-                $bsdMeta.Mode | Should -Be -ExpectedValue 0x180
+                    Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'id' } -MockWith {
+                        [pscustomobject]@{ Source = { '1000' } }
+                    }
+                    Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'stat' } -MockWith {
+                        [pscustomobject]@{ Source = { if ($args[0] -eq '-c') { '1000:700' } } }
+                    }
+                    $gnuMeta = Get-BridgeUnixPathMeta -Path $ProbeDir
+                    $gnuMeta.OwnerUid | Should -Be -ExpectedValue 1000
+                    $gnuMeta.CurrentUid | Should -Be -ExpectedValue 1000
+                    $gnuMeta.Mode | Should -Be -ExpectedValue 0x1C0
 
-                Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'stat' } -MockWith {
-                    [pscustomobject]@{ Source = { '' } }
-                }
-                $invalidMeta = Get-BridgeUnixPathMeta -Path $ProbeDir
-                $invalidMeta.OwnerUid | Should -Be -ExpectedValue -1
-                $invalidMeta.Mode | Should -Be -ExpectedValue 0x1FF
+                    Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'stat' } -MockWith {
+                        [pscustomobject]@{ Source = { if ($args[0] -eq '-f') { '1000:600' } else { '' } } }
+                    }
+                    $bsdMeta = Get-BridgeUnixPathMeta -Path $ProbeDir
+                    $bsdMeta.OwnerUid | Should -Be -ExpectedValue 1000
+                    $bsdMeta.Mode | Should -Be -ExpectedValue 0x180
 
-                Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'chmod' } -MockWith {
-                    [pscustomobject]@{ Source = { param($ModeArg, $PathArg) Set-Content -LiteralPath $PathArg -Value $ModeArg -Encoding utf8 } }
+                    Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'stat' } -MockWith {
+                        [pscustomobject]@{ Source = { '' } }
+                    }
+                    $invalidMeta = Get-BridgeUnixPathMeta -Path $ProbeDir
+                    $invalidMeta.OwnerUid | Should -Be -ExpectedValue -1
+                    $invalidMeta.Mode | Should -Be -ExpectedValue 0x1FF
+
+                    Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'chmod' } -MockWith {
+                        [pscustomobject]@{ Source = { param($ModeArg, $PathArg) Set-Content -LiteralPath $PathArg -Value $ModeArg -Encoding utf8 } }
+                    }
+                    Set-BridgePrivatePathMode -Path $ChmodProbeFile -Mode '600'
+                    (Get-Content -LiteralPath $ChmodProbeFile -Raw).Trim() | Should -Be -ExpectedValue '600'
+                } finally {
+                    $script:IsWindowsPlatform = $savedIsWin
                 }
-                Set-BridgePrivatePathMode -Path $ChmodProbeFile -Mode '600'
-                (Get-Content -LiteralPath $ChmodProbeFile -Raw).Trim() | Should -Be -ExpectedValue '600'
 
                 Mock -CommandName Get-BridgeUnixPathMeta -MockWith { [pscustomobject]@{ OwnerUid = 99999; CurrentUid = 1001; Mode = 0x180 } }
                 Test-BridgeOwnedPrivatePath -Path $ProbeDir | Should -BeFalse
@@ -640,6 +652,19 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
                 Write-BridgePendingCheckpointFile -JournalPath $JournalPath -Stamp 'MISSING' -CheckpointState @([pscustomobject]@{ GefyraName = 'probe' })
                 Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Pending checkpoint file*not privately owned*' }
                 [System.IO.File]::ReadAllText($JournalPath) | Should -BeExactly -ExpectedValue $beforeWrite
+
+                $orderProbe = @{ SizeAtChmod = -1 }
+                $orderJournal = Join-Path -Path $ProbeDir -ChildPath 'order-check.pending.json'
+                Mock -CommandName Set-BridgePrivatePathMode -MockWith {
+                    param($Path, $Mode)
+                    if ($Mode -eq '600') {
+                        $orderProbe.SizeAtChmod = ([System.IO.FileInfo]::new($Path)).Length
+                    }
+                }
+                Write-BridgePendingCheckpointFile -JournalPath $orderJournal -Stamp 'MISSING' -CheckpointState @([pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Ανοιχτή' })
+                $orderProbe.SizeAtChmod | Should -Be -ExpectedValue 0
+                Test-Path -LiteralPath $orderJournal | Should -BeTrue
+                Remove-Item -LiteralPath $orderJournal -Force -ErrorAction SilentlyContinue
             }
         } finally {
             if (Test-Path -LiteralPath $reparsePath) {
@@ -851,5 +876,57 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
         { Update-BridgeStatus @updateBreak } | Should -Throw -ExpectedMessage '*Opened retry delivery failure*'
         $afterFailedOpen = @(Get-BridgePreviousStatus -InputFile $caseSnap -Configuration $cfgBreak) | Where-Object -Property GefyraName -EQ -Value $cfgBreak.BridgeNames.poseidonia
         $afterFailedOpen.Observation.ConsecutiveOpenCount | Should -Be -ExpectedValue 1
+    }
+
+    It -Name 'Bounds pending checkpoint path caches at 64 entries and returns null when reading a missing journal file directly' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+        $cfgCap = New-BridgeConfiguration -LogDirectory $caseDir
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $caseDir; Cfg = $cfgCap } -ScriptBlock {
+            $script:PendingPathHashByKey.Clear()
+            $script:PendingJournalPathByKey.Clear()
+            for ($idx = 0; $idx -le 65; $idx++) {
+                $snapPath = Join-Path -Path $Dir -ChildPath "snap-$idx.json"
+                $jPath = Get-BridgePendingCheckpointPath -ResolvedSnapshot $snapPath -Configuration $Cfg
+                $jPath | Should -Match -RegularExpression '\.pending\.json$'
+            }
+            $script:PendingPathHashByKey.Count | Should -BeLessOrEqual -ExpectedValue 64
+            $script:PendingJournalPathByKey.Count | Should -BeLessOrEqual -ExpectedValue 64
+
+            $missingJournal = Join-Path -Path $Dir -ChildPath 'does-not-exist.pending.json'
+            (Read-BridgePendingCheckpointFile -JournalPath $missingJournal -CurrentStamp 'MISSING') | Should -BeNullOrEmpty
+        }
+    }
+
+    It -Name 'Flushes pending journal bytes to disk and retries a single transient IOException on Move-Item' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $caseDir } -ScriptBlock {
+            $journal = Join-Path -Path $Dir -ChildPath 'retry-move.pending.json'
+            $record = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Ανοιχτή'; ImageHash = $null }
+            $script:JournalMoveAttempts = 0
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Write-Warning -MockWith {}
+            Mock -CommandName Move-Item -MockWith {
+                param($LiteralPath, $Destination)
+                $script:JournalMoveAttempts++
+                if ($script:JournalMoveAttempts -eq 1) {
+                    throw [System.IO.IOException]::new('Transient indexer lock on pending journal')
+                }
+                [System.IO.File]::Move($LiteralPath, $Destination, $true)
+            }
+
+            Write-BridgePendingCheckpointFile -JournalPath $journal -Stamp 'STAMP_1' -CheckpointState @($record)
+
+            $script:JournalMoveAttempts | Should -Be -ExpectedValue 2
+            Should -Invoke -CommandName Write-Warning -Times 0 -Exactly -Scope It
+            Test-Path -LiteralPath $journal | Should -BeTrue
+            $recovered = @(Read-BridgePendingCheckpointFile -JournalPath $journal -CurrentStamp 'STAMP_1')
+            $recovered.Count | Should -Be -ExpectedValue 1
+            $recovered[0].GefyraStatus | Should -BeExactly -ExpectedValue 'Ανοιχτή'
+
+            $fnBody = (Get-Item -Path 'Function:Write-BridgePendingCheckpointFile').ScriptBlock.Ast.Extent.Text
+            $fnBody | Should -Match -RegularExpression 'Write-BridgeTempFile'
+        }
     }
 }

@@ -286,4 +286,115 @@ Describe -Name 'run.ps1 Script Execution' -Fixture {
         Should -Invoke -CommandName Get-BridgeStatusMonitor -Times 0 -Exactly
         Should -Invoke -CommandName Send-BridgePushover -Times 0 -Exactly
     }
+
+    It -Name 'Should honor IntervalSeconds, MaxIterations, and LogDirectory overrides from BRIDGEWATCHER_CONFIG_PATH' -Test {
+        $Env:API_KEY = 'env-api-key'
+        $Env:POAPI_KEY = 'env-po-api-key'
+        $Env:POUSER_KEY = 'env-po-user-key'
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $customLogDir = Join-Path -Path $caseDir -ChildPath 'custom-logs'
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+        $configFile = Join-Path -Path $caseDir -ChildPath 'monitor-overrides.json'
+        @{
+            Defaults = @{
+                IntervalSeconds = 60
+                MaxIterations   = 2
+                LogDirectory    = $customLogDir
+            }
+        } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $configFile -Encoding utf8
+        $Env:BRIDGEWATCHER_CONFIG_PATH = $configFile
+
+        Mock -CommandName Get-BridgeStatusMonitor -MockWith {
+            param($Configuration, $IntervalSeconds, $MaxIterations, $OutputFile, $ApiKey, $PoApiKey, $PoUserKey, $Verbose)
+            $null = $ApiKey; $null = $PoApiKey; $null = $PoUserKey; $null = $Verbose
+            $script:calledParams = @{
+                Configuration   = $Configuration
+                IntervalSeconds = $IntervalSeconds
+                MaxIterations   = $MaxIterations
+                OutputFile      = $OutputFile
+            }
+        }
+
+        . "$PSScriptRoot/../run.ps1"
+
+        Should -Invoke -CommandName Get-BridgeStatusMonitor -Times 1 -Exactly
+        $script:calledParams.IntervalSeconds | Should -Be -ExpectedValue 60
+        $script:calledParams.MaxIterations | Should -Be -ExpectedValue 2
+        $script:calledParams.OutputFile | Should -Be -ExpectedValue (Join-Path -Path $customLogDir -ChildPath 'bridge_status.json')
+        Test-Path -LiteralPath $customLogDir -PathType Container | Should -BeTrue
+    }
+
+    It -Name 'Should safely reject or fall back when a lowercase secret mount is <Case>' -TestCases @(
+        @{ Case = '0 bytes with no fallback'; Kind = 'empty'; AddUppercase = $false }
+        @{ Case = 'whitespace only with no fallback'; Kind = 'whitespace'; AddUppercase = $false }
+        @{ Case = 'a directory with no fallback'; Kind = 'directory'; AddUppercase = $false }
+        @{ Case = '0 bytes with uppercase fallback'; Kind = 'empty'; AddUppercase = $true }
+        @{ Case = 'a directory with uppercase fallback'; Kind = 'directory'; AddUppercase = $true }
+    ) -Test {
+        param($Case, $Kind, $AddUppercase)
+        $null = $Case
+        $secDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $secDir -Force
+        $Env:BRIDGEWATCHER_SECRETS_DIR = $secDir
+        $lowerApiPath = Join-Path -Path $secDir -ChildPath 'api_key'
+        if ($Kind -eq 'directory') {
+            $null = New-Item -ItemType Directory -Path $lowerApiPath -Force
+        } elseif ($Kind -eq 'empty') {
+            [System.IO.File]::WriteAllBytes($lowerApiPath, [byte[]]@())
+        } else {
+            Set-Content -LiteralPath $lowerApiPath -Value "   `r`n  " -NoNewline
+        }
+        Set-Content -LiteralPath (Join-Path -Path $secDir -ChildPath 'pushover_token') -Value 'tok-val' -NoNewline
+        Set-Content -LiteralPath (Join-Path -Path $secDir -ChildPath 'pushover_user') -Value 'usr-val' -NoNewline
+
+        if ($AddUppercase -and -not $IsWindows) {
+            Set-Content -LiteralPath (Join-Path -Path $secDir -ChildPath 'API_KEY') -Value 'upper-api-val' -NoNewline
+        } elseif ($AddUppercase -and $IsWindows) {
+            $Env:API_KEY = '  '
+            $upperOnlyDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $upperOnlyDir -Force
+            $Env:BRIDGEWATCHER_SECRETS_DIR = $upperOnlyDir
+            Set-Content -LiteralPath (Join-Path -Path $upperOnlyDir -ChildPath 'API_KEY') -Value 'upper-api-val' -NoNewline
+            Set-Content -LiteralPath (Join-Path -Path $upperOnlyDir -ChildPath 'pushover_token') -Value 'tok-val' -NoNewline
+            Set-Content -LiteralPath (Join-Path -Path $upperOnlyDir -ChildPath 'pushover_user') -Value 'usr-val' -NoNewline
+        }
+
+        Mock -CommandName Get-BridgeStatusMonitor -MockWith {
+            param($Configuration, $IntervalSeconds, $MaxIterations, $OutputFile, $ApiKey, $PoApiKey, $PoUserKey, $Verbose)
+            $null = $Configuration; $null = $IntervalSeconds; $null = $MaxIterations; $null = $OutputFile; $null = $Verbose
+            $script:calledParams = @{ ApiKey = $ApiKey; PoApiKey = $PoApiKey; PoUserKey = $PoUserKey }
+        }
+
+        if ($AddUppercase) {
+            . "$PSScriptRoot/../run.ps1"
+            Should -Invoke -CommandName Get-BridgeStatusMonitor -Times 1 -Exactly
+            $script:calledParams.ApiKey | Should -Be -ExpectedValue 'upper-api-val'
+        } else {
+            { . "$PSScriptRoot/../run.ps1" } | Should -Throw -ExpectedMessage 'One or more secrets are missing or empty'
+            Should -Invoke -CommandName Get-BridgeStatusMonitor -Times 0 -Exactly
+        }
+    }
+
+    It -Name 'Should skip empty and directory secret candidates in order until a non-empty leaf file is found' -Test {
+        $Env:API_KEY = 'env-api-key'
+        $Env:POAPI_KEY = 'env-po-api-key'
+        $Env:POUSER_KEY = 'env-po-user-key'
+        Mock -CommandName Get-BridgeStatusMonitor -MockWith {
+            param($Configuration, $IntervalSeconds, $MaxIterations, $OutputFile, $ApiKey, $PoApiKey, $PoUserKey, $Verbose)
+            $null = $Configuration; $null = $ApiKey; $null = $PoApiKey; $null = $PoUserKey; $null = $Verbose
+            $script:calledParams = @{ IntervalSeconds = $IntervalSeconds; MaxIterations = $MaxIterations; OutputFile = $OutputFile }
+        }
+        . "$PSScriptRoot/../run.ps1"
+        $script:calledParams.IntervalSeconds | Should -Be -ExpectedValue 300
+        $script:calledParams.MaxIterations | Should -Be -ExpectedValue 0
+
+        $candDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $candDir -Force
+        [System.IO.File]::WriteAllBytes((Join-Path -Path $candDir -ChildPath 'first_empty'), [byte[]]@())
+        $null = New-Item -ItemType Directory -Path (Join-Path -Path $candDir -ChildPath 'second_dir') -Force
+        Set-Content -LiteralPath (Join-Path -Path $candDir -ChildPath 'third_valid') -Value "  fallback-secret`n " -NoNewline
+
+        $resolved = Read-BridgeSecretValue -EnvValue '   ' -SecretsDir $candDir -CandidateNames @('first_empty', 'second_dir', 'third_valid')
+        $resolved | Should -BeExactly -ExpectedValue 'fallback-secret'
+    }
 }

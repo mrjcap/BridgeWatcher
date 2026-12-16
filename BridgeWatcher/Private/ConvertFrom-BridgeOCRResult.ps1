@@ -1,4 +1,6 @@
-﻿<#
+﻿$script:BridgeScheduleTzCache = [System.Collections.Generic.Dictionary[string, System.TimeZoneInfo]]::new([System.StringComparer]::Ordinal)
+
+<#
 .SYNOPSIS
 Resolves the first valid system time zone for the configured bridge timezone IDs.
 .DESCRIPTION
@@ -7,16 +9,20 @@ Tries the configured zone IDs in order and returns $null with a warning when non
 Platform-specific IDs for the bridge's time zone, in preference order.
 #>
 function Resolve-BridgeScheduleTimeZone {
-    [CmdletBinding()]
-    [OutputType([System.TimeZoneInfo])]
     param([string[]]$TimezoneIds)
 
     if ($null -eq $TimezoneIds -or $TimezoneIds.Count -eq 0) {
         $TimezoneIds = @('GTB Standard Time', 'Europe/Athens')
     }
     foreach ($tzId in $TimezoneIds) {
+        $cachedZone = $null
+        if ($script:BridgeScheduleTzCache.TryGetValue($tzId, [ref]$cachedZone)) {
+            return $cachedZone
+        }
         try {
-            return [System.TimeZoneInfo]::FindSystemTimeZoneById($tzId)
+            $zone = [System.TimeZoneInfo]::FindSystemTimeZoneById($tzId)
+            $script:BridgeScheduleTzCache[$tzId] = $zone
+            return $zone
         } catch {
             Write-Verbose -Message "Timezone ID $tzId not supported on this platform: $($_.Exception.Message)"
             continue
@@ -39,12 +45,10 @@ The resolved bridge TimeZoneInfo.
 Selects the earlier UTC instant when WallTime falls in an ambiguous DST fall-back hour.
 #>
 function ConvertTo-BridgeScheduleInstantUtc {
-    [CmdletBinding()]
-    [OutputType([datetime])]
     param(
-        [Parameter(Mandatory)][datetime]$WallTime,
-        [Parameter(Mandatory)][ValidateNotNull()][System.TimeZoneInfo]$TimeZone,
-        [Parameter()][switch]$PreferEarlierOffset
+        [datetime]$WallTime,
+        [System.TimeZoneInfo]$TimeZone,
+        [switch]$PreferEarlierOffset
     )
 
     $candidate = [datetime]::SpecifyKind($WallTime, [System.DateTimeKind]::Unspecified)
@@ -76,12 +80,10 @@ The parsed local end timestamp.
 Platform-specific IDs for the bridge's time zone, in preference order.
 #>
 function Resolve-BridgeScheduleComparableWindow {
-    [CmdletBinding()]
-    [OutputType([PSCustomObject])]
     param(
-        [Parameter(Mandatory)][datetime]$From,
-        [Parameter(Mandatory)][datetime]$To,
-        [Parameter()][AllowNull()][string[]]$TimezoneIds
+        [datetime]$From,
+        [datetime]$To,
+        [string[]]$TimezoneIds
     )
 
     $zone = Resolve-BridgeScheduleTimeZone -TimezoneIds $TimezoneIds
@@ -142,6 +144,8 @@ function ConvertFrom-BridgeOCRResult {
         [PSCustomObject]$ApiResponse
     )
 
+    Enter-BridgeLogBatch
+    try {
     $textAnnotations = @()
     $imageError = $null
     $responses = @(Get-BridgeOptionalProperty -InputObject $ApiResponse -PropertyName 'responses')
@@ -236,6 +240,9 @@ function ConvertFrom-BridgeOCRResult {
         'OpensIn'       = "$minutesLeft λεπτά"
         'Note1'         = $advice
         'Note2'         = "Η γέφυρα είναι ήδη κλειστή από τις $($displayFrom.ToString('HH:mm', $invariant))."
+    }
+    } finally {
+        Exit-BridgeLogBatch
     }
 }
 

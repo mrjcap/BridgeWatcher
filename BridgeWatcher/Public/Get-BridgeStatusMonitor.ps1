@@ -178,6 +178,28 @@ function Wait-BridgeMonitorNextIteration {
 }
 
 <#
+.SYNOPSIS
+Promotes any captured ErrorRecord in monitoring action output into a terminating error.
+
+.DESCRIPTION
+Scans ActionOutput directly without pipeline overhead and calls Write-Error -ErrorAction Stop on the first ErrorRecord found.
+
+.PARAMETER ActionOutput
+The merged output and error stream array captured from the monitoring action scriptblock.
+#>
+function Assert-BridgeMonitorActionOutput {
+    param (
+        [object[]]$ActionOutput = @()
+    )
+
+    foreach ($item in $ActionOutput) {
+        if ($item -is [System.Management.Automation.ErrorRecord]) {
+            Write-Error -ErrorRecord $item -ErrorAction Stop
+        }
+    }
+}
+
+<#
     .SYNOPSIS
     Ξεκινά συνεχή παρακολούθηση της κατάστασης γεφυρών.
 
@@ -287,9 +309,7 @@ function Get-BridgeStatusMonitor {
                 $updateBridgeStatusSplat = Get-BridgeMonitorActionSplat -OutputFile $OutputFile -Configuration $Configuration -BoundParameters $PSBoundParameters
 
                 $actionOutput = @(& $Action $updateBridgeStatusSplat 2>&1)
-                $actionOutput |
-                    Where-Object -FilterScript { $_ -is [System.Management.Automation.ErrorRecord] } |
-                    ForEach-Object -Process { Write-Error -ErrorRecord $_ -ErrorAction Stop }
+                Assert-BridgeMonitorActionOutput -ActionOutput $actionOutput
                 $actionOutput
                 $consecutiveFailures = 0
             } catch {

@@ -127,8 +127,8 @@ jobs:
       contents: write
       pull-requests: read
     outputs:
-      module_published: ${{ steps.set_output.outputs.published }}
-      published_version: ${{ steps.set_output.outputs.version }}
+      module_published: ${{ steps.set_output.outputs.published || steps.set_failure_output.outputs.published }}
+      published_version: ${{ steps.set_output.outputs.version || steps.set_failure_output.outputs.version }}
 
     steps:
       - name: Checkout repository
@@ -167,58 +167,24 @@ jobs:
         run: |
           Write-Verbose "Setting final module version to $env:NEXT_VERSION"
 
-          if (Test-Path "./scripts/Update-ModuleVersion.ps1") {
-            & ./scripts/Update-ModuleVersion.ps1 -Version $env:NEXT_VERSION -Path './BridgeWatcher/BridgeWatcher.psd1' -Verbose
+          $manifestPath = './BridgeWatcher/BridgeWatcher.psd1'
+          $currentVersion = [string](Import-PowerShellDataFile -Path $manifestPath).ModuleVersion
+          if (-not [string]::IsNullOrWhiteSpace($currentVersion) -and ([version]$currentVersion -gt [version]$env:NEXT_VERSION)) {
+            $existingTag = git tag --list "v$env:NEXT_VERSION"
+            if (-not [string]::IsNullOrWhiteSpace(($existingTag -join ''))) {
+              Write-Verbose "Manifest version ($currentVersion) is already newer than resumed tag v$env:NEXT_VERSION; skipping manifest update."
+              exit 0
+            }
+            Write-Error "Refusing to downgrade BridgeWatcher.psd1 from $currentVersion to untagged $env:NEXT_VERSION."
+            exit 1
+          }
+
+          if (Test-Path -LiteralPath './scripts/Update-ModuleVersion.ps1') {
+            & ./scripts/Update-ModuleVersion.ps1 -Version $env:NEXT_VERSION -Path $manifestPath -Verbose
           } else {
             Write-Error "Update-ModuleVersion.ps1 script not found!"
             exit 1
           }
-
-      - name: Configure Git user
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-      - name: Commit version update
-        if: ${{ !inputs.dry_run }}
-        env:
-          NEXT_VERSION: ${{ inputs.next_version }}
-        run: |
-          git add BridgeWatcher/BridgeWatcher.psd1
-          git commit -m "chore: bump version to $NEXT_VERSION [skip ci]" || echo "No changes to commit"
-
-      - name: Push changes
-        if: ${{ !inputs.dry_run }}
-        id: push_changes
-        env:
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          git fetch origin "$REF_NAME"
-          AHEAD_COUNT=$(git rev-list --count "origin/$REF_NAME..HEAD")
-          if [[ "$AHEAD_COUNT" -eq 0 ]]; then
-            echo "No version commit to push; skipping push to origin/$REF_NAME."
-          else
-            git pull --rebase origin "$REF_NAME"
-            git push origin "HEAD:$REF_NAME"
-          fi
-          echo "commit_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Create GitHub Release
-        id: create_release
-        if: ${{ !inputs.dry_run }}
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
-        with:
-          tag_name: v${{ inputs.next_version }}
-          target_commitish: ${{ steps.push_changes.outputs.commit_sha }}
-          token: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
-          name: Release v${{ inputs.next_version }}
-          body: ${{ steps.release_notes.outputs.notes }}
-          draft: ${{ inputs.dry_run }}
-          prerelease: false
-          generate_release_notes: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Check if version already exists on PSGallery
         id: version_check
@@ -227,14 +193,25 @@ jobs:
           MODULE_NAME: ${{ needs.pre-publish-validation.outputs.module_name }}
           NEXT_VERSION: ${{ inputs.next_version }}
         run: |
-          Write-Verbose "Checking if module v$env:NEXT_VERSION is already in PSGallery…"
-          $existing = Find-Module -Name $env:MODULE_NAME -RequiredVersion $env:NEXT_VERSION -Repository PSGallery -ErrorAction SilentlyContinue
+          Write-Verbose "Checking if module v$env:NEXT_VERSION is already in PSGallery..."
+          $existing = $null
+          try {
+            $existing = Find-Module -Name $env:MODULE_NAME -RequiredVersion $env:NEXT_VERSION -Repository PSGallery -ErrorAction Stop
+          } catch {
+            if ($_.Exception.Message -match 'No match was found') {
+              $existing = $null
+            } else {
+              Write-Error "Failed to query PowerShell Gallery for $($env:MODULE_NAME) v$($env:NEXT_VERSION): $($_.Exception.Message)"
+              exit 1
+            }
+          }
           if ($existing) {
             Write-Host "Module v$env:NEXT_VERSION already exists. Skipping publish."
             echo "exists=true" >> $env:GITHUB_OUTPUT
           } else {
             echo "exists=false" >> $env:GITHUB_OUTPUT
           }
+
       - name: Publish module to PowerShell Gallery
         if: steps.version_check.outputs.exists == 'false'
         shell: pwsh
@@ -242,7 +219,6 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
           NEXT_VERSION: ${{ inputs.next_version }}
           PSGALLERY_API_KEY: ${{ secrets.PSGALLERYAPIKEY }}
-          RELEASE_ID: ${{ steps.create_release.outputs.id }}
         run: |
           Write-Verbose "Publishing module to PowerShell Gallery..."
 
@@ -251,12 +227,12 @@ jobs:
 
             try {
               $publishSplat = @{
-                Path           = './BridgeWatcher'
-                NuGetApiKey    = $env:PSGALLERY_API_KEY
-                WhatIf         = $true
-                Repository     = 'PSGallery'
-                Verbose        = $true
-                ErrorAction    = 'Stop'
+                Path        = './BridgeWatcher'
+                NuGetApiKey = '00000000-0000-0000-0000-000000000000'
+                WhatIf      = $true
+                Repository  = 'PSGallery'
+                Verbose     = $true
+                ErrorAction = 'Stop'
               }
               Publish-Module @publishSplat
               Write-Verbose " Module validation for publish passed"
@@ -267,28 +243,17 @@ jobs:
           } else {
             try {
               $publishSplat = @{
-                Path           = './BridgeWatcher'
-                NuGetApiKey    = $env:PSGALLERY_API_KEY
-                Repository     = 'PSGallery'
-                Verbose        = $true
-                ErrorAction    = 'Stop'
-                Force          = $true
+                Path        = './BridgeWatcher'
+                NuGetApiKey = $env:PSGALLERY_API_KEY
+                Repository  = 'PSGallery'
+                Verbose     = $true
+                ErrorAction = 'Stop'
+                Force       = $true
               }
               Publish-Module @publishSplat
               Write-Verbose " Module published successfully to PowerShell Gallery"
             } catch {
               Write-Error " Failed to publish module: $_"
-
-              if ($env:RELEASE_ID) {
-                Write-Verbose "Attempting to clean up failed release..."
-                try {
-                  gh release delete "v$env:NEXT_VERSION" --yes 2>/dev/null || true
-                  git tag -d "v$env:NEXT_VERSION" 2>/dev/null || true
-                  git push origin --delete "v$env:NEXT_VERSION" 2>/dev/null || true
-                } catch {
-                  Write-Verbose "Could not clean up release artifacts"
-                }
-              }
               exit 1
             }
           }
@@ -332,6 +297,54 @@ jobs:
             exit 1
           }
 
+      - name: Configure Git user
+        if: ${{ !inputs.dry_run }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Commit version update
+        if: ${{ !inputs.dry_run }}
+        env:
+          NEXT_VERSION: ${{ inputs.next_version }}
+        run: |
+          git add BridgeWatcher/BridgeWatcher.psd1
+          git commit -m "chore: bump version to $NEXT_VERSION [skip ci]" || echo "No changes to commit"
+
+      - name: Push changes
+        if: ${{ !inputs.dry_run }}
+        id: push_changes
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git fetch origin "+refs/heads/$REF_NAME:refs/remotes/origin/$REF_NAME"
+          AHEAD_COUNT=$(git rev-list --count "origin/$REF_NAME..HEAD")
+          if [[ "$AHEAD_COUNT" -eq 0 ]]; then
+            echo "No version commit to push; advancing HEAD to origin/$REF_NAME."
+            git merge --ff-only "origin/$REF_NAME"
+          else
+            git pull --rebase origin "$REF_NAME"
+            git push origin "HEAD:$REF_NAME"
+          fi
+          echo "commit_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        id: create_release
+        if: ${{ !inputs.dry_run }}
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          tag_name: v${{ inputs.next_version }}
+          target_commitish: ${{ steps.push_changes.outputs.commit_sha }}
+          token: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          name: Release v${{ inputs.next_version }}
+          body: ${{ steps.release_notes.outputs.notes }}
+          draft: ${{ inputs.dry_run }}
+          prerelease: false
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+
       - name: Set job outputs
         id: set_output
         env:
@@ -363,6 +376,7 @@ jobs:
           Write-Verbose "Release Created: $env:RELEASE_URL"
 
       - name: Set failure output
+        id: set_failure_output
         if: failure()
         run: |
           echo "published=false" >> $GITHUB_OUTPUT
