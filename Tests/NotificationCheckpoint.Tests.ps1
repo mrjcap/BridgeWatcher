@@ -897,4 +897,36 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
             (Read-BridgePendingCheckpointFile -JournalPath $missingJournal -CurrentStamp 'MISSING') | Should -BeNullOrEmpty
         }
     }
+
+    It -Name 'Flushes pending journal bytes to disk and retries a single transient IOException on Move-Item' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $caseDir } -ScriptBlock {
+            $journal = Join-Path -Path $Dir -ChildPath 'retry-move.pending.json'
+            $record = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Ανοιχτή'; ImageHash = $null }
+            $script:JournalMoveAttempts = 0
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Write-Warning -MockWith {}
+            Mock -CommandName Move-Item -MockWith {
+                param($LiteralPath, $Destination)
+                $script:JournalMoveAttempts++
+                if ($script:JournalMoveAttempts -eq 1) {
+                    throw [System.IO.IOException]::new('Transient indexer lock on pending journal')
+                }
+                [System.IO.File]::Move($LiteralPath, $Destination, $true)
+            }
+
+            Write-BridgePendingCheckpointFile -JournalPath $journal -Stamp 'STAMP_1' -CheckpointState @($record)
+
+            $script:JournalMoveAttempts | Should -Be -ExpectedValue 2
+            Should -Invoke -CommandName Write-Warning -Times 0 -Exactly -Scope It
+            Test-Path -LiteralPath $journal | Should -BeTrue
+            $recovered = @(Read-BridgePendingCheckpointFile -JournalPath $journal -CurrentStamp 'STAMP_1')
+            $recovered.Count | Should -Be -ExpectedValue 1
+            $recovered[0].GefyraStatus | Should -BeExactly -ExpectedValue 'Ανοιχτή'
+
+            $fnBody = (Get-Item -Path 'Function:Write-BridgePendingCheckpointFile').ScriptBlock.Ast.Extent.Text
+            $fnBody | Should -Match -RegularExpression 'Write-BridgeTempFile'
+        }
+    }
 }

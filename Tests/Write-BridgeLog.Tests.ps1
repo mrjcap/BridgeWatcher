@@ -445,6 +445,37 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         $locks.Count | Should -Be -ExpectedValue 1
         Test-Path -LiteralPath $legacyExpiredLock | Should -BeFalse
     }
+
+    It -Name 'Invalidates cached lock path and recreates parent directory when deleted before File.Open' -Test {
+        $toctouDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $targetFile = Join-Path -Path $toctouDir -ChildPath 'status.json'
+        $script:ToctouCallCount = 0
+        $script:ToctouDirPath = $toctouDir
+        Mock -CommandName Resolve-BridgeLockFilePath -MockWith {
+            param([string]$Prefix, [string]$FullKey, [string]$LockCacheKey)
+            $null = $Prefix, $FullKey
+            $script:ToctouCallCount++
+            $lockFile = Join-Path -Path $script:ToctouDirPath -ChildPath '.toctou.lock'
+            if ($script:ToctouCallCount -eq 1) {
+                if ([System.IO.Directory]::Exists($script:ToctouDirPath)) {
+                    [System.IO.Directory]::Delete($script:ToctouDirPath, $true)
+                }
+            } else {
+                $null = [System.IO.Directory]::CreateDirectory($script:ToctouDirPath)
+            }
+            $script:BridgeLockPathByKey[$LockCacheKey] = @{ ParentDir = $script:ToctouDirPath; LockPath = $lockFile }
+            return $lockFile
+        }
+
+        $stream = Wait-BridgePathLock -Prefix 'BridgeWatcherToctouTest' -PathKey $targetFile -TimeoutSeconds 0.4
+        try {
+            $stream | Should -Not -BeNullOrEmpty
+            $script:ToctouCallCount | Should -Be -ExpectedValue 2
+            Test-Path -LiteralPath $toctouDir | Should -BeTrue
+        } finally {
+            if ($null -ne $stream) { $stream.Dispose() }
+        }
+    }
 }
 
 

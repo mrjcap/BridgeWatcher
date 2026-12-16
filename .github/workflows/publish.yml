@@ -167,8 +167,20 @@ jobs:
         run: |
           Write-Verbose "Setting final module version to $env:NEXT_VERSION"
 
-          if (Test-Path "./scripts/Update-ModuleVersion.ps1") {
-            & ./scripts/Update-ModuleVersion.ps1 -Version $env:NEXT_VERSION -Path './BridgeWatcher/BridgeWatcher.psd1' -Verbose
+          $manifestPath = './BridgeWatcher/BridgeWatcher.psd1'
+          $currentVersion = [string](Import-PowerShellDataFile -Path $manifestPath).ModuleVersion
+          if (-not [string]::IsNullOrWhiteSpace($currentVersion) -and ([version]$currentVersion -gt [version]$env:NEXT_VERSION)) {
+            $existingTag = git tag --list "v$env:NEXT_VERSION"
+            if (-not [string]::IsNullOrWhiteSpace(($existingTag -join ''))) {
+              Write-Verbose "Manifest version ($currentVersion) is already newer than resumed tag v$env:NEXT_VERSION; skipping manifest update."
+              exit 0
+            }
+            Write-Error "Refusing to downgrade BridgeWatcher.psd1 from $currentVersion to untagged $env:NEXT_VERSION."
+            exit 1
+          }
+
+          if (Test-Path -LiteralPath './scripts/Update-ModuleVersion.ps1') {
+            & ./scripts/Update-ModuleVersion.ps1 -Version $env:NEXT_VERSION -Path $manifestPath -Verbose
           } else {
             Write-Error "Update-ModuleVersion.ps1 script not found!"
             exit 1

@@ -433,7 +433,6 @@ function Write-BridgePendingCheckpointFile {
             Data  = @($CheckpointState)
         }
         $json = ConvertTo-Json -InputObject $payload -Depth 10 -Compress
-        $encoding = Get-BridgeJournalEncoding
         $tmpStream = $null
         try {
             $tmpStream = [System.IO.File]::Open(
@@ -448,8 +447,17 @@ function Write-BridgePendingCheckpointFile {
             }
         }
         Set-BridgePrivatePathMode -Path $tmpPath -Mode '600'
-        Set-Content -LiteralPath $tmpPath -Value $json -Encoding $encoding -Force -ErrorAction Stop
-        Move-Item -LiteralPath $tmpPath -Destination $JournalPath -Force -ErrorAction Stop
+        Write-BridgeTempFile -Path $tmpPath -Content $json
+        for ($moveAttempt = 1; $moveAttempt -le 2; $moveAttempt++) {
+            try {
+                Move-Item -LiteralPath $tmpPath -Destination $JournalPath -Force -ErrorAction Stop
+                break
+            } catch [System.IO.IOException] {
+                if ($moveAttempt -eq 2) { throw }
+                $delayMs = Get-Random -Minimum 15 -Maximum 45
+                Start-Sleep -Milliseconds $delayMs
+            }
+        }
     } catch {
         $journalError = $_
     } finally {

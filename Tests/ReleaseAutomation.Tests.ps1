@@ -398,6 +398,8 @@
             $script:releaseWorkflow | Should -Not -Match -RegularExpression 'git describe --tags --abbrev=0'
             $script:releaseWorkflow | Should -Match -RegularExpression 'resume_version:'
             $script:releaseWorkflow | Should -Match -RegularExpression 'git pull --rebase origin "\$REF_NAME"'
+            $script:publishWorkflow | Should -Match -RegularExpression '\[version\]\$currentVersion\s*-gt\s*\[version\]\$env:NEXT_VERSION'
+            $script:publishWorkflow | Should -Match -RegularExpression 'git tag --list "v\$env:NEXT_VERSION"'
         }
     }
 }

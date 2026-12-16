@@ -21,7 +21,22 @@ function Write-BridgeTempFile {
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Path,
         [Parameter()][AllowNull()][AllowEmptyString()][string]$Content
     )
-    [System.IO.File]::WriteAllText($Path, [string]$Content, $script:BridgeJsonUtf8NoBom)
+    $bytes = $script:BridgeJsonUtf8NoBom.GetBytes([string]$Content)
+    $stream = $null
+    try {
+        $stream = [System.IO.FileStream]::new(
+            $Path,
+            [System.IO.FileMode]::Create,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::None
+        )
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    } finally {
+        if ($null -ne $stream) {
+            $stream.Dispose()
+        }
+    }
 }
 
 <#

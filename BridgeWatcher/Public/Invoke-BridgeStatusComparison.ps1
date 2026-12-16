@@ -1,4 +1,4 @@
-﻿$script:BridgeComparisonOcrProps = @('ScheduleState', 'From', 'To', 'MinimumTo', 'ClosedFor', 'OpensIn', 'Note1', 'Note2', 'ImageHash', 'FallbackNotifiedImageHash')
+﻿$script:BridgeComparisonOcrProps = [string[]]@('ScheduleState', 'From', 'To', 'MinimumTo', 'ClosedFor', 'OpensIn', 'Note1', 'Note2', 'ImageHash', 'FallbackNotifiedImageHash')
 $script:BridgeComparisonOcrPropSet = [System.Collections.Generic.HashSet[string]]::new([string[]]$script:BridgeComparisonOcrProps, [System.StringComparer]::OrdinalIgnoreCase)
 $script:BridgeComparisonTzCache = [System.Collections.Generic.Dictionary[string, System.TimeZoneInfo]]::new([System.StringComparer]::Ordinal)
 $script:BridgeCleanOpenPathRegex = [regex]::new('(?i)(?:^|/)image-bridge-open-no-schedule\.php$', [System.Text.RegularExpressions.RegexOptions]::Compiled)
@@ -10,25 +10,37 @@ Returns the first bridge record whose GefyraName matches the requested name.
 
 .DESCRIPTION
 Scans Records directly with a foreach loop to avoid Where-Object pipeline overhead during status comparison.
+When PreferredStatus is supplied, prefers a record matching both GefyraName and GefyraStatus before falling back to the first matching name.
 
 .PARAMETER Records
 The collection of bridge records to search.
 
 .PARAMETER Name
 The bridge name to match.
+
+.PARAMETER PreferredStatus
+Optional GefyraStatus value to prefer when duplicate records share GefyraName.
 #>
 function Find-BridgeRecordByName {
     param (
         [object[]]$Records = @(),
-        [string]$Name
+        [string]$Name,
+        [string]$PreferredStatus = ''
     )
 
+    $fallback = $null
     foreach ($record in $Records) {
-        if ($record.GefyraName -eq $Name) {
+        if ($record.GefyraName -ne $Name) {
+            continue
+        }
+        if ([string]::IsNullOrEmpty($PreferredStatus) -or $record.GefyraStatus -eq $PreferredStatus) {
             return $record
         }
+        if ($null -eq $fallback) {
+            $fallback = $record
+        }
     }
-    return $null
+    return $fallback
 }
 
 <#
@@ -171,7 +183,7 @@ function Copy-BridgePreviousOcrProperty {
     if (-not $PreviousBridge -or -not $CurrentBridge) {
         return
     }
-    if ($PreviousBridge -isnot [System.Collections.IDictionary] -and $PropertyNames.Count -gt 1) {
+    if ($PreviousBridge -isnot [System.Collections.IDictionary] -and [object]::ReferenceEquals($PropertyNames, $script:BridgeComparisonOcrProps)) {
         foreach ($p in $PreviousBridge.PSObject.Properties) {
             if ($null -ne $p.Value -and $script:BridgeComparisonOcrPropSet.Contains($p.Name)) {
                 Copy-BridgePropertyIfEmpty -Target $CurrentBridge -PropertyName $p.Name -Value $p.Value
@@ -336,7 +348,7 @@ function Test-BridgeChangeIsActionable {
         return $false
     }
     $prevBridge = Find-BridgeRecordByName -Records $PreviousStateArray -Name $Change.GefyraName
-    $currentBridge = Find-BridgeRecordByName -Records $CurrentStateArray -Name $Change.GefyraName
+    $currentBridge = Find-BridgeRecordByName -Records $CurrentStateArray -Name $Change.GefyraName -PreferredStatus $Change.GefyraStatus
     $ocrProps = $script:BridgeComparisonOcrProps
 
     if ($Change.SideIndicator -eq '==') {

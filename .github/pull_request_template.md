@@ -1,4 +1,4 @@
-## Summary
+# Summary
 
 - Describe what changed and why.
 
@@ -10,3 +10,11 @@
 ## Verification
 
 - [ ] Local tests and `./gate.ps1` passed.
+
+## Standing policy
+
+- [ ] Preserves public exports, parameters, and `[OutputType]` contracts (`BW-01`),
+  and keeps changes scoped without bundled BOM/style sweeps or speculative helpers
+  (`BW-02`, `BW-04`).
+- [ ] Rule exception (if any): N/A (or
+  `Exception: <BW-XX> | Scope: <files/symbols> | Approved-by: <maintainer> | Plan: <summary>`).

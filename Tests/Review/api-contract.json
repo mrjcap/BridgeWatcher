@@ -1,0 +1,345 @@
+{
+  "Get-BridgePreviousStatus": {
+    "OutputTypes": [
+      "System.Object[]"
+    ],
+    "Parameters": {
+      "Configuration": {
+        "Type": "System.Management.Automation.PSObject",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "InputFile": {
+        "Type": "System.String",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "JsonDepth": {
+        "Type": "System.Int32",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      }
+    }
+  },
+  "Get-BridgeStatus": {
+    "OutputTypes": [
+      "System.Management.Automation.PSObject"
+    ],
+    "Parameters": {
+      "Configuration": {
+        "Type": "System.Management.Automation.PSObject",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "OutputFile": {
+        "Type": "System.String",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      }
+    }
+  },
+  "Get-BridgeStatusMonitor": {
+    "OutputTypes": [
+      "System.Object[]"
+    ],
+    "Parameters": {
+      "Action": {
+        "Type": "System.Management.Automation.ScriptBlock",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "ApiKey": {
+        "Type": "System.String",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "Configuration": {
+        "Type": "System.Management.Automation.PSObject",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "IntervalSeconds": {
+        "Type": "System.Int32",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "MaxIterations": {
+        "Type": "System.Int32",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "OutputFile": {
+        "Type": "System.String",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "PoApiKey": {
+        "Type": "System.String",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "PoUserKey": {
+        "Type": "System.String",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      }
+    }
+  },
+  "Invoke-BridgeStatusComparison": {
+    "OutputTypes": [
+      "System.Management.Automation.PSObject[]"
+    ],
+    "Parameters": {
+      "Configuration": {
+        "Type": "System.Management.Automation.PSObject",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "CurrentState": {
+        "Type": "System.Object",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "DeferredOpenings": {
+        "Type": "System.Collections.Hashtable",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "PreviousState": {
+        "Type": "System.Object",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      }
+    }
+  },
+  "New-BridgeConfiguration": {
+    "OutputTypes": [
+      "System.Management.Automation.PSObject"
+    ],
+    "Parameters": {
+      "BaseUrl": {
+        "Type": "System.String",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "ConfigurationPath": {
+        "Type": "System.String",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "DefaultIntervalSeconds": {
+        "Type": "System.Int32",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "DefaultMaxIterations": {
+        "Type": "System.Int32",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "LogDirectory": {
+        "Type": "System.String",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "MaxConsecutiveFailures": {
+        "Type": "System.Int32",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "OCRApiUrl": {
+        "Type": "System.String",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "PushoverApiUrl": {
+        "Type": "System.String",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      }
+    }
+  },
+  "Send-BridgePushover": {
+    "OutputTypes": [
+      "System.Void"
+    ],
+    "Parameters": {
+      "Configuration": {
+        "Type": "System.Management.Automation.PSObject",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "Device": {
+        "Type": "System.String",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "Expire": {
+        "Type": "System.Int32",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "Message": {
+        "Type": "System.String",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "PoApiKey": {
+        "Type": "System.String",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "PoUserKey": {
+        "Type": "System.String",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "Priority": {
+        "Type": "System.Int32",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "Retry": {
+        "Type": "System.Int32",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "Sound": {
+        "Type": "System.String",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "Title": {
+        "Type": "System.String",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "Url": {
+        "Type": "System.String",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "UrlTitle": {
+        "Type": "System.String",
+        "Mandatory": false,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      }
+    }
+  },
+  "Update-BridgeStatus": {
+    "OutputTypes": [
+      "System.Object[]"
+    ],
+    "Parameters": {
+      "ApiKey": {
+        "Type": "System.String",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "Configuration": {
+        "Type": "System.Management.Automation.PSObject",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "OutputFile": {
+        "Type": "System.String",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "PoApiKey": {
+        "Type": "System.String",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      },
+      "PoUserKey": {
+        "Type": "System.String",
+        "Mandatory": true,
+        "Aliases": [],
+        "ValueFromPipeline": false,
+        "ValueFromPipelineByPropertyName": false
+      }
+    }
+  }
+}

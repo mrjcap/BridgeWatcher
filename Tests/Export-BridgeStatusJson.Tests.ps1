@@ -526,6 +526,19 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
                 $env:IsLegacyPowerShell = $savedLegacy
             }
         }
+
+        It -Name 'Writes staged snapshot bytes via FileStream.Flush(true) without UTF-8 BOM' -Test {
+            $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $caseDir -Force
+            $tmpFile = Join-Path -Path $caseDir -ChildPath 'fsync-stage.tmp'
+            Write-BridgeTempFile -Path $tmpFile -Content '{"Bridge":"Ισθμία"}'
+            $bytes = [System.IO.File]::ReadAllBytes($tmpFile)
+            ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) | Should -BeFalse
+            [System.Text.Encoding]::UTF8.GetString($bytes) | Should -BeExactly -ExpectedValue '{"Bridge":"Ισθμία"}'
+
+            $fnBody = (Get-Item -Path 'Function:Write-BridgeTempFile').ScriptBlock.Ast.Extent.Text
+            $fnBody | Should -Match -RegularExpression '\.Flush\(\$true\)'
+        }
     }
 
 }

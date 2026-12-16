@@ -5,6 +5,7 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
 
         . "$PSScriptRoot/../BridgeWatcher/Private/New-BridgeConfiguration.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Private/Write-BridgeLog.ps1"
+        . "$PSScriptRoot/../BridgeWatcher/Private/Get-BridgeHttpExceptionInfo.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Private/Get-BridgeStatusObject.ps1"
         $script:Config = New-BridgeConfiguration
 
@@ -408,6 +409,32 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             $err.TargetObject | Should -BeExactly -ExpectedValue $ExpectedDisplay
             $err.Exception.Message | Should -Not -Match -RegularExpression 'user:pass|secret=hidden|a@SECRET|#frag'
             Get-BridgeSanitizedDisplayUrl -Url '   ' -BaseUrl $script:Config.Urls.BaseImage | Should -BeExactly -ExpectedValue '<unparseable-uri>'
+        }
+
+        It -Name 'Retries transient download failures in Get-BridgeImageBuffer and fails fast on HTTP 404' -Test {
+            $script:ImgAttempt = 0
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Invoke-WebRequest -MockWith {
+                $script:ImgAttempt++
+                if ($script:ImgAttempt -eq 1) {
+                    throw [System.Net.Http.HttpRequestException]::new('Transient 503')
+                }
+                return [pscustomobject]@{ Content = [byte[]]@(7, 8, 9) }
+            }
+
+            $bytes = Get-BridgeImageBuffer -Url 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-posidonia.php?2' -TimeoutSec 5
+            $bytes.Length | Should -Be -ExpectedValue 3
+            $bytes[0] | Should -Be -ExpectedValue 7
+            $script:ImgAttempt | Should -Be -ExpectedValue 2
+
+            $script:FatalAttempt = 0
+            Mock -CommandName Invoke-WebRequest -MockWith {
+                $script:FatalAttempt++
+                $resp = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::NotFound)
+                throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('404 Not Found', $resp)
+            }
+            { Get-BridgeImageBuffer -Url 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-posidonia.php?404' -TimeoutSec 5 } | Should -Throw -ExpectedMessage '*404*'
+            $script:FatalAttempt | Should -Be -ExpectedValue 1
         }
     }
 }

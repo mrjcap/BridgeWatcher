@@ -20,6 +20,10 @@ function Get-BridgeOptionalProperty {
         [string]$PropertyName
     )
 
+    if ($null -eq $InputObject) {
+        return $null
+    }
+
     if ($InputObject -is [System.Collections.IDictionary]) {
         return $InputObject[$PropertyName]
     }

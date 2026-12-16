@@ -183,20 +183,31 @@ function Get-BridgeImageBuffer {
     if (-not (Test-BridgeHttpsUrl -Url $Url)) {
         throw [System.ArgumentException]::new('The image URL must be an absolute HTTPS URL without embedded credentials.')
     }
-    $response = Invoke-WebRequest -Uri $Url -TimeoutSec $TimeoutSec -UseBasicParsing -MaximumRedirection 0 -ErrorAction Stop -Method Get
+    $fatalCodes = @(300, 301, 302, 303, 307, 308, 400, 401, 403, 404)
+    $maxRetries = 3
+    $response = $null
+    for ($attempt = 1; $attempt -le $maxRetries; $attempt++) {
+        try {
+            $response = Invoke-WebRequest -Uri $Url -TimeoutSec $TimeoutSec -UseBasicParsing -MaximumRedirection 0 -ErrorAction Stop -Method Get
+            break
+        } catch {
+            $errInfo = Get-BridgeHttpExceptionInfo -Exception $_.Exception -FatalStatusCodes $fatalCodes
+            if ($errInfo.Response -is [System.IDisposable]) { $errInfo.Response.Dispose() }
+            if ($errInfo.IsFatal -or $attempt -eq $maxRetries -or $_.Exception.Message -match '\((30[012378]|40[0134])\)') { throw }
+            Start-Sleep -Milliseconds ((200 * $attempt) + (Get-Random -Minimum 25 -Maximum 125))
+        }
+    }
     try {
-        $rawStreamProp = $response.PSObject.Properties['RawContentStream']
-        $rawStream = if ($null -ne $rawStreamProp) { $rawStreamProp.Value -as [System.IO.MemoryStream] } else { $null }
-        if ($null -ne $rawStream -and $rawStream.Length -gt 0) {
-            $PSCmdlet.WriteObject([byte[]]($rawStream.ToArray()), $false)
+        $rawProp = $response.PSObject.Properties['RawContentStream']
+        if ($null -ne $rawProp -and $rawProp.Value -is [System.IO.MemoryStream] -and $rawProp.Value.Length -gt 0) {
+            $PSCmdlet.WriteObject([byte[]]($rawProp.Value.ToArray()), $false)
             return
         }
-        $content = $response.Content
-        if ($content -is [byte[]]) {
-            $PSCmdlet.WriteObject($content, $false)
+        if ($response.Content -is [byte[]]) {
+            $PSCmdlet.WriteObject($response.Content, $false)
             return
         }
-        $PSCmdlet.WriteObject([System.Text.Encoding]::UTF8.GetBytes([string]$content), $false)
+        $PSCmdlet.WriteObject([System.Text.Encoding]::UTF8.GetBytes([string]$response.Content), $false)
     } finally {
         if ($response -is [System.IDisposable]) {
             $response.Dispose()

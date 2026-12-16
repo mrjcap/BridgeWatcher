@@ -350,6 +350,10 @@ function Wait-BridgePathLock {
             if ([DateTime]::UtcNow -ge $deadline) {
                 throw [System.TimeoutException]::new("Timed out waiting for lock '$lockPath'.", $lastError.Exception)
             }
+            if ($lastError.Exception -is [System.IO.DirectoryNotFoundException]) {
+                $null = $script:BridgeLockPathByKey.Remove($lockCacheKey)
+                $lockPath = Resolve-BridgeLockFilePath -Prefix $Prefix -FullKey $fullKey -LockCacheKey $lockCacheKey
+            }
             $delayMs = Get-Random -Minimum 10 -Maximum 40
             Start-Sleep -Milliseconds $delayMs
         }
