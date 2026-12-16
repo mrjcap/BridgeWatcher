@@ -44,6 +44,7 @@ GEMINI.md
 .windsurfrules
 .clinerules
 .aider*
+.coderabbit.yaml
 config.json
 graphify-out/
 refactor.py
