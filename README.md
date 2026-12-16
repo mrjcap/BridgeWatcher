@@ -57,10 +57,11 @@ end
 subgraph group_analysis["Ανάλυση κατάστασης και αποθήκευση"]
   node_prev_status["Ανάγνωση προηγούμενης κατάστασης"]
   node_html_analysis["Ανάλυση κατάστασης από HTML"]
-  node_status_object["Αντικείμενο κατάστασης και hash εικόνας"]
-  node_comparison["Σύγκριση κατάστασης"]
+  node_status_object["Αντικείμενο κατάστασης, cache και hash εικόνας"]
+  node_comparison["Σύγκριση κατάστασης και έλεγχος ανοίγματος"]
   node_snapshot_export["Εξαγωγέας στιγμιοτύπου"]
   node_state_file[("Στιγμιότυπο κατάστασης JSON")]
+  node_pending_journal[("Εφεδρικό journal .pending.json")]
 end
 
 subgraph group_dispatch["Δρομολόγηση ειδοποιήσεων και OCR"]
@@ -71,45 +72,48 @@ subgraph group_dispatch["Δρομολόγηση ειδοποιήσεων και 
   node_pushover_sender["Αποστολέας ειδοποίησης Pushover"]
 end
 
-node_operator(("Χειριστής"))
+node_operator(("Χειριστής / run.ps1"))
 node_bridge_source["Πηγή πληροφοριών γεφυρών"]
 node_vision["API Google Vision"]
 node_pushover["API Pushover"]
 
 node_operator -->|"εκκίνηση βρόχου ελέγχου"| node_monitor
+node_operator -.->|"ειδοποίηση κρίσιμου σφάλματος (Priority 1)"| node_pushover_sender
 node_monitor -->|"εκτέλεση ανά μεσοδιάστημα"| node_update
 node_update -->|"φόρτωση προηγούμενης κατάστασης"| node_prev_status
 node_prev_status -->|"ανάγνωση"| node_state_file
+node_update <-.->|"ανάκτηση ή εφεδρικό checkpoint"| node_pending_journal
 node_update -->|"ανάκτηση ζωντανής κατάστασης"| node_status
-node_status -->|"λήψη HTML"| node_bridge_source
+node_status -->|"λήψη HTML (HTTPS, χωρίς redirect)"| node_bridge_source
 node_status -->|"ανάλυση τμημάτων γεφυρών"| node_html_analysis
-node_html_analysis -->|"δόμηση κατάστασης και hash εικόνας"| node_status_object
-node_status_object -.->|"λήψη δεδομένων εικόνας προγράμματος"| node_bridge_source
-node_update <-->|"αποστολή καταστάσεων / λήψη συμβάντων διαφοράς"| node_comparison
-node_update -.->|"αποστολή συμβάντος κλεισίματος"| node_closed_handler
-node_update -.->|"αποστολή συμβάντος ανοίγματος"| node_opened_handler
-node_closed_handler -.->|"αίτημα OCR για προγραμματισμένο κλείσιμο"| node_ocr
-node_ocr -->|"αποστολή URI εικόνας"| node_vision
+node_html_analysis -->|"δόμηση κατάστασης και hash"| node_status_object
+node_status_object -.->|"λήψη και cache εικόνας (HTTPS)"| node_bridge_source
+node_update <-->|"σύγκριση / συμβάντα και αναβολές ανοίγματος"| node_comparison
+node_update -.->|"συμβάν κλεισίματος"| node_closed_handler
+node_update -.->|"συμβάν ανοίγματος"| node_opened_handler
+node_closed_handler -.->|"OCR προγραμματισμένου κλεισίματος"| node_ocr
+node_ocr -->|"αποστολή Base64 από cache εικόνας (HTTPS)"| node_vision
 node_ocr -->|"ανάλυση χρονοσημάνσεων και οδηγιών"| node_ocr_parser
-node_closed_handler -->|"αποστολή ειδοποίησης κλεισίματος"| node_pushover_sender
-node_opened_handler -->|"αποστολή ειδοποίησης ανοίγματος"| node_pushover_sender
-node_pushover_sender -->|"παράδοση ειδοποίησης push"| node_pushover
-node_update -->|"αποθήκευση τελευταίας κατάστασης"| node_snapshot_export
-node_snapshot_export -->|"ατομική εγγραφή"| node_state_file
+node_closed_handler -->|"ειδοποίηση κλεισίματος ή fallback"| node_pushover_sender
+node_opened_handler -->|"ειδοποίηση ανοίγματος"| node_pushover_sender
+node_pushover_sender -->|"παράδοση ειδοποίησης push (HTTPS)"| node_pushover
+node_update -->|"checkpoint ανά γέφυρα (με OS lock)"| node_snapshot_export
+node_snapshot_export -->|"ατομική εγγραφή (fsync)"| node_state_file
 
-click node_monitor "https://github.com/mrjcap/bridgewatcher/blob/main/BridgeWatcher/Public/Get-BridgeStatusMonitor.ps1"
-click node_update "https://github.com/mrjcap/bridgewatcher/blob/main/BridgeWatcher/Public/Update-BridgeStatus.ps1"
-click node_status "https://github.com/mrjcap/bridgewatcher/blob/main/BridgeWatcher/Public/Get-BridgeStatus.ps1"
-click node_prev_status "https://github.com/mrjcap/bridgewatcher/blob/main/BridgeWatcher/Public/Get-BridgePreviousStatus.ps1"
-click node_html_analysis "https://github.com/mrjcap/bridgewatcher/blob/main/BridgeWatcher/Private/Get-BridgeStatusFromHtml.ps1"
-click node_status_object "https://github.com/mrjcap/bridgewatcher/blob/main/BridgeWatcher/Private/Get-BridgeStatusObject.ps1"
-click node_comparison "https://github.com/mrjcap/bridgewatcher/blob/main/BridgeWatcher/Public/Invoke-BridgeStatusComparison.ps1"
-click node_snapshot_export "https://github.com/mrjcap/bridgewatcher/blob/main/BridgeWatcher/Private/Export-BridgeStatusJson.ps1"
-click node_closed_handler "https://github.com/mrjcap/bridgewatcher/blob/main/BridgeWatcher/Private/Invoke-BridgeClosedNotification.ps1"
-click node_opened_handler "https://github.com/mrjcap/bridgewatcher/blob/main/BridgeWatcher/Private/Invoke-BridgeOpenedNotification.ps1"
-click node_ocr "https://github.com/mrjcap/bridgewatcher/blob/main/BridgeWatcher/Private/Invoke-BridgeOCRGoogleCloud.ps1"
-click node_ocr_parser "https://github.com/mrjcap/bridgewatcher/blob/main/BridgeWatcher/Private/ConvertFrom-BridgeOCRResult.ps1"
-click node_pushover_sender "https://github.com/mrjcap/bridgewatcher/blob/main/BridgeWatcher/Public/Send-BridgePushover.ps1"
+click node_operator "https://github.com/mrjcap/BridgeWatcher/blob/main/run.ps1"
+click node_monitor "https://github.com/mrjcap/BridgeWatcher/blob/main/BridgeWatcher/Public/Get-BridgeStatusMonitor.ps1"
+click node_update "https://github.com/mrjcap/BridgeWatcher/blob/main/BridgeWatcher/Public/Update-BridgeStatus.ps1"
+click node_status "https://github.com/mrjcap/BridgeWatcher/blob/main/BridgeWatcher/Public/Get-BridgeStatus.ps1"
+click node_prev_status "https://github.com/mrjcap/BridgeWatcher/blob/main/BridgeWatcher/Public/Get-BridgePreviousStatus.ps1"
+click node_html_analysis "https://github.com/mrjcap/BridgeWatcher/blob/main/BridgeWatcher/Private/Get-BridgeStatusFromHtml.ps1"
+click node_status_object "https://github.com/mrjcap/BridgeWatcher/blob/main/BridgeWatcher/Private/Get-BridgeStatusObject.ps1"
+click node_comparison "https://github.com/mrjcap/BridgeWatcher/blob/main/BridgeWatcher/Public/Invoke-BridgeStatusComparison.ps1"
+click node_snapshot_export "https://github.com/mrjcap/BridgeWatcher/blob/main/BridgeWatcher/Private/Export-BridgeStatusJson.ps1"
+click node_closed_handler "https://github.com/mrjcap/BridgeWatcher/blob/main/BridgeWatcher/Private/Invoke-BridgeClosedNotification.ps1"
+click node_opened_handler "https://github.com/mrjcap/BridgeWatcher/blob/main/BridgeWatcher/Private/Invoke-BridgeOpenedNotification.ps1"
+click node_ocr "https://github.com/mrjcap/BridgeWatcher/blob/main/BridgeWatcher/Private/Invoke-BridgeOCRGoogleCloud.ps1"
+click node_ocr_parser "https://github.com/mrjcap/BridgeWatcher/blob/main/BridgeWatcher/Private/ConvertFrom-BridgeOCRResult.ps1"
+click node_pushover_sender "https://github.com/mrjcap/BridgeWatcher/blob/main/BridgeWatcher/Public/Send-BridgePushover.ps1"
 
 classDef toneBlue fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#172554
 classDef toneAmber fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#78350f
@@ -117,7 +121,8 @@ classDef toneMint fill:#dcfce7,stroke:#16a34a,stroke-width:1.5px,color:#14532d
 classDef toneIndigo fill:#e0e7ff,stroke:#4f46e5,stroke-width:1.5px,color:#312e81
 
 class node_monitor,node_update,node_status toneBlue
-class node_prev_status,node_html_analysis,node_status_object,node_comparison,node_snapshot_export,node_state_file toneAmber
+class node_prev_status,node_html_analysis,node_status_object,node_comparison toneAmber
+class node_snapshot_export,node_state_file,node_pending_journal toneAmber
 class node_closed_handler,node_opened_handler,node_ocr,node_ocr_parser,node_pushover_sender toneMint
 class node_operator,node_bridge_source,node_vision,node_pushover toneIndigo
 ```
