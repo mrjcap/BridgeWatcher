@@ -20,9 +20,11 @@ git rm -q BridgeWatcher/Private/State.ps1
 mkdir -p BridgeWatcher/Private
 git show HEAD:BridgeWatcher/Private/State.ps1 > BridgeWatcher/Private/State.ps1
 assert_contains() {
+    local actual="$1"
+    local expected="$2"
     local flat
-    flat=$(printf '%s' "$1" | sed -E 's/^[[:space:]]*\|[[:space:]]*//' | tr '\r\n' '  ' | sed -E 's/[[:space:]]+/ /g')
-    [[ "$flat" == *"$2"* ]] || { echo "$1" >&2; exit 1; }
+    flat=$(printf '%s' "$actual" | sed -E 's/^[[:space:]]*\|[[:space:]]*//' | tr '\r\n' '  ' | sed -E 's/[[:space:]]+/ /g')
+    [[ "$flat" == *"$expected"* ]] || { echo "$actual" >&2; exit 1; }
 }
 if output=$(bash .githooks/pre-commit 2>&1); then
     echo 'FAIL: staged deletion of one of two Get-State definitions was accepted' >&2; exit 1
