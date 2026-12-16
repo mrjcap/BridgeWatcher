@@ -15,6 +15,12 @@
 
 ### 🔄 Αλλαγές
 
+## [1.0.106] - 2026-12-16
+
+### 🔄 Αλλαγές
+
+- Perf,fix: speed up polling, harden durability/release/locks, and add API/policy guardrails (#186).
+
 ## [1.0.105] - 2026-12-12
 
 ### ✨ Χαρακτηριστικά
