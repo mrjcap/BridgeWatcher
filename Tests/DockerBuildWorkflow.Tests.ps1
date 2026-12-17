@@ -48,6 +48,8 @@
         $e2eContent | Should -Match -RegularExpression 'docker network create --internal'
         $e2eContent | Should -Match -RegularExpression 'readonly-locks'
         $e2eContent | Should -Match -RegularExpression 'Wait-BridgePathLock'
+        $e2eContent | Should -Match -RegularExpression '/home/appuser/scripts/modules/BridgeWatcher/BridgeWatcher\.psd1'
+        $e2eContent | Should -Not -Match -RegularExpression '/app/modules/BridgeWatcher'
         $e2eContent | Should -Match -RegularExpression '-e SSL_CERT_FILE=/e2e/ca/ca\.pem -e SSL_CERT_DIR=/e2e/ca-empty'
         $e2eContent | Should -Match -RegularExpression '-e BRIDGEWATCHER_CONFIG_PATH=/e2e/bridgewatcher\.e2e\.json'
         $e2eContent | Should -Not -Match -RegularExpression '--insecure|curl -k\b|SkipCertificateCheck'
