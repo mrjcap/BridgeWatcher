@@ -5,10 +5,26 @@ MODE="${1:-}"
 case "$MODE" in
   happy) PUSHOVER_MODE=accept ;;
   pushover-reject) PUSHOVER_MODE=reject ;;
-  *) echo "usage: run-image-e2e.sh happy|pushover-reject" >&2; exit 2 ;;
+  readonly-locks) PUSHOVER_MODE=none ;;
+  *) echo "usage: run-image-e2e.sh happy|pushover-reject|readonly-locks" >&2; exit 2 ;;
 esac
 
 : "${IMAGE_TAG:?IMAGE_TAG is required}"
+if [[ "$MODE" == "readonly-locks" ]]; then
+  ROOT="$(pwd)"
+  LOGS="$ROOT/test-logs/$MODE"
+  [[ -d "$ROOT/test-logs" ]] || { echo "::error::test-logs must be prepared by the workflow step" >&2; exit 2; }
+  sudo rm -rf "$LOGS"
+  mkdir -p "$LOGS"
+  chmod 750 "$LOGS"
+  sudo chown 99:100 "$LOGS"
+  docker run --rm --pull=never \
+    --read-only --tmpfs /tmp:rw,noexec,nosuid --cap-drop ALL --security-opt no-new-privileges \
+    -v "$LOGS:/app/logs" --entrypoint pwsh "$IMAGE_TAG" \
+    -NoLogo -NoProfile -NonInteractive -Command \
+    '$ErrorActionPreference = "Stop"; Import-Module -Name "/app/modules/BridgeWatcher/BridgeWatcher.psd1" -Force; $cfg = New-BridgeConfiguration -LogDirectory "/app/logs"; $snap = "/app/logs/readonly_lock_status.json"; $counter = "/app/logs/lock_counter.txt"; $jobs = @(1..2 | ForEach-Object { Start-Job -ArgumentList $snap, $counter, $_ -ScriptBlock { param($s, $c, $wid); Import-Module -Name "/app/modules/BridgeWatcher/BridgeWatcher.psd1" -Force; $m = Get-Module -Name "BridgeWatcher"; $lcfg = New-BridgeConfiguration -LogDirectory "/app/logs"; & $m { param($cfgIn, $sp, $cp, $id); for ($i = 1; $i -le 10; $i++) { $lk = Wait-BridgePathLock -Prefix "BridgeWatcherRo" -PathKey $sp -TimeoutSeconds 15; try { $v = if ([System.IO.File]::Exists($cp)) { [int]([System.IO.File]::ReadAllText($cp).Trim()) } else { 0 }; [System.IO.File]::WriteAllText($cp, [string]($v + 1)); Write-BridgeLog -Stage $cfgIn.LoggingConfig.InfoStage -Message "RO-W${id}-I${i}" -Level $cfgIn.LoggingConfig.VerboseLevel -Configuration $cfgIn; $res = Export-BridgeStatusJson -Data @([pscustomobject]@{ GefyraName = $cfgIn.BridgeNames.poseidonia; GefyraStatus = $cfgIn.Statuses.Open }) -Path $sp -Configuration $cfgIn -Confirm:$false; if (-not $res.Success) { throw $res.ErrorMessage } } finally { if ($null -ne $lk) { $lk.Dispose() } } } } $lcfg $s $c $wid } }); $null = Wait-Job -Job $jobs; $failed = @($jobs | Where-Object { $_.State -ne "Completed" }); Receive-Job -Job $jobs | Out-Null; Remove-Job -Job $jobs -Force; if ($failed.Count -gt 0) { throw "Read-only lock worker failed" }; $finalCount = [int]([System.IO.File]::ReadAllText($counter).Trim()); if ($finalCount -ne 20) { throw "Counter mismatch: expected 20, got $finalCount" }; $parsed = @([System.IO.File]::ReadAllText($snap) | ConvertFrom-Json); if ($parsed.Count -ne 1) { throw "Invalid snapshot JSON" }; Write-Output "readonly-locks passed: 20/20 serialized acquisitions under Linux --read-only rootfs."'
+  exit 0
+fi
 : "${E2E_FIXTURE_IMAGE:?E2E_FIXTURE_IMAGE is required}"
 DEADLINE_SECONDS="${E2E_POLL_DEADLINE_SECONDS:-90}"
 

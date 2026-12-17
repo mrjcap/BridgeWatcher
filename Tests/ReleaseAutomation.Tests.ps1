@@ -26,6 +26,7 @@
             $null = git -C $RepoPath config user.email 'test@example.com'
             $null = git -C $RepoPath config commit.gpgsign false
             $null = git -C $RepoPath config tag.gpgsign false
+            $null = git -C $RepoPath config core.hooksPath .git/hooks
             $seedDir = Join-Path -Path $RepoPath -ChildPath 'BridgeWatcher'
             $null = New-Item -Path $seedDir -ItemType Directory -Force
             Set-Content -LiteralPath (Join-Path -Path $seedDir -ChildPath 'seed.ps1') -Value '1' -Encoding utf8
@@ -400,6 +401,118 @@
             $script:releaseWorkflow | Should -Match -RegularExpression 'git pull --rebase origin "\$REF_NAME"'
             $script:publishWorkflow | Should -Match -RegularExpression '\[version\]\$currentVersion\s*-gt\s*\[version\]\$env:NEXT_VERSION'
             $script:publishWorkflow | Should -Match -RegularExpression 'git tag --list "v\$env:NEXT_VERSION"'
+        }
+    }
+
+    Context -Name 'Local Bare-Repo Release and Docs Scenario Matrix' -Fixture {
+        It -Name 'Rejects untagged downgrade in publish.yml guard while allowing tagged resume' -Test {
+            $repoDir = Join-Path -Path $TestDrive -ChildPath 'bare-downgrade-repo'
+            Initialize-ReleaseTestRepo -RepoPath $repoDir
+            $manifestPath = Join-Path -Path $repoDir -ChildPath 'BridgeWatcher/BridgeWatcher.psd1'
+            Set-Content -LiteralPath $manifestPath -Value "@{ ModuleVersion = '1.0.106'; RootModule = 'BridgeWatcher.psm1' }" -Encoding utf8BOM
+            $null = git -C $repoDir add -A
+            $null = git -C $repoDir commit --no-verify -q -m 'chore: bump to 1.0.106'
+
+            $script:publishWorkflow | Should -Match -RegularExpression 'Refusing to downgrade BridgeWatcher\.psd1 from \$currentVersion to untagged \$env:NEXT_VERSION\.'
+
+            $currentVersion = [string](Import-PowerShellDataFile -LiteralPath $manifestPath).ModuleVersion
+            $targetUntagged = '1.0.105'
+            ([version]$currentVersion -gt [version]$targetUntagged) | Should -BeTrue
+            $untaggedList = (git -C $repoDir tag --list "v$targetUntagged") -join ''
+            [string]::IsNullOrWhiteSpace($untaggedList) | Should -BeTrue
+
+            $null = git -C $repoDir tag 'v1.0.105'
+            $taggedList = (git -C $repoDir tag --list "v$targetUntagged") -join ''
+            [string]::IsNullOrWhiteSpace($taggedList) | Should -BeFalse
+        }
+
+        It -Name 'Handles empty Unreleased sections deterministically in Promote-UnreleasedChangelog.ps1' -Test {
+            $repoDir = Join-Path -Path $TestDrive -ChildPath 'empty-unreleased-repo'
+            Initialize-ReleaseTestRepo -RepoPath $repoDir
+            $changelogPath = Join-Path -Path $repoDir -ChildPath 'CHANGELOG.md'
+            $emptyChangelog = @(
+                '# Changelog'
+                ''
+                '## [Unreleased]'
+                ''
+                '### Features'
+                ''
+                '## [1.0.102] - 2026-11-01'
+                ''
+                '- Baseline entry'
+            ) -join "`n"
+            Set-Content -LiteralPath $changelogPath -Value $emptyChangelog -Encoding utf8BOM
+
+            { & $script:promoteScript -Version '1.0.103' -ChangelogPath $changelogPath -Date '2026-12-01' } | Should -Throw -ExpectedMessage '*No unreleased changelog entries found*'
+            (Get-Content -LiteralPath $changelogPath -Raw -Encoding utf8) | Should -Not -Match -RegularExpression '## \[1\.0\.103\]'
+
+            { & $script:promoteScript -Version '1.0.103' -ChangelogPath $changelogPath -Date '2026-12-01' -AutoPopulateFromGit -RepositoryPath $repoDir } | Should -Throw -ExpectedMessage '*no releasable runtime commits*'
+
+            $allowed = & $script:promoteScript -Version '1.0.103' -ChangelogPath $changelogPath -Date '2026-12-01' -AllowEmpty
+            $allowed.Updated | Should -BeTrue
+            $allowed.Source | Should -Be -ExpectedValue 'Empty'
+            $allowed.BulletCount | Should -Be -ExpectedValue 0
+            (Get-Content -LiteralPath $changelogPath -Raw -Encoding utf8) | Should -Match -RegularExpression '## \[1\.0\.103\] - 2026-12-01'
+        }
+
+        It -Name 'Rebases non-overlapping concurrent docs push cleanly and aborts overlapping conflict without corrupting origin' -Test {
+            $matrixDir = Join-Path -Path $TestDrive -ChildPath 'docs-rebase-matrix'
+            $bareRemote = Join-Path -Path $matrixDir -ChildPath 'origin.git'
+            $workerMain = Join-Path -Path $matrixDir -ChildPath 'worker-main'
+            $workerDocs = Join-Path -Path $matrixDir -ChildPath 'worker-docs'
+            $null = New-Item -ItemType Directory -Path $matrixDir -Force
+            $null = git init --bare -q $bareRemote
+            $null = git -C $bareRemote symbolic-ref HEAD refs/heads/main
+
+            $null = git clone -q $bareRemote $workerMain 2>&1
+            $null = git -C $workerMain checkout -q -B main 2>&1
+            $null = git -C $workerMain config user.name 'Release Bot'
+            $null = git -C $workerMain config user.email 'bot@example.com'
+            $null = git -C $workerMain config commit.gpgsign false
+            $docsSubdir = Join-Path -Path $workerMain -ChildPath 'docs/cmdlets'
+            $null = New-Item -ItemType Directory -Path $docsSubdir -Force
+            Set-Content -LiteralPath (Join-Path -Path $docsSubdir -ChildPath 'Update-BridgeStatus.md') -Value 'v1 doc line' -Encoding utf8
+            Set-Content -LiteralPath (Join-Path -Path $workerMain -ChildPath 'README.md') -Value 'baseline readme' -Encoding utf8
+            $null = git -C $workerMain add -A
+            $null = git -C $workerMain commit --no-verify -q -m 'chore: seed docs'
+            $null = git -C $workerMain push -q -u origin main 2>&1
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+
+            $null = git clone -q -b main $bareRemote $workerDocs 2>&1
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+            $null = git -C $workerDocs config user.name 'Docs Bot'
+            $null = git -C $workerDocs config user.email 'docs@example.com'
+            $null = git -C $workerDocs config commit.gpgsign false
+
+            Set-Content -LiteralPath (Join-Path -Path $workerMain -ChildPath 'README.md') -Value 'concurrent main update' -Encoding utf8
+            $null = git -C $workerMain add -A
+            $null = git -C $workerMain commit --no-verify -q -m 'docs: concurrent readme tweak'
+            $null = git -C $workerMain push -q origin main 2>&1
+
+            Set-Content -LiteralPath (Join-Path -Path $workerDocs -ChildPath 'docs/cmdlets/Update-BridgeStatus.md') -Value 'v2 regenerated doc' -Encoding utf8
+            $null = git -C $workerDocs add -A
+            $null = git -C $workerDocs commit --no-verify -q -m 'docs: regenerate cmdlet reference'
+
+            $null = git -C $workerDocs pull --rebase -q origin main 2>&1
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+            $null = git -C $workerDocs push -q origin 'HEAD:main' 2>&1
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+
+            $null = git -C $workerMain pull -q origin main 2>&1
+            Set-Content -LiteralPath (Join-Path -Path $workerMain -ChildPath 'docs/cmdlets/Update-BridgeStatus.md') -Value 'main conflicting edit' -Encoding utf8
+            $null = git -C $workerMain add -A
+            $null = git -C $workerMain commit --no-verify -q -m 'docs: main overlapping edit'
+            $null = git -C $workerMain push -q origin main 2>&1
+            $originBeforeConflict = (git -C $bareRemote rev-parse main).Trim()
+
+            Set-Content -LiteralPath (Join-Path -Path $workerDocs -ChildPath 'docs/cmdlets/Update-BridgeStatus.md') -Value 'docs conflicting edit' -Encoding utf8
+            $null = git -C $workerDocs add -A
+            $null = git -C $workerDocs commit --no-verify -q -m 'docs: overlapping regenerated edit'
+            $null = git -C $workerDocs pull --rebase -q origin main 2>&1
+            $rebaseExit = $LASTEXITCODE
+            $rebaseExit | Should -Not -Be -ExpectedValue 0
+            $null = git -C $workerDocs rebase --abort 2>&1
+            (git -C $bareRemote rev-parse main).Trim() | Should -Be -ExpectedValue $originBeforeConflict
         }
     }
 }
