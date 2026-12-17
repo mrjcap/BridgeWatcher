@@ -960,6 +960,7 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
         Set-Content -LiteralPath $journalFile -Value '{}' -Encoding utf8BOM
 
         InModuleScope -ModuleName BridgeWatcher -Parameters @{ JournalFile = $journalFile } -ScriptBlock {
+            $script:IsWindowsPlatform | Should -Be -ExpectedValue ([bool]$IsWindows)
             Mock -CommandName Get-BridgeUnixPathMeta -MockWith { [pscustomobject]@{ OwnerUid = 1000; CurrentUid = 1000; Mode = 0x192 } }
             Test-BridgeOwnedPrivatePath -Path $JournalFile | Should -BeFalse
 
@@ -1120,6 +1121,8 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
                 $script:PendingCheckpointBySnapshot.Count | Should -Be -ExpectedValue 16
                 Save-BridgePendingSnapshot -ResolvedSnapshot (Join-Path -Path $Dir -ChildPath 'mem-cap-16.json') -CheckpointState @($cachedRec) -Configuration $Cfg
                 $script:PendingCheckpointBySnapshot.Count | Should -Be -ExpectedValue 1
+                Clear-BridgePendingSnapshot -ResolvedSnapshot (Join-Path -Path $Dir -ChildPath 'mem-cap-16.json') -Configuration $Cfg
+                $script:PendingCheckpointBySnapshot.Count | Should -Be -ExpectedValue 0
                 $script:PendingCheckpointBySnapshot.Clear()
 
                 $env:IsLegacyPowerShell = 'true'
@@ -1146,5 +1149,24 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
                 $env:IsLegacyPowerShell = $savedLegacy
             }
         }
+    }
+
+    It -Name 'Skips Resolve-BridgeDeferredSnapshot when Update-BridgeStatus has no deferred openings' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+        $snapFile = Join-Path -Path $caseDir -ChildPath 'no-deferred.json'
+        $cfgNoDef = New-BridgeConfiguration -LogDirectory $caseDir
+        $base = $cfgNoDef.Urls.BaseImage.TrimEnd('/')
+        $openState = @(
+            [pscustomobject]@{ GefyraName = $cfgNoDef.BridgeNames.poseidonia; GefyraStatus = $cfgNoDef.Statuses.Open; ImageUrl = "$base/image-bridge-open-no-schedule.php?1"; ImageHash = $null },
+            [pscustomobject]@{ GefyraName = $cfgNoDef.BridgeNames.isthmia; GefyraStatus = $cfgNoDef.Statuses.Open; ImageUrl = "$base/image-bridge-open-no-schedule.php?1"; ImageHash = $null }
+        )
+        ConvertTo-Json -InputObject $openState -Depth 5 | Set-Content -LiteralPath $snapFile -Encoding utf8BOM
+
+        Mock -ModuleName BridgeWatcher -CommandName Get-BridgeStatus -MockWith { return $openState }
+        Mock -ModuleName BridgeWatcher -CommandName Resolve-BridgeDeferredSnapshot -MockWith { throw 'Should not invoke Resolve-BridgeDeferredSnapshot when DeferredOpenings is empty' }
+
+        $null = Update-BridgeStatus -OutputFile $snapFile -ApiKey 'a' -PoUserKey 'u' -PoApiKey 'k' -Configuration $cfgNoDef
+        Should -Invoke -ModuleName BridgeWatcher -CommandName Resolve-BridgeDeferredSnapshot -Times 0 -Exactly -Scope It
     }
 }

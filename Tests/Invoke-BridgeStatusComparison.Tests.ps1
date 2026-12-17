@@ -1097,6 +1097,13 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
             }
         }
         Get-BridgeOpenObservationCount -Bridge $bridgeWithoutCount -ExpectedStatus $script:Config.Statuses.Open | Should -Be -ExpectedValue 0
+        $bridgeMismatchedStatus = [PSCustomObject]@{
+            Observation = [PSCustomObject]@{
+                Status               = $script:Config.Statuses.ClosedForMaintenance
+                ConsecutiveOpenCount = 3
+            }
+        }
+        Get-BridgeOpenObservationCount -Bridge $bridgeMismatchedStatus -ExpectedStatus $script:Config.Statuses.Open | Should -Be -ExpectedValue 0
         $minimalConfig = [PSCustomObject]@{ Defaults = [PSCustomObject]@{} }
         Get-BridgeReopenConfirmPollCount -Configuration $minimalConfig -PropertyName 'ScheduledReopenConfirmPolls' -Fallback 2 | Should -Be -ExpectedValue 2
     }

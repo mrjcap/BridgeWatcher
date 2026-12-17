@@ -534,7 +534,10 @@ function Get-BridgeOpenObservationCount {
         [Parameter()][AllowNull()][string]$ExpectedStatus
     )
     $observation = Get-BridgeOptionalProperty -InputObject $Bridge -PropertyName 'Observation'
-    if ($null -eq $observation -or (Get-BridgeOptionalProperty -InputObject $observation -PropertyName 'Status') -ne $ExpectedStatus) {
+    if ($null -eq $observation) {
+        return 0
+    }
+    if ((Get-BridgeOptionalProperty -InputObject $observation -PropertyName 'Status') -ne $ExpectedStatus) {
         return 0
     }
     $rawCount = Get-BridgeOptionalProperty -InputObject $observation -PropertyName 'ConsecutiveOpenCount'
