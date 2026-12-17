@@ -293,5 +293,51 @@ unresolvable TimezoneIds|{"Defaults":{"TimezoneIds":["Invalid/Zone"]}}|*Timezone
                 Resolve-BridgeFirstNonEmptyString -Candidates @('', '   ') | Should -BeExactly -ExpectedValue ''
             }
         }
+
+        It -Name 'Accepts exact upper bounds in Assert-BridgeConfigurationDefault, rejects non-string URLs in Test-BridgeHttpsUrl, and honors IsLegacyPowerShell in Import-BridgeConfigurationOverride' -Test {
+            $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $caseDir -Force
+            $maxCfgPath = Join-Path -Path $caseDir -ChildPath 'max-bounds.json'
+            Set-Content -LiteralPath $maxCfgPath -Value '{"Defaults":{"IntervalSeconds":3600,"MaxIterations":1000,"MaxConsecutiveFailures":1440,"HttpRequestTimeout":3600,"MaxWaitTimeMinutes":120,"JsonDepth":20,"ScheduledReopenConfirmPolls":20,"UnreadableScheduleReopenPolls":20}}' -Encoding utf8
+
+            $maxCfg = New-BridgeConfiguration -ConfigurationPath $maxCfgPath
+            $maxCfg.Defaults.IntervalSeconds | Should -Be -ExpectedValue 3600
+            $maxCfg.Defaults.JsonDepth | Should -Be -ExpectedValue 20
+
+            $savedLegacy = $env:IsLegacyPowerShell
+            try {
+                InModuleScope -ModuleName BridgeWatcher -Parameters @{ CfgPath = $maxCfgPath } -ScriptBlock {
+                    Test-BridgeHttpsUrl -Url 12345 | Should -BeFalse
+                    Test-BridgeHttpsUrl -Url ([pscustomobject]@{ Value = 'https://example.com' }) | Should -BeFalse
+
+                    $script:NoEnumCaptured = [System.Collections.Generic.List[bool]]::new()
+                    Mock -CommandName ConvertFrom-Json -MockWith {
+                        param([string]$InputObject, [switch]$NoEnumerate)
+                        $null = $InputObject
+                        $script:NoEnumCaptured.Add([bool]$NoEnumerate)
+                        return [pscustomobject]@{ Defaults = [pscustomobject]@{ JsonDepth = 10 } }
+                    }
+
+                    $baseCfg = New-BridgeConfiguration
+                    $env:IsLegacyPowerShell = 'true'
+                    $null = Import-BridgeConfigurationOverride -Config $baseCfg -ConfigurationPath $CfgPath
+                    $env:IsLegacyPowerShell = 'false'
+                    $null = Import-BridgeConfigurationOverride -Config $baseCfg -ConfigurationPath $CfgPath
+                    Remove-Item -Path 'Env:IsLegacyPowerShell' -ErrorAction SilentlyContinue
+                    $null = Import-BridgeConfigurationOverride -Config $baseCfg -ConfigurationPath $CfgPath
+
+                    $script:NoEnumCaptured.Count | Should -Be -ExpectedValue 3
+                    $script:NoEnumCaptured[0] | Should -BeFalse
+                    $script:NoEnumCaptured[1] | Should -BeTrue
+                    $script:NoEnumCaptured[2] | Should -BeTrue
+                }
+            } finally {
+                if ($null -eq $savedLegacy) {
+                    Remove-Item -Path 'Env:IsLegacyPowerShell' -ErrorAction SilentlyContinue
+                } else {
+                    $env:IsLegacyPowerShell = $savedLegacy
+                }
+            }
+        }
     }
 }

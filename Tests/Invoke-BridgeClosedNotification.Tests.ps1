@@ -547,6 +547,29 @@ Describe -Name 'Invoke-BridgeClosedNotification' -Fixture {
             $content.Message | Should -Match -RegularExpression '01/01/2030 11:00'
         }
 
+        It -Name 'Classifies expired closures via either ScheduleState or ClosedFor and suppresses OpensIn and Note1 when Future or empty' -Test {
+            $entry = [pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = $script:Config.Statuses.ClosedWithSchedule }
+
+            $expByState = @{ ScheduleState = 'Expired'; From = '01/01/2020 10:00'; To = '01/01/2020 12:00'; ClosedFor = '2 ώρες'; OpensIn = '10 λεπτά'; Note1 = 'Ν1'; Note2 = '' }
+            $c1 = Get-BridgeScheduledNotificationContent -Entry $entry -OcrResult $expByState
+            $c1.Message | Should -Not -Match -RegularExpression 'Ανοίγει σε:'
+
+            $expByText = @{ ScheduleState = 'Active'; From = '01/01/2020 10:00'; To = '01/01/2020 12:00'; ClosedFor = 'Ολοκληρώθηκε'; OpensIn = '10 λεπτά'; Note1 = 'Ν1'; Note2 = '' }
+            $c2 = Get-BridgeScheduledNotificationContent -Entry $entry -OcrResult $expByText
+            $c2.Message | Should -Not -Match -RegularExpression 'Ανοίγει σε:'
+
+            $activeNoOpensIn = @{ ScheduleState = 'Active'; From = '01/01/2030 10:00'; To = '01/01/2030 12:00'; ClosedFor = '2 ώρες'; OpensIn = ''; Note1 = ''; Note2 = '' }
+            $c3 = Get-BridgeScheduledNotificationContent -Entry $entry -OcrResult $activeNoOpensIn
+            $c3.Message | Should -Not -Match -RegularExpression 'Ανοίγει σε:'
+            $c3.Message | Should -Not -Match -RegularExpression 'Σημείωση:'
+
+            $futureWithNotes = @{ ScheduleState = 'Future'; From = '01/01/2030 10:00'; To = '01/01/2030 12:00'; ClosedFor = '2 ώρες'; OpensIn = '3 ώρες'; Note1 = 'Προσωρινή'; Note2 = '' }
+            $c4 = Get-BridgeScheduledNotificationContent -Entry $entry -OcrResult $futureWithNotes
+            $c4.Title | Should -Match -RegularExpression 'θα κλείσει'
+            $c4.Message | Should -Not -Match -RegularExpression 'Ανοίγει σε:'
+            $c4.Message | Should -Not -Match -RegularExpression 'Σημείωση:'
+        }
+
     }
 
 }

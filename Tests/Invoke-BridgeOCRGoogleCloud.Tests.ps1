@@ -155,4 +155,14 @@ Describe -Name 'Invoke-BridgeOCRGoogleCloud' -Fixture {
         Mock -CommandName Invoke-BridgeOCRRequest -MockWith { throw 'Simulated OCR failure' }
         { Invoke-BridgeOCRGoogleCloud -Configuration $script:Config -ApiKey 'dummy' -ImageUri 'https://image.jpg' -Verbose -ErrorAction SilentlyContinue } | Should -Throw -ExpectedMessage 'Simulated OCR failure'
     }
+
+    It -Name 'Returns null cleanly without attaching ImageHash when ConvertFrom-BridgeOCRResult yields null' -Test {
+        $script:BridgeImageBytesByUrl.Clear()
+        Mock -CommandName Get-BridgeImageBuffer -MockWith { return [byte[]]@(1, 2, 3) }
+        Mock -CommandName Invoke-BridgeOCRRequest -MockWith { return @{ responses = @(@{}) } }
+        Mock -CommandName ConvertFrom-BridgeOCRResult -MockWith { return $null }
+
+        $res = Invoke-BridgeOCRGoogleCloud -Configuration $script:Config -ApiKey 'dummy' -ImageUri 'https://example.com/image.jpg'
+        $res | Should -BeNullOrEmpty
+    }
 }

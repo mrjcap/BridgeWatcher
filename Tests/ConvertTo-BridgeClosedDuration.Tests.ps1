@@ -144,6 +144,11 @@ Describe -Name 'ConvertTo-BridgeClosedDuration' -Fixture {
             $res | Should -Be -ExpectedValue 'άγνωστη διάρκεια'
         }
 
+        It -Name 'Returns less-than-1-minute text for exact zero duration without warning' -Test {
+            $res = ConvertTo-BridgeClosedDuration -Duration ([timespan]::Zero)
+            $res | Should -BeExactly -ExpectedValue 'λιγότερο από 1 λεπτό'
+        }
+
     }
 
 }

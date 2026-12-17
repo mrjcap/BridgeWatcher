@@ -161,6 +161,14 @@ Describe -Name 'Invoke-BridgeOpenedNotification' -Fixture {
             Should -Invoke -CommandName Write-Warning -Times 2 -Exactly -Scope It -ParameterFilter { $Message -like '*Log disk full*' }
         }
 
+        It -Name 'Skips null entries and non-Open entries without invoking Send-BridgePushover' -Test {
+            Mock -CommandName Send-BridgePushover -MockWith {}
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            $closedEntry = [pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = $script:Config.Statuses.ClosedForMaintenance }
+            Invoke-BridgeOpenedNotification -CurrentState @($null, $closedEntry) -PoUserKey 'u' -PoApiKey 'k' -Configuration $script:Config
+            Should -Invoke -CommandName Send-BridgePushover -Times 0 -Exactly -Scope It
+        }
+
     }
 
 }

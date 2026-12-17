@@ -367,6 +367,13 @@ Describe -Name 'Get-BridgeStatusMonitor' -Fixture {
             $err.Exception.InnerException.Message | Should -Match -RegularExpression 'Simulated non-terminating failure 2'
             $script:nonTermCount | Should -Be -ExpectedValue 2
         }
+
+        It -Name 'Does not raise MONITOR_LOOP_ALL_FAILED when zero iterations execute' -Test {
+            Mock -CommandName Test-BridgeMonitorIterationPending -MockWith { return $false }
+            Mock -CommandName Write-BridgeLog -MockWith {}
+
+            { Get-BridgeStatusMonitor -Configuration $script:Config -MaxIterations 1 -IntervalSeconds 1 -OutputFile "$TestDrive\zero-iter.json" -Action { 'noop' } } | Should -Not -Throw
+        }
     }
 }
 

@@ -205,6 +205,18 @@ Describe -Name 'Get-BridgeStatusFromHtml' -Fixture {
             }
             $entry = Resolve-BridgeLocationStatus -Location 'isthmia' -BridgeImages $images -StatusPatterns $stringPatterns -Timestamp '2025-04-18T08:00:00' -BaseUrl $script:Config.Urls.BaseImage -Configuration $script:Config
             $entry.GefyraStatus | Should -BeExactly -ExpectedValue $script:Config.Statuses.Open
+            $entry.PSObject.Properties['HasScheduleImage'] | Should -BeNullOrEmpty
+        }
+
+        It -Name 'Returns null from Find-BridgeStatusPatternMatch without out-of-bounds indexing under StrictMode' -Test {
+            $images = @([pscustomobject]@{ src = 'unrelated-image.jpg' })
+            $patterns = [ordered]@{ ($script:Config.Statuses.Open) = 'image-bridge-open-no-schedule\.php' }
+            Set-StrictMode -Version Latest
+            try {
+                (Find-BridgeStatusPatternMatch -BridgeImages $images -StatusPatterns $patterns) | Should -BeNullOrEmpty
+            } finally {
+                Set-StrictMode -Off
+            }
         }
 
     }
