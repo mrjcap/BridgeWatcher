@@ -1179,6 +1179,151 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
         (Get-BridgeOptionalProperty -InputObject $openRec -PropertyName 'MinimumTo') | Should -BeNullOrEmpty
         (Get-BridgeOptionalProperty -InputObject $schedRec -PropertyName 'MinimumTo') | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
     }
+
+    It -Name 'Honors custom ScheduledReopenConfirmPolls and UnreadableScheduleReopenPolls thresholds from Configuration.Defaults' -Test {
+        $customCfg = New-BridgeConfiguration
+        $customCfg.Defaults.ScheduledReopenConfirmPolls = [int]4
+        $customCfg.Defaults.UnreadableScheduleReopenPolls = [long]5
+
+        Get-BridgeReopenConfirmPollCount -Configuration $customCfg -PropertyName 'ScheduledReopenConfirmPolls' -Fallback 2 | Should -Be -ExpectedValue 4
+        Get-BridgeReopenConfirmPollCount -Configuration $customCfg -PropertyName 'UnreadableScheduleReopenPolls' -Fallback 3 | Should -Be -ExpectedValue 5
+
+        $bn = $customCfg.BridgeNames.isthmia
+        $schedPrevPoll3 = [PSCustomObject]@{
+            GefyraName   = $bn
+            GefyraStatus = $customCfg.Statuses.ClosedWithSchedule
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+            ImageHash    = 'h1'
+            To           = '01/01/2020 12:00'
+            Observation  = [PSCustomObject]@{ Status = $customCfg.Statuses.Open; ReopeningConfirmed = $false; ConsecutiveOpenCount = 2 }
+        }
+        $openCurr = [PSCustomObject]@{
+            GefyraName       = $bn
+            GefyraStatus     = $customCfg.Statuses.Open
+            ImageUrl         = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?2'
+            HasScheduleImage = $false
+            Timestamp        = '2030-01-15T12:00:00Z'
+        }
+        $deferredMap = @{}
+        $deferredEvents = @(Invoke-BridgeStatusComparison -PreviousState @($schedPrevPoll3) -CurrentState @($openCurr) -Configuration $customCfg -DeferredOpenings $deferredMap)
+        $deferredEvents.Count | Should -Be -ExpectedValue 0
+        $deferredMap.ContainsKey($bn) | Should -BeTrue
+
+        $schedPrevPoll4 = [PSCustomObject]@{
+            GefyraName   = $bn
+            GefyraStatus = $customCfg.Statuses.ClosedWithSchedule
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+            ImageHash    = 'h1'
+            To           = '01/01/2020 12:00'
+            Observation  = [PSCustomObject]@{ Status = $customCfg.Statuses.Open; ReopeningConfirmed = $false; ConsecutiveOpenCount = 3 }
+        }
+        $openCurr4 = [PSCustomObject]@{
+            GefyraName       = $bn
+            GefyraStatus     = $customCfg.Statuses.Open
+            ImageUrl         = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?3'
+            HasScheduleImage = $false
+            Timestamp        = '2030-01-15T12:05:00Z'
+        }
+        $confirmedEvents = @(Invoke-BridgeStatusComparison -PreviousState @($schedPrevPoll4) -CurrentState @($openCurr4) -Configuration $customCfg)
+        $confirmedEvents.Count | Should -Be -ExpectedValue 1
+        $confirmedEvents[0].Type | Should -BeExactly -ExpectedValue 'Opened'
+
+        $unreadablePrevPoll4 = [PSCustomObject]@{
+            GefyraName   = $bn
+            GefyraStatus = $customCfg.Statuses.ClosedWithSchedule
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+            ImageHash    = 'h1'
+            Observation  = [PSCustomObject]@{ Status = $customCfg.Statuses.Open; ReopeningConfirmed = $false; ConsecutiveOpenCount = 3 }
+        }
+        $openUnreadable4 = [PSCustomObject]@{
+            GefyraName       = $bn
+            GefyraStatus     = $customCfg.Statuses.Open
+            ImageUrl         = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?4'
+            HasScheduleImage = $false
+            Timestamp        = '2030-01-15T12:10:00Z'
+        }
+        $unreadableDeferred = @(Invoke-BridgeStatusComparison -PreviousState @($unreadablePrevPoll4) -CurrentState @($openUnreadable4) -Configuration $customCfg)
+        $unreadableDeferred.Count | Should -Be -ExpectedValue 0
+
+        $unreadablePrevPoll5 = [PSCustomObject]@{
+            GefyraName   = $bn
+            GefyraStatus = $customCfg.Statuses.ClosedWithSchedule
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+            ImageHash    = 'h1'
+            Observation  = [PSCustomObject]@{ Status = $customCfg.Statuses.Open; ReopeningConfirmed = $false; ConsecutiveOpenCount = 4 }
+        }
+        $openUnreadable5 = [PSCustomObject]@{
+            GefyraName       = $bn
+            GefyraStatus     = $customCfg.Statuses.Open
+            ImageUrl         = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?5'
+            HasScheduleImage = $false
+            Timestamp        = '2030-01-15T12:15:00Z'
+        }
+        $unreadableConfirmed = @(Invoke-BridgeStatusComparison -PreviousState @($unreadablePrevPoll5) -CurrentState @($openUnreadable5) -Configuration $customCfg)
+        $unreadableConfirmed.Count | Should -Be -ExpectedValue 1
+        $unreadableConfirmed[0].Type | Should -BeExactly -ExpectedValue 'Opened'
+    }
+
+    It -Name 'Enforces empty-previous, same-path, and query-index boundaries in Test-BridgeCleanOpenPage' -Test {
+        $cleanNoQuery = [PSCustomObject]@{ ImageUrl = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php'; HasScheduleImage = $false }
+        $schedNoQuery = [PSCustomObject]@{ ImageUrl = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php' }
+
+        Test-BridgeCleanOpenPage -PreviousBridge $schedNoQuery -CurrentBridge $cleanNoQuery | Should -BeTrue
+        Test-BridgeCleanOpenPage -PreviousBridge ([PSCustomObject]@{ ImageUrl = '' }) -CurrentBridge $cleanNoQuery | Should -BeFalse
+        Test-BridgeCleanOpenPage -PreviousBridge ([PSCustomObject]@{ ImageUrl = '?1' }) -CurrentBridge $cleanNoQuery | Should -BeFalse
+        Test-BridgeCleanOpenPage -PreviousBridge $schedNoQuery -CurrentBridge ([PSCustomObject]@{ ImageUrl = '?/image-bridge-open-no-schedule.php'; HasScheduleImage = $false }) | Should -BeFalse
+
+        $cleanQuery1 = [PSCustomObject]@{ ImageUrl = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?1' }
+        $cleanQuery2 = [PSCustomObject]@{ ImageUrl = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?2'; HasScheduleImage = $false }
+        Test-BridgeCleanOpenPage -PreviousBridge $cleanQuery1 -CurrentBridge $cleanQuery2 | Should -BeFalse
+    }
+
+    It -Name 'Falls back to first name match in Find-BridgeRecordByName and safely guards null arguments in Copy-BridgePreviousOcrProperty' -Test {
+        $bn = $script:Config.BridgeNames.isthmia
+        $first = [PSCustomObject]@{ GefyraName = $bn; GefyraStatus = $script:Config.Statuses.ClosedWithSchedule; Marker = 'first' }
+        $second = [PSCustomObject]@{ GefyraName = $bn; GefyraStatus = $script:Config.Statuses.Open; Marker = 'second' }
+
+        $found = Find-BridgeRecordByName -Records @($first, $second) -Name $bn -PreferredStatus $script:Config.Statuses.ClosedForMaintenance
+        $found | Should -Not -BeNullOrEmpty
+        $found.Marker | Should -BeExactly -ExpectedValue 'first'
+
+        Set-StrictMode -Version Latest
+        try {
+            $targetOnly = [PSCustomObject]@{}
+            Copy-BridgePreviousOcrProperty -PreviousBridge $null -CurrentBridge $targetOnly -PropertyNames @('To')
+            (Get-BridgeOptionalProperty -InputObject $targetOnly -PropertyName 'To') | Should -BeNullOrEmpty
+
+            $sourceOnly = [PSCustomObject]@{ To = '15/01/2030 12:00' }
+            { Copy-BridgePreviousOcrProperty -PreviousBridge $sourceOnly -CurrentBridge $null -PropertyNames @('To') } | Should -Not -Throw
+        } finally {
+            Set-StrictMode -Off
+        }
+    }
+
+    It -Name 'Tracks multiset counts and left-only removals accurately in Get-BridgeRawComparisonDiff' -Test {
+        $recA = [PSCustomObject]@{
+            GefyraName   = 'Ισθμία'
+            GefyraStatus = $script:Config.Statuses.Open
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?1'
+        }
+        $recB = [PSCustomObject]@{
+            GefyraName   = 'Ποσειδωνία'
+            GefyraStatus = $script:Config.Statuses.ClosedForMaintenance
+            ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-closed.php?1'
+        }
+
+        $diffMoreCurr = Get-BridgeRawComparisonDiff -PreviousStateArray @($recA, $recA) -CurrentStateArray @($recA, $recA, $recA) -Configuration $script:Config
+        @($diffMoreCurr | Where-Object -Property SideIndicator -EQ -Value '==').Count | Should -Be -ExpectedValue 2
+        @($diffMoreCurr | Where-Object -Property SideIndicator -EQ -Value '=>').Count | Should -Be -ExpectedValue 1
+        @($diffMoreCurr | Where-Object -Property SideIndicator -EQ -Value '<=').Count | Should -Be -ExpectedValue 0
+
+        $diffMorePrev = Get-BridgeRawComparisonDiff -PreviousStateArray @($recA, $recA, $recB) -CurrentStateArray @($recA) -Configuration $script:Config
+        @($diffMorePrev | Where-Object -Property SideIndicator -EQ -Value '==').Count | Should -Be -ExpectedValue 1
+        @($diffMorePrev | Where-Object -Property SideIndicator -EQ -Value '=>').Count | Should -Be -ExpectedValue 0
+        @($diffMorePrev | Where-Object -Property SideIndicator -EQ -Value '<=').Count | Should -Be -ExpectedValue 2
+        @($diffMorePrev | Where-Object -FilterScript { $_.SideIndicator -eq '<=' -and $_.GefyraName -eq 'Ισθμία' }).Count | Should -Be -ExpectedValue 1
+        @($diffMorePrev | Where-Object -FilterScript { $_.SideIndicator -eq '<=' -and $_.GefyraName -eq 'Ποσειδωνία' }).Count | Should -Be -ExpectedValue 1
+    }
 }
 }
 
