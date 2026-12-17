@@ -14,171 +14,6 @@ Describe -Name 'Daemon Lifecycle and Container Sandbox E2E Harness (DaemonOperat
 
         <#
         .SYNOPSIS
-        Allocates an unused loopback TCP port on 127.0.0.1.
-
-        .DESCRIPTION
-        Binds a temporary TcpListener on port 0, reads the assigned port, and stops the listener cleanly.
-        #>
-        function script:Get-SandboxLoopbackPort {
-            [CmdletBinding()]
-            [OutputType([int])]
-            param()
-
-            $tcp = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
-            try {
-                $tcp.Start()
-                return ([System.Net.IPEndPoint]$tcp.LocalEndpoint).Port
-            } finally {
-                $tcp.Stop()
-            }
-        }
-
-        <#
-        .SYNOPSIS
-        Starts an isolated loopback HTTP stub server for child-process daemon E2E runs.
-
-        .DESCRIPTION
-        Serves scripted Canal, Vision OCR, and Pushover responses and records every Pushover payload and HTTP route hit across child pwsh processes.
-
-        .PARAMETER Port
-        Loopback TCP port to listen on.
-        #>
-        function script:Start-SandboxHttpServer {
-            [CmdletBinding()]
-            [OutputType([hashtable])]
-            param(
-                [Parameter(Mandatory)][int]$Port
-            )
-
-            $state = [System.Collections.Concurrent.ConcurrentDictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
-            $state['CanalQueue'] = [System.Collections.Concurrent.ConcurrentQueue[hashtable]]::new()
-            $state['DefaultCanal'] = @{ StatusCode = 200; ContentType = 'text/html; charset=utf-8'; BodyBytes = $script:HtmlFixtureBytes }
-            $state['ImageBytes'] = $script:PngFixtureBytes
-            $state['VisionBytes'] = $script:VisionFixtureBytes
-            $requests = [System.Collections.Concurrent.ConcurrentQueue[hashtable]]::new()
-
-            $listener = [System.Net.HttpListener]::new()
-            $listener.Prefixes.Add("http://127.0.0.1:$Port/")
-            $listener.Start()
-
-            $runspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
-            $runspace.Open()
-            $ps = [powershell]::Create()
-            $ps.Runspace = $runspace
-            $null = $ps.AddScript({
-                param($ListenerObj, $ServerState, $RequestLog)
-                while ($ListenerObj.IsListening) {
-                    $ctx = $null
-                    try {
-                        $ctx = $ListenerObj.GetContext()
-                    } catch {
-                        break
-                    }
-                    try {
-                        $req = $ctx.Request
-                        $bodyText = ''
-                        if ($req.HasEntityBody) {
-                            $reader = [System.IO.StreamReader]::new($req.InputStream, [System.Text.Encoding]::UTF8)
-                            try {
-                                $bodyText = $reader.ReadToEnd()
-                            } finally {
-                                $reader.Dispose()
-                            }
-                        }
-                        $path = $req.Url.AbsolutePath
-                        $RequestLog.Enqueue(@{
-                            Method = $req.HttpMethod
-                            Path   = $path
-                            Body   = $bodyText
-                        })
-
-                        $statusCode = 200
-                        $contentType = 'text/plain; charset=utf-8'
-                        [byte[]]$outBytes = [byte[]]@()
-
-                        if ($path -eq '/dioriga/') {
-                            $nextCanal = $null
-                            $q = $ServerState['CanalQueue']
-                            if (-not $q.TryDequeue([ref]$nextCanal)) {
-                                $nextCanal = $ServerState['DefaultCanal']
-                            }
-                            $statusCode = [int]$nextCanal.StatusCode
-                            $contentType = [string]$nextCanal.ContentType
-                            $outBytes = [byte[]]$nextCanal.BodyBytes
-                        } elseif ($path -like '/dioriga/image-*') {
-                            $statusCode = 200
-                            $contentType = 'image/png'
-                            $outBytes = [byte[]]$ServerState['ImageBytes']
-                        } elseif ($path -eq '/v1/images:annotate') {
-                            $statusCode = 200
-                            $contentType = 'application/json; charset=utf-8'
-                            $outBytes = [byte[]]$ServerState['VisionBytes']
-                        } elseif ($path -eq '/1/messages.json') {
-                            $statusCode = 200
-                            $contentType = 'application/json; charset=utf-8'
-                            $outBytes = [System.Text.Encoding]::UTF8.GetBytes('{"status":1,"request":"sandbox-ok"}')
-                        } else {
-                            $statusCode = 404
-                            $outBytes = [System.Text.Encoding]::UTF8.GetBytes('not found')
-                        }
-
-                        $resp = $ctx.Response
-                        $resp.StatusCode = $statusCode
-                        $resp.ContentType = $contentType
-                        $resp.ContentLength64 = $outBytes.Length
-                        if ($outBytes.Length -gt 0) {
-                            $resp.OutputStream.Write($outBytes, 0, $outBytes.Length)
-                        }
-                        $resp.OutputStream.Close()
-                        $resp.Close()
-                    } catch {
-                        try { $ctx.Response.Abort() } catch { $null = $_ }
-                    }
-                }
-            }).AddArgument($listener).AddArgument($state).AddArgument($requests)
-            $asyncHandle = $ps.BeginInvoke()
-
-            return @{
-                BaseUrl     = "http://127.0.0.1:$Port"
-                Listener    = $listener
-                Runspace    = $runspace
-                PowerShell  = $ps
-                AsyncHandle = $asyncHandle
-                State       = $state
-                Requests    = $requests
-            }
-        }
-
-        <#
-        .SYNOPSIS
-        Stops and disposes the sandbox loopback HTTP server.
-
-        .DESCRIPTION
-        Closes the HttpListener and disposes its background PowerShell and Runspace instances.
-
-        .PARAMETER Server
-        Server handle returned by Start-SandboxHttpServer.
-        #>
-        function script:Stop-SandboxHttpServer {
-            [CmdletBinding()]
-            param(
-                [Parameter(Mandatory)][hashtable]$Server
-            )
-
-            try {
-                if ($Server.Listener.IsListening) { $Server.Listener.Stop() }
-            } catch {
-                $null = $_
-            }
-            try { $Server.Listener.Close() } catch { $null = $_ }
-            try { $Server.PowerShell.Stop() } catch { $null = $_ }
-            try { $Server.PowerShell.Dispose() } catch { $null = $_ }
-            try { $Server.Runspace.Close() } catch { $null = $_ }
-            try { $Server.Runspace.Dispose() } catch { $null = $_ }
-        }
-
-        <#
-        .SYNOPSIS
         Runs run.ps1 inside an isolated child pwsh OS process with controlled environment variables.
 
         .DESCRIPTION
@@ -267,43 +102,74 @@ if (`$LASTEXITCODE -ne 0) {
 
         <#
         .SYNOPSIS
-        Drains recorded requests from the sandbox HTTP server.
+        Writes a sandbox daemon override JSON file and executes run.ps1 in an isolated child process.
 
         .DESCRIPTION
-        Dequeues all recorded HTTP requests into an array for assertions.
+        Generates a configuration JSON targeting the local loopback stub server with optional MaxIterations and LogDirectory overrides and launches run.ps1 with standard sandbox environment variables.
 
-        .PARAMETER Server
-        Active sandbox server handle.
+        .PARAMETER ConfigFileName
+        File name to write inside CaseRoot for BRIDGEWATCHER_CONFIG_PATH.
+
+        .PARAMETER MaxIterations
+        Number of monitor iterations for the child daemon run.
+
+        .PARAMETER LogDirectory
+        Optional LogDirectory override inside Configuration.Defaults.
         #>
-        function script:Get-SandboxRecordedRequest {
+        function script:Invoke-SandboxDaemonScenario {
             [CmdletBinding()]
-            [OutputType([hashtable[]])]
+            [OutputType([PSCustomObject])]
             param(
-                [Parameter(Mandatory)][hashtable]$Server
+                [Parameter(Mandatory)][string]$ConfigFileName,
+                [Parameter()][int]$MaxIterations = 1,
+                [Parameter()][string]$LogDirectory = ''
             )
 
-            $items = [System.Collections.Generic.List[hashtable]]::new()
-            $row = $null
-            while ($Server.Requests.TryDequeue([ref]$row)) {
-                $items.Add($row)
+            $defaults = @{
+                IntervalSeconds        = 1
+                MaxIterations          = $MaxIterations
+                MaxConsecutiveFailures = 2
+                HttpRequestTimeout     = 5
             }
-            return $items.ToArray()
+            if (-not [string]::IsNullOrWhiteSpace($LogDirectory)) {
+                $defaults['LogDirectory'] = $LogDirectory
+            }
+            $cfgPath = Join-Path -Path $script:CaseRoot -ChildPath $ConfigFileName
+            $cfgJson = @{
+                Urls = @{
+                    Source      = "$($script:SandboxServer.BaseUrl)/dioriga/"
+                    BaseImage   = "$($script:SandboxServer.BaseUrl)/dioriga"
+                    OCRApi      = "$($script:SandboxServer.BaseUrl)/v1/images:annotate"
+                    PushoverApi = "$($script:SandboxServer.BaseUrl)/1/messages.json"
+                }
+                Defaults = $defaults
+            } | ConvertTo-Json -Depth 5
+            Set-Content -LiteralPath $cfgPath -Value $cfgJson -Encoding utf8
+
+            return Invoke-DaemonChildProcess -WorkDir $script:CaseRoot -EnvVars @{
+                BRIDGEWATCHER_SECRETS_DIR = $script:SecretsDir
+                BRIDGEWATCHER_OUT         = $script:OutDir
+                BRIDGEWATCHER_PENDING_DIR = $script:PendingDir
+                BRIDGEWATCHER_CONFIG_PATH = $cfgPath
+            }
         }
 
-        $script:SandboxPort = Get-SandboxLoopbackPort
-        $script:SandboxServer = Start-SandboxHttpServer -Port $script:SandboxPort
+        $script:SandboxServer = Start-BridgeLoopbackHttpServer
+        $script:SandboxServer.DefaultRoutes['/dioriga/image-*'] = @{ StatusCode = 200; ContentType = 'image/png'; BodyBytes = $script:PngFixtureBytes }
+        $script:SandboxServer.DefaultRoutes['/v1/images:annotate'] = @{ StatusCode = 200; ContentType = 'application/json; charset=utf-8'; BodyBytes = $script:VisionFixtureBytes }
+        $script:SandboxServer.DefaultRoutes['/1/messages.json'] = @{ StatusCode = 200; ContentType = 'application/json; charset=utf-8'; BodyBytes = [System.Text.Encoding]::UTF8.GetBytes('{"status":1,"request":"sandbox-ok"}') }
     }
 
     AfterAll -Scriptblock {
         if ($null -ne $script:SandboxServer) {
-            Stop-SandboxHttpServer -Server $script:SandboxServer
+            Stop-BridgeLoopbackHttpServer -Server $script:SandboxServer
         }
     }
 
     BeforeEach -Scriptblock {
-        $null = Get-SandboxRecordedRequest -Server $script:SandboxServer
-        $script:SandboxServer.State['CanalQueue'] = [System.Collections.Concurrent.ConcurrentQueue[hashtable]]::new()
-        $script:SandboxServer.State['DefaultCanal'] = @{ StatusCode = 200; ContentType = 'text/html; charset=utf-8'; BodyBytes = $script:HtmlFixtureBytes }
+        $null = Clear-BridgeLoopbackRequestLog -Server $script:SandboxServer
+        Set-BridgeLoopbackRoute -Server $script:SandboxServer -RoutePath '/dioriga/' -Responses @()
+        $script:SandboxServer.DefaultRoutes['/dioriga/'] = @{ StatusCode = 200; ContentType = 'text/html; charset=utf-8'; BodyBytes = $script:HtmlFixtureBytes }
         $script:CaseRoot = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $script:CaseRoot -Force
         $script:SecretsDir = Join-Path -Path $script:CaseRoot -ChildPath 'secrets'
@@ -318,29 +184,7 @@ if (`$LASTEXITCODE -ne 0) {
     }
 
     It -Name 'Scenario 1: Clean finite daemon run exits 0, writes valid status.json, logs, and delivers Pushover payloads' -Test {
-        $cfgPath = Join-Path -Path $script:CaseRoot -ChildPath 'cfg.json'
-        $cfgJson = @{
-            Urls = @{
-                Source      = "$($script:SandboxServer.BaseUrl)/dioriga/"
-                BaseImage   = "$($script:SandboxServer.BaseUrl)/dioriga"
-                OCRApi      = "$($script:SandboxServer.BaseUrl)/v1/images:annotate"
-                PushoverApi = "$($script:SandboxServer.BaseUrl)/1/messages.json"
-            }
-            Defaults = @{
-                IntervalSeconds        = 1
-                MaxIterations          = 1
-                MaxConsecutiveFailures = 2
-                HttpRequestTimeout     = 5
-            }
-        } | ConvertTo-Json -Depth 5
-        Set-Content -LiteralPath $cfgPath -Value $cfgJson -Encoding utf8
-
-        $res = Invoke-DaemonChildProcess -WorkDir $script:CaseRoot -EnvVars @{
-            BRIDGEWATCHER_SECRETS_DIR = $script:SecretsDir
-            BRIDGEWATCHER_OUT         = $script:OutDir
-            BRIDGEWATCHER_PENDING_DIR = $script:PendingDir
-            BRIDGEWATCHER_CONFIG_PATH = $cfgPath
-        }
+        $res = Invoke-SandboxDaemonScenario -ConfigFileName 'cfg.json' -MaxIterations 1
 
         $res.ExitCode | Should -Be -ExpectedValue 0
         $snapPath = Join-Path -Path $script:OutDir -ChildPath 'bridge_status.json'
@@ -348,37 +192,14 @@ if (`$LASTEXITCODE -ne 0) {
         $logFiles = @(Get-ChildItem -LiteralPath $script:OutDir -Filter 'BridgeWatcher-*.log' -File)
         $logFiles.Count | Should -BeGreaterOrEqual -ExpectedValue 1
 
-        $reqs = @(Get-SandboxRecordedRequest -Server $script:SandboxServer)
+        $reqs = @(Clear-BridgeLoopbackRequestLog -Server $script:SandboxServer)
         $pushReqs = @($reqs | Where-Object -FilterScript { $_.Path -eq '/1/messages.json' })
         $pushReqs.Count | Should -BeGreaterOrEqual -ExpectedValue 1
     }
 
     It -Name 'Scenario 2: Config override LogDirectory redirects status.json and logs away from BRIDGEWATCHER_OUT' -Test {
         $overrideOut = Join-Path -Path $script:CaseRoot -ChildPath 'custom-logs'
-        $cfgPath = Join-Path -Path $script:CaseRoot -ChildPath 'override-cfg.json'
-        $cfgJson = @{
-            Urls = @{
-                Source      = "$($script:SandboxServer.BaseUrl)/dioriga/"
-                BaseImage   = "$($script:SandboxServer.BaseUrl)/dioriga"
-                OCRApi      = "$($script:SandboxServer.BaseUrl)/v1/images:annotate"
-                PushoverApi = "$($script:SandboxServer.BaseUrl)/1/messages.json"
-            }
-            Defaults = @{
-                IntervalSeconds        = 1
-                MaxIterations          = 1
-                MaxConsecutiveFailures = 2
-                HttpRequestTimeout     = 5
-                LogDirectory           = $overrideOut
-            }
-        } | ConvertTo-Json -Depth 5
-        Set-Content -LiteralPath $cfgPath -Value $cfgJson -Encoding utf8
-
-        $res = Invoke-DaemonChildProcess -WorkDir $script:CaseRoot -EnvVars @{
-            BRIDGEWATCHER_SECRETS_DIR = $script:SecretsDir
-            BRIDGEWATCHER_OUT         = $script:OutDir
-            BRIDGEWATCHER_PENDING_DIR = $script:PendingDir
-            BRIDGEWATCHER_CONFIG_PATH = $cfgPath
-        }
+        $res = Invoke-SandboxDaemonScenario -ConfigFileName 'override-cfg.json' -MaxIterations 1 -LogDirectory $overrideOut
 
         $res.ExitCode | Should -Be -ExpectedValue 0
         Test-Path -LiteralPath (Join-Path -Path $overrideOut -ChildPath 'bridge_status.json') -PathType Leaf | Should -BeTrue
@@ -401,39 +222,17 @@ if (`$LASTEXITCODE -ne 0) {
 
         $res.ExitCode | Should -Not -Be -ExpectedValue 0
         $res.StdErr | Should -Match -RegularExpression 'One or more secrets are missing or empty'
-        @(Get-SandboxRecordedRequest -Server $script:SandboxServer).Count | Should -Be -ExpectedValue 0
+        @(Clear-BridgeLoopbackRequestLog -Server $script:SandboxServer).Count | Should -Be -ExpectedValue 0
     }
 
     It -Name 'Scenario 4: Transient outage recovers and resets consecutive failure counter before finishing cleanly' -Test {
-        $q = [System.Collections.Concurrent.ConcurrentQueue[hashtable]]::new()
-        $q.Enqueue(@{ StatusCode = 404; ContentType = 'text/plain'; BodyBytes = [System.Text.Encoding]::UTF8.GetBytes('down-1') })
-        $q.Enqueue(@{ StatusCode = 200; ContentType = 'text/html; charset=utf-8'; BodyBytes = $script:HtmlFixtureBytes })
-        $q.Enqueue(@{ StatusCode = 404; ContentType = 'text/plain'; BodyBytes = [System.Text.Encoding]::UTF8.GetBytes('down-2') })
-        $script:SandboxServer.State['CanalQueue'] = $q
+        Set-BridgeLoopbackRoute -Server $script:SandboxServer -RoutePath '/dioriga/' -Responses @(
+            @{ StatusCode = 404; ContentType = 'text/plain'; BodyBytes = [System.Text.Encoding]::UTF8.GetBytes('down-1') }
+            @{ StatusCode = 200; ContentType = 'text/html; charset=utf-8'; BodyBytes = $script:HtmlFixtureBytes }
+            @{ StatusCode = 404; ContentType = 'text/plain'; BodyBytes = [System.Text.Encoding]::UTF8.GetBytes('down-2') }
+        )
 
-        $cfgPath = Join-Path -Path $script:CaseRoot -ChildPath 'outage-cfg.json'
-        $cfgJson = @{
-            Urls = @{
-                Source      = "$($script:SandboxServer.BaseUrl)/dioriga/"
-                BaseImage   = "$($script:SandboxServer.BaseUrl)/dioriga"
-                OCRApi      = "$($script:SandboxServer.BaseUrl)/v1/images:annotate"
-                PushoverApi = "$($script:SandboxServer.BaseUrl)/1/messages.json"
-            }
-            Defaults = @{
-                IntervalSeconds        = 1
-                MaxIterations          = 3
-                MaxConsecutiveFailures = 2
-                HttpRequestTimeout     = 5
-            }
-        } | ConvertTo-Json -Depth 5
-        Set-Content -LiteralPath $cfgPath -Value $cfgJson -Encoding utf8
-
-        $res = Invoke-DaemonChildProcess -WorkDir $script:CaseRoot -EnvVars @{
-            BRIDGEWATCHER_SECRETS_DIR = $script:SecretsDir
-            BRIDGEWATCHER_OUT         = $script:OutDir
-            BRIDGEWATCHER_PENDING_DIR = $script:PendingDir
-            BRIDGEWATCHER_CONFIG_PATH = $cfgPath
-        }
+        $res = Invoke-SandboxDaemonScenario -ConfigFileName 'outage-cfg.json' -MaxIterations 3
 
         $res.ExitCode | Should -Be -ExpectedValue 0
         $snapPath = Join-Path -Path $script:OutDir -ChildPath 'bridge_status.json'
@@ -441,34 +240,12 @@ if (`$LASTEXITCODE -ne 0) {
     }
 
     It -Name 'Scenario 5: Repeated fatal errors trigger crash escalation Pushover Priority 1 alert and exit code 1' -Test {
-        $script:SandboxServer.State['DefaultCanal'] = @{ StatusCode = 404; ContentType = 'text/plain'; BodyBytes = [System.Text.Encoding]::UTF8.GetBytes('hard-down') }
+        $script:SandboxServer.DefaultRoutes['/dioriga/'] = @{ StatusCode = 404; ContentType = 'text/plain'; BodyBytes = [System.Text.Encoding]::UTF8.GetBytes('hard-down') }
 
-        $cfgPath = Join-Path -Path $script:CaseRoot -ChildPath 'crash-cfg.json'
-        $cfgJson = @{
-            Urls = @{
-                Source      = "$($script:SandboxServer.BaseUrl)/dioriga/"
-                BaseImage   = "$($script:SandboxServer.BaseUrl)/dioriga"
-                OCRApi      = "$($script:SandboxServer.BaseUrl)/v1/images:annotate"
-                PushoverApi = "$($script:SandboxServer.BaseUrl)/1/messages.json"
-            }
-            Defaults = @{
-                IntervalSeconds        = 1
-                MaxIterations          = 4
-                MaxConsecutiveFailures = 2
-                HttpRequestTimeout     = 5
-            }
-        } | ConvertTo-Json -Depth 5
-        Set-Content -LiteralPath $cfgPath -Value $cfgJson -Encoding utf8
-
-        $res = Invoke-DaemonChildProcess -WorkDir $script:CaseRoot -EnvVars @{
-            BRIDGEWATCHER_SECRETS_DIR = $script:SecretsDir
-            BRIDGEWATCHER_OUT         = $script:OutDir
-            BRIDGEWATCHER_PENDING_DIR = $script:PendingDir
-            BRIDGEWATCHER_CONFIG_PATH = $cfgPath
-        }
+        $res = Invoke-SandboxDaemonScenario -ConfigFileName 'crash-cfg.json' -MaxIterations 4
 
         $res.ExitCode | Should -Be -ExpectedValue 1
-        $reqs = @(Get-SandboxRecordedRequest -Server $script:SandboxServer)
+        $reqs = @(Clear-BridgeLoopbackRequestLog -Server $script:SandboxServer)
         $crashAlerts = @($reqs | Where-Object -FilterScript { $_.Path -eq '/1/messages.json' -and $_.Body -match 'BridgeWatcher\+Alert|BridgeWatcher%20Alert' })
         $crashAlerts.Count | Should -Be -ExpectedValue 1
         $crashAlerts[0].Body | Should -Match -RegularExpression 'priority=1'

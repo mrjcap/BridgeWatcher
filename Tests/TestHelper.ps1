@@ -480,3 +480,250 @@ function global:Invoke-BridgeRuntimeInvariantCheck {
     }
     return $true
 }
+
+<#
+.SYNOPSIS
+Allocates an unused loopback TCP port on 127.0.0.1.
+
+.DESCRIPTION
+Briefly binds a TcpListener to port 0 on loopback, captures the assigned port, and stops the listener cleanly.
+#>
+function global:Get-BridgeLoopbackPort {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param()
+
+    $tcp = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    try {
+        $tcp.Start()
+        return ([System.Net.IPEndPoint]$tcp.LocalEndpoint).Port
+    } finally {
+        $tcp.Stop()
+    }
+}
+
+<#
+.SYNOPSIS
+Starts a background loopback HttpListener serving scripted cassettes and default route responses.
+
+.DESCRIPTION
+Launches an HttpListener inside a dedicated PowerShell runspace that pops per-route queued cassettes, falls back to exact or wildcard DefaultRoutes entries, and records every incoming HTTP request.
+
+.PARAMETER Port
+Optional loopback TCP port to bind; allocates a free port when omitted or zero.
+#>
+function global:Start-BridgeLoopbackHttpServer {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Test helper starting an isolated loopback HTTP stub server')]
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter()][int]$Port = 0
+    )
+
+    if ($Port -le 0) {
+        $Port = Get-BridgeLoopbackPort
+    }
+
+    $routes = [System.Collections.Concurrent.ConcurrentDictionary[string, System.Collections.Concurrent.ConcurrentQueue[hashtable]]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $defaultRoutes = [System.Collections.Concurrent.ConcurrentDictionary[string, hashtable]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $requests = [System.Collections.Concurrent.ConcurrentQueue[hashtable]]::new()
+    $listener = [System.Net.HttpListener]::new()
+    $listener.Prefixes.Add("http://127.0.0.1:$Port/")
+    $listener.Start()
+
+    $runspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+    $runspace.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $runspace
+    $null = $ps.AddScript({
+        param($ListenerObj, $RouteMap, $DefaultMap, $RequestLog)
+        while ($ListenerObj.IsListening) {
+            $ctx = $null
+            try {
+                $ctx = $ListenerObj.GetContext()
+            } catch {
+                break
+            }
+            try {
+                $req = $ctx.Request
+                $bodyText = ''
+                if ($req.HasEntityBody) {
+                    $reader = [System.IO.StreamReader]::new($req.InputStream, [System.Text.Encoding]::UTF8)
+                    try {
+                        $bodyText = $reader.ReadToEnd()
+                    } finally {
+                        $reader.Dispose()
+                    }
+                }
+                $hdrVal = [string]$req.Headers['X-Goog-Api-Key']
+                $pathKey = $req.Url.AbsolutePath
+                $RequestLog.Enqueue(@{
+                    Method = $req.HttpMethod
+                    Path   = $pathKey
+                    Query  = $req.Url.Query
+                    ApiKey = $hdrVal
+                    Body   = $bodyText
+                })
+
+                $queue = $null
+                $cassette = $null
+                if ($RouteMap.TryGetValue($pathKey, [ref]$queue)) {
+                    $null = $queue.TryDequeue([ref]$cassette)
+                }
+                if ($null -eq $cassette) {
+                    $null = $DefaultMap.TryGetValue($pathKey, [ref]$cassette)
+                }
+                if ($null -eq $cassette) {
+                    foreach ($entry in $DefaultMap.GetEnumerator()) {
+                        if ($entry.Key.Contains('*') -and $pathKey -like $entry.Key) {
+                            $cassette = $entry.Value
+                            break
+                        }
+                    }
+                }
+                if ($null -eq $cassette) {
+                    $cassette = @{
+                        StatusCode  = 404
+                        ContentType = 'text/plain; charset=utf-8'
+                        BodyBytes   = [System.Text.Encoding]::UTF8.GetBytes('no cassette queued')
+                        Headers     = @{}
+                        Truncate    = $false
+                    }
+                }
+
+                $resp = $ctx.Response
+                $resp.StatusCode = [int]$cassette.StatusCode
+                if ($cassette.ContainsKey('ContentType') -and -not [string]::IsNullOrWhiteSpace([string]$cassette.ContentType)) {
+                    $resp.ContentType = [string]$cassette.ContentType
+                }
+                if ($cassette.ContainsKey('Headers') -and $null -ne $cassette.Headers) {
+                    foreach ($hk in $cassette.Headers.Keys) {
+                        $resp.Headers[$hk] = [string]$cassette.Headers[$hk]
+                    }
+                }
+                if ($cassette.ContainsKey('Truncate') -and $cassette.Truncate) {
+                    $resp.ContentLength64 = 1024
+                    $partial = [byte[]]@(0x89, 0x50, 0x4E, 0x47)
+                    $resp.OutputStream.Write($partial, 0, $partial.Length)
+                    $resp.OutputStream.Flush()
+                    $resp.Abort()
+                } else {
+                    [byte[]]$outBytes = if ($cassette.ContainsKey('BodyBytes') -and $null -ne $cassette.BodyBytes) {
+                        [byte[]]$cassette.BodyBytes
+                    } else {
+                        [byte[]]@()
+                    }
+                    $resp.ContentLength64 = $outBytes.Length
+                    if ($outBytes.Length -gt 0) {
+                        $resp.OutputStream.Write($outBytes, 0, $outBytes.Length)
+                    }
+                    $resp.OutputStream.Close()
+                    $resp.Close()
+                }
+            } catch {
+                try { $ctx.Response.Abort() } catch { $null = $_ }
+            }
+        }
+    }).AddArgument($listener).AddArgument($routes).AddArgument($defaultRoutes).AddArgument($requests)
+    $asyncHandle = $ps.BeginInvoke()
+
+    return @{
+        BaseUrl       = "http://127.0.0.1:$Port"
+        Port          = $Port
+        Listener      = $listener
+        Runspace      = $runspace
+        PowerShell    = $ps
+        AsyncHandle   = $asyncHandle
+        Routes        = $routes
+        DefaultRoutes = $defaultRoutes
+        Requests      = $requests
+    }
+}
+
+<#
+.SYNOPSIS
+Stops and disposes a background loopback HttpListener test server.
+
+.DESCRIPTION
+Closes the HttpListener and disposes its background PowerShell and Runspace instances cleanly.
+
+.PARAMETER Server
+Hashtable handle returned by Start-BridgeLoopbackHttpServer.
+#>
+function global:Stop-BridgeLoopbackHttpServer {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Test helper stopping an isolated loopback HTTP stub server')]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Server
+    )
+
+    try {
+        if ($Server.Listener.IsListening) {
+            $Server.Listener.Stop()
+        }
+    } catch {
+        $null = $_
+    }
+    try { $Server.Listener.Close() } catch { $null = $_ }
+    try { $Server.PowerShell.Stop() } catch { $null = $_ }
+    try { $Server.PowerShell.Dispose() } catch { $null = $_ }
+    try { $Server.Runspace.Close() } catch { $null = $_ }
+    try { $Server.Runspace.Dispose() } catch { $null = $_ }
+}
+
+<#
+.SYNOPSIS
+Queues one or more scripted HTTP responses for a loopback server route path.
+
+.DESCRIPTION
+Replaces any queued responses on RoutePath with the ordered cassette descriptors provided.
+
+.PARAMETER Server
+Active loopback server handle from Start-BridgeLoopbackHttpServer.
+
+.PARAMETER RoutePath
+Absolute URI path such as /dioriga/ or /1/messages.json.
+
+.PARAMETER Responses
+Ordered array of cassette response hashtables.
+#>
+function global:Set-BridgeLoopbackRoute {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Test helper configuring routes on an isolated loopback HTTP stub server')]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Server,
+        [Parameter(Mandatory)][string]$RoutePath,
+        [Parameter()][AllowEmptyCollection()][hashtable[]]$Responses = @()
+    )
+
+    $q = [System.Collections.Concurrent.ConcurrentQueue[hashtable]]::new()
+    foreach ($r in $Responses) {
+        $q.Enqueue($r)
+    }
+    $Server.Routes[$RoutePath] = $q
+}
+
+<#
+.SYNOPSIS
+Drains and returns recorded incoming HTTP requests from a loopback test server.
+
+.DESCRIPTION
+Dequeues all recorded HTTP request entries from the server's concurrent queue into an array.
+
+.PARAMETER Server
+Active loopback server handle from Start-BridgeLoopbackHttpServer.
+#>
+function global:Clear-BridgeLoopbackRequestLog {
+    [CmdletBinding()]
+    [OutputType([hashtable[]])]
+    param(
+        [Parameter(Mandatory)][hashtable]$Server
+    )
+
+    $drained = [System.Collections.Generic.List[hashtable]]::new()
+    $item = $null
+    while ($Server.Requests.TryDequeue([ref]$item)) {
+        $drained.Add($item)
+    }
+    return $drained.ToArray()
+}
