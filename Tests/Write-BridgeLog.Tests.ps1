@@ -496,6 +496,15 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         $script:BridgeLogBatchDirByPath.Clear()
         $script:BridgeLogBatchByPath['c:\temp\mixedcase.log'] = [System.Collections.Generic.List[string]]::new()
         $null = Get-BridgeLogBatchPendingItem -LogPath 'c:\temp\mixedcase.log'
+        if ($script:BridgeLogIsWindows) {
+            $script:BridgeLogBatchActivePath | Should -BeNullOrEmpty
+        } else {
+            $script:BridgeLogBatchActivePath | Should -BeExactly -ExpectedValue 'C:\Temp\MixedCase.log'
+        }
+        $script:BridgeLogBatchActivePath = 'C:\Temp\MixedCase.log'
+        $script:BridgeLogBatchActiveList = [System.Collections.Generic.List[string]]::new()
+        $script:BridgeLogBatchByPath['C:\Temp\Other.log'] = [System.Collections.Generic.List[string]]::new()
+        $null = Get-BridgeLogBatchPendingItem -LogPath 'C:\Temp\Other.log'
         $script:BridgeLogBatchActivePath | Should -BeExactly -ExpectedValue 'C:\Temp\MixedCase.log'
         $script:BridgeLogBatchActivePath = $null
         $script:BridgeLogBatchActiveList = $null
@@ -556,11 +565,19 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
             $createdDriveC = $true
         }
         try {
-            foreach ($rooted in @('C:\', 'C:/logs', '/')) {
+            foreach ($rooted in @('C:\', 'C:/logs')) {
                 $script:BridgeLogLastRawDir = $null
                 $script:BridgeLogLastResolvedDir = $null
                 $null = Resolve-BridgeLogDirectory -RawLogDirectory $rooted
                 $script:BridgeLogLastRawDir | Should -BeExactly -ExpectedValue $rooted
+            }
+            $script:BridgeLogLastRawDir = $null
+            $script:BridgeLogLastResolvedDir = $null
+            $null = Resolve-BridgeLogDirectory -RawLogDirectory '/'
+            if ($script:BridgeLogIsWindows) {
+                $script:BridgeLogLastRawDir | Should -BeNullOrEmpty
+            } else {
+                $script:BridgeLogLastRawDir | Should -BeExactly -ExpectedValue '/'
             }
             foreach ($relative in @('ab', 'C:rel', 'ab/sub', 'sub\dir')) {
                 $script:BridgeLogLastRawDir = $null
@@ -630,7 +647,12 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
             $script:BridgeLogBatchActivePath = (Join-Path -Path $caseSubUpper -ChildPath "BRIDGEWATCHER-$([DateTime]::Now.ToString('yyyy-MM-dd')).LOG")
             $script:BridgeLogBatchActiveList = [System.Collections.Generic.List[string]]::new()
             Write-BridgeLog -Configuration $cfgLower -Stage 'Ανάλυση' -Message 'case-batch' -Level 'Verbose'
-            Should -Invoke -CommandName Add-BridgeLogBatchEntry -Times 1 -Exactly -Scope It
+            if ($script:BridgeLogIsWindows) {
+                $script:BridgeLogBatchActiveList.Count | Should -Be -ExpectedValue 1
+                Should -Invoke -CommandName Add-BridgeLogBatchEntry -Times 0 -Exactly -Scope It
+            } else {
+                Should -Invoke -CommandName Add-BridgeLogBatchEntry -Times 1 -Exactly -Scope It
+            }
         } finally {
             $script:BridgeLogBatchActivePath = $null
             $script:BridgeLogBatchActiveList = $null

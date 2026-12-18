@@ -174,6 +174,16 @@ Describe -Name 'Wave 4 Adversarial Hardening Regression Suite' -Fixture {
                     $snapErr = $_.Exception.GetType().Name
                 }
 
+                <#
+                .SYNOPSIS
+                Probes Resolve-BridgeConfirmPreference inside a test cmdlet context.
+
+                .DESCRIPTION
+                Invokes Resolve-BridgeConfirmPreference with the active PSCmdlet and supplied BoundMap for Wave-4 regression assertions.
+
+                .PARAMETER BoundMap
+                Simulated bound parameter dictionary forwarded to Resolve-BridgeConfirmPreference.
+                #>
                 function Invoke-W4ConfirmProbe {
                     [CmdletBinding()]
                     param(

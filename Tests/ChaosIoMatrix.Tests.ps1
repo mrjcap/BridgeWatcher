@@ -127,13 +127,13 @@ Describe -Name 'Deterministic Fault-Injection and Chaos I/O Matrix' -Fixture {
             $journalPath = Join-Path -Path $dir -ChildPath 'retry-ok.pending.json'
             $moveState = @{ Calls = 0 }
 
-            Mock -ModuleName BridgeWatcher -CommandName Move-Item -MockWith {
-                param($LiteralPath, $Destination)
+            Mock -ModuleName BridgeWatcher -CommandName Move-BridgeFileAtomic -MockWith {
+                param($SourcePath, $DestinationPath)
                 $moveState.Calls++
                 if ($moveState.Calls -eq 1) {
                     throw [System.IO.IOException]::new('Transient sharing violation on attempt 1')
                 }
-                [System.IO.File]::Move($LiteralPath, $Destination, $true)
+                [System.IO.File]::Move($SourcePath, $DestinationPath, $true)
             }.GetNewClosure()
 
             InModuleScope -ModuleName BridgeWatcher -Parameters @{ J = $journalPath } -ScriptBlock {
@@ -153,7 +153,7 @@ Describe -Name 'Deterministic Fault-Injection and Chaos I/O Matrix' -Fixture {
             $journalPath = Join-Path -Path $dir -ChildPath 'retry-fail.pending.json'
             $moveState = @{ Calls = 0 }
 
-            Mock -ModuleName BridgeWatcher -CommandName Move-Item -MockWith {
+            Mock -ModuleName BridgeWatcher -CommandName Move-BridgeFileAtomic -MockWith {
                 $moveState.Calls++
                 throw [System.IO.IOException]::new('Persistent sharing violation')
             }.GetNewClosure()
@@ -220,13 +220,13 @@ Describe -Name 'Deterministic Fault-Injection and Chaos I/O Matrix' -Fixture {
                 }
                 [System.IO.File]::Move($SourcePath, $DestinationPath, $true)
             }.GetNewClosure()
-            Mock -ModuleName BridgeWatcher -CommandName Move-Item -MockWith {
-                param($LiteralPath, $Destination)
-                if ($Destination -like '*.pending.json' -and $faults.MoveFailsLeft -gt 0) {
+            Mock -ModuleName BridgeWatcher -CommandName Move-BridgeFileAtomic -MockWith {
+                param($SourcePath, $DestinationPath)
+                if ($DestinationPath -like '*.pending.json' -and $faults.MoveFailsLeft -gt 0) {
                     $faults.MoveFailsLeft--
                     throw [System.IO.IOException]::new('Chaos journal transient move fault')
                 }
-                [System.IO.File]::Move($LiteralPath, $Destination, $true)
+                [System.IO.File]::Move($SourcePath, $DestinationPath, $true)
             }.GetNewClosure()
 
             { Update-BridgeStatus @script:ChaosUpdate } | Should -Throw -ExpectedMessage '*Chaos primary replace fault*'
