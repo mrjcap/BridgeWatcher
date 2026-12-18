@@ -544,7 +544,7 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         Set-Content -LiteralPath $boundaryLog -Value 'keep' -Encoding utf8
         Set-Content -LiteralPath $boundaryLock -Value '' -Encoding utf8
         (Get-Item -LiteralPath $boundaryLog).LastWriteTime = $exactCutoff
-        (Get-Item -LiteralPath $boundaryLock).LastWriteTime = $exactCutoff
+        (Get-Item -LiteralPath $boundaryLock -Force).LastWriteTime = $exactCutoff
         Mock -CommandName Get-Date -MockWith { return $fixedNow }
         Remove-BridgeExpiredLogFile -LogDirectory $retDir -RetentionDays 7
         Test-Path -LiteralPath $boundaryLog | Should -BeTrue
