@@ -33,7 +33,21 @@
                 </TableColumnItem>
                 <TableColumnItem>
                 <ScriptBlock>
-                    [DateTime]::Parse($_.Timestamp).ToString('yyyy-MM-dd HH:mm')
+                    $tsProp = $_.PSObject.Properties['Timestamp']
+                    $ts = if ($null -ne $tsProp) { $tsProp.Value } else { $null }
+                    if ($ts -is [datetimeoffset] -or $ts -is [datetime]) {
+                        $ts.ToString('yyyy-MM-dd HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
+                    } elseif ($null -ne $ts) {
+                        $rawTs = ([string]$ts).Trim()
+                        $normalizedTs = $rawTs -replace '(\.\d{7})\d+', '$1'
+                        $isoFormats = [string[]]@('o', 'yyyy-MM-ddTHH:mm:ssK', 'yyyy-MM-ddTHH:mm:ss.FFFFFFFK', 'yyyy-MM-ddTHH:mm:ss', 'yyyy-MM-ddTHH:mm:ss.FFFFFFF', 'yyyy-MM-dd HH:mm:ssK', 'yyyy-MM-dd HH:mm:ss.FFFFFFFK', 'yyyy-MM-dd HH:mm:ss', 'yyyy-MM-dd HH:mm')
+                        $dto = [datetimeoffset]::MinValue
+                        if ([datetimeoffset]::TryParseExact($normalizedTs, $isoFormats, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$dto)) {
+                            $dto.ToString('yyyy-MM-dd HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
+                        } else {
+                            [string]$ts
+                        }
+                    }
                 </ScriptBlock>
                 </TableColumnItem>
             </TableColumnItems>

@@ -126,6 +126,60 @@ Describe -Name 'ConvertTo-BridgeTimeRange' -Fixture {
             $result.To | Should -Be -ExpectedValue ([datetime]::ParseExact('15/01/2030 12:00:45', 'dd/MM/yyyy HH:mm:ss', $null))
             $result.ClosedFor | Should -Be -ExpectedValue ([timespan]'02:00:30')
         }
+
+        It -Name 'Rejects malformed To after a range connector and handles multi-word Greek connectors' -Test {
+            ConvertTo-BridgeTimeRange -Lines @('Ανακοίνωση 15/01/2030 08:00 Από 15/01/2030 10:00 έως 15/01/2030 12.00') | Should -BeNullOrEmpty
+
+            $greekRes = ConvertTo-BridgeTimeRange -Lines @('Ανακοίνωση 15/01/2030 08:00 Από 15/01/2030 10:00 έως και 15/01/2030 12:00 Εκτύπωση 15/01/2030 08:05')
+            $greekRes | Should -Not -BeNullOrEmpty
+            $greekRes.From.ToString('HH:mm') | Should -BeExactly -ExpectedValue '10:00'
+            $greekRes.To.ToString('HH:mm') | Should -BeExactly -ExpectedValue '12:00'
+        }
+
+        It -Name 'Preserves autumn DST fall-back fold crossings and falls back cleanly when timezone IDs fail' -Test {
+            $fold45 = ConvertTo-BridgeTimeRange -Lines @('Από 25/10/2026 03:30 έως 25/10/2026 03:15')
+            $fold45 | Should -Not -BeNullOrEmpty
+            $fold45.From.ToString('HH:mm') | Should -BeExactly -ExpectedValue '03:30'
+            $fold45.To.ToString('HH:mm') | Should -BeExactly -ExpectedValue '03:15'
+            $fold45.ClosedFor | Should -Be -ExpectedValue ([timespan]::FromMinutes(45))
+
+            $fold60 = ConvertTo-BridgeTimeRange -Lines @('Από 25/10/2026 03:30 έως 25/10/2026 03:30') -TimezoneIds $null
+            $fold60 | Should -Not -BeNullOrEmpty
+            $fold60.ClosedFor | Should -Be -ExpectedValue ([timespan]::FromMinutes(60))
+
+            $diffDayReversed = ConvertTo-BridgeTimeRange -Lines @('26/10/2026 03:30', '25/10/2026 03:15')
+            $diffDayReversed.From.Day | Should -Be -ExpectedValue 25
+            $diffDayReversed.To.Day | Should -Be -ExpectedValue 26
+
+            ConvertTo-BridgeTimeRange -Lines @('Από 25/10/2026 03:30 έως 25/10/2026 03:30') -TimezoneIds @('NoSuch/Zone') | Should -BeNullOrEmpty
+        }
+
+        It -Name 'Parses single-digit dates and hours, 24:00 end-of-day, and multi-range OCR notices' -Test {
+            $singleDigit = ConvertTo-BridgeTimeRange -Lines @('5/4/2026 9:30 - 5/4/2026 10:30')
+            $singleDigit | Should -Not -BeNullOrEmpty
+            $singleDigit.From.ToString('dd/MM/yyyy HH:mm') | Should -BeExactly -ExpectedValue '05/04/2026 09:30'
+            $singleDigit.To.ToString('dd/MM/yyyy HH:mm') | Should -BeExactly -ExpectedValue '05/04/2026 10:30'
+
+            $midnight24 = ConvertTo-BridgeTimeRange -Lines @('10/04/2026 22:00 - 10/04/2026 24:00')
+            $midnight24 | Should -Not -BeNullOrEmpty
+            $midnight24.To.ToString('dd/MM/yyyy HH:mm') | Should -BeExactly -ExpectedValue '11/04/2026 00:00'
+            $midnight24.ClosedFor | Should -Be -ExpectedValue ([timespan]::FromHours(2))
+
+            $multiFuture = ConvertTo-BridgeTimeRange -Lines @('15/01/2030 08:00 - 15/01/2030 09:00 και 15/01/2030 14:00 - 15/01/2030 15:00')
+            $multiFuture | Should -Not -BeNullOrEmpty
+            $multiFuture.From.ToString('HH:mm') | Should -BeExactly -ExpectedValue '08:00'
+            $multiFuture.To.ToString('HH:mm') | Should -BeExactly -ExpectedValue '15:00'
+
+            $multiMixed = ConvertTo-BridgeTimeRange -Lines @('01/01/2020 08:00 - 01/01/2020 09:00 και 15/01/2030 14:00 - 15/01/2030 15:00')
+            $multiMixed.From.Year | Should -Be -ExpectedValue 2030
+            $multiMixed.To.ToString('HH:mm') | Should -BeExactly -ExpectedValue '15:00'
+
+            $multiExpired = ConvertTo-BridgeTimeRange -Lines @('01/01/2020 08:00 - 01/01/2020 09:00 και 01/01/2020 14:00 - 01/01/2020 15:00') -TimezoneIds @('NoSuch/Zone')
+            $multiExpired.From.ToString('HH:mm') | Should -BeExactly -ExpectedValue '14:00'
+            $multiExpired.To.ToString('HH:mm') | Should -BeExactly -ExpectedValue '15:00'
+
+            ConvertTo-BridgeTimeRange -Lines @('15/01/2030 08:00 - 15/01/2030 08:00 και 15/01/2030 14:00 - 15/01/2030 15:00') | Should -BeNullOrEmpty
+        }
     }
 
 }
