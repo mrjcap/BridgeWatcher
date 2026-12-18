@@ -339,5 +339,67 @@ unresolvable TimezoneIds|{"Defaults":{"TimezoneIds":["Invalid/Zone"]}}|*Timezone
                 }
             }
         }
+
+        It -Name 'Rejects 0-byte configuration files with ArgumentException and normalizes scalar TimezoneIds to string array' -Test {
+            $zeroPath = Join-Path -Path $TestDrive -ChildPath "zero-$([guid]::NewGuid().ToString('N')).json"
+            [System.IO.File]::WriteAllText($zeroPath, '')
+            $err = $null
+            try { $null = New-BridgeConfiguration -ConfigurationPath $zeroPath } catch { $err = $_ }
+            $err | Should -Not -BeNullOrEmpty
+            $err.Exception | Should -BeOfType -ExpectedType ([System.ArgumentException])
+
+            $scalarPath = Join-Path -Path $TestDrive -ChildPath "scalar-tz-$([guid]::NewGuid().ToString('N')).json"
+            Set-Content -LiteralPath $scalarPath -Value '{"Defaults":{"TimezoneIds":"UTC"}}' -Encoding utf8
+            $cfgScalar = New-BridgeConfiguration -ConfigurationPath $scalarPath
+            $cfgScalar.Defaults.TimezoneIds | Should -BeOfType -ExpectedType ([string])
+            ($cfgScalar.Defaults.TimezoneIds -is [string[]]) | Should -BeTrue
+            $cfgScalar.Defaults.TimezoneIds.Count | Should -Be -ExpectedValue 1
+        }
+
+        It -Name 'Handles empty PropertyName, typed non-string IDictionary, null dictionary values, and single-element arrays in Get-BridgeOptionalProperty' -Test {
+            InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
+                Get-BridgeOptionalProperty -InputObject ([pscustomobject]@{ a = 1 }) -PropertyName '' | Should -BeNullOrEmpty
+                $intDict = [System.Collections.Generic.Dictionary[int, string]]::new()
+                $intDict[1] = 'x'
+                Get-BridgeOptionalProperty -InputObject $intDict -PropertyName 'a' | Should -BeNullOrEmpty
+
+                $ht = @{ missingNull = $null; items = @('only') }
+                Get-BridgeOptionalProperty -InputObject $ht -PropertyName 'missingNull' | Should -BeNullOrEmpty
+                $htArr = Get-BridgeOptionalProperty -InputObject $ht -PropertyName 'items'
+                ($htArr -is [array]) | Should -BeTrue
+                $htArr.Count | Should -Be -ExpectedValue 1
+                $htArr[0] | Should -BeExactly -ExpectedValue 'only'
+
+                $objArr = Get-BridgeOptionalProperty -InputObject ([pscustomobject]@{ items = @('only') }) -PropertyName 'items'
+                ($objArr -is [array]) | Should -BeTrue
+                $objArr.Count | Should -Be -ExpectedValue 1
+                $objArr[0] | Should -BeExactly -ExpectedValue 'only'
+            }
+        }
+
+        It -Name 'Resolves user-writable LocalApplicationData or temp fallback log directories without climbing above Private' -Test {
+            InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
+                $fromLocal = Resolve-BridgeDefaultLogDirectory -LocalAppData 'C:\Users\demo\AppData\Local'
+                $fromLocal | Should -BeExactly -ExpectedValue ([System.IO.Path]::Combine('C:\Users\demo\AppData\Local', 'BridgeWatcher', 'logs'))
+
+                $fromTemp = Resolve-BridgeDefaultLogDirectory -LocalAppData ''
+                $fromTemp | Should -BeExactly -ExpectedValue ([System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'BridgeWatcher', 'logs'))
+                [System.IO.Path]::IsPathRooted($fromTemp) | Should -BeTrue
+
+                $prevEap = $ErrorActionPreference
+                $cfgFile = Join-Path -Path $TestDrive -ChildPath 'eap-override.json'
+                '{}' | Set-Content -LiteralPath $cfgFile -Encoding utf8
+                try {
+                    $ErrorActionPreference = 'Continue'
+                    Mock -CommandName Get-Content -MockWith {
+                        Write-Error -Message 'read non-terminating' -ErrorAction ([string]$PesterBoundParameters['ErrorAction'])
+                        return '{"Defaults":{"IntervalSeconds":60}}'
+                    }
+                    { Read-BridgeConfigurationOverrideJson -ConfigurationPath $cfgFile } | Should -Throw
+                } finally {
+                    $ErrorActionPreference = $prevEap
+                }
+            }
+        }
     }
 }

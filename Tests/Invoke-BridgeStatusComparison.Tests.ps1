@@ -1331,6 +1331,37 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
         @($diffMorePrev | Where-Object -FilterScript { $_.SideIndicator -eq '<=' -and $_.GefyraName -eq 'Ισθμία' }).Count | Should -Be -ExpectedValue 1
         @($diffMorePrev | Where-Object -FilterScript { $_.SideIndicator -eq '<=' -and $_.GefyraName -eq 'Ποσειδωνία' }).Count | Should -Be -ExpectedValue 1
     }
+
+    It -Name 'Preserves array types and case-insensitive comparisons across property and diff helpers' -Test {
+        $dictVal = Get-BridgeOptionalProperty -InputObject @{ Items = @('single') } -PropertyName 'Items'
+        $dictVal -is [object[]] | Should -BeTrue
+        $dictVal.Count | Should -Be -ExpectedValue 1
+
+        $objVal = Get-BridgeOptionalProperty -InputObject ([PSCustomObject]@{ Items = @('single') }) -PropertyName 'Items'
+        $objVal -is [object[]] | Should -BeTrue
+        $objVal.Count | Should -Be -ExpectedValue 1
+
+        $prevLower = [PSCustomObject]@{ to = '15/01/2030 12:00'; GefyraName = 'Ισθμία' }
+        $currEmpty = [PSCustomObject]@{ GefyraName = 'Ισθμία' }
+        Copy-BridgePreviousOcrProperty -PreviousBridge $prevLower -CurrentBridge $currEmpty -PropertyNames $script:BridgeComparisonOcrProps
+        (Get-BridgeOptionalProperty -InputObject $currEmpty -PropertyName 'to') | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
+
+        $singleRec = [PSCustomObject]@{ GefyraName = 'Isthmia'; GefyraStatus = $script:Config.Statuses.Open }
+        $cold = Get-BridgeRawComparisonDiff -PreviousStateArray @() -CurrentStateArray @($singleRec) -Configuration $script:Config
+        $cold -is [object[]] | Should -BeTrue
+        $cold.Count | Should -Be -ExpectedValue 1
+
+        $caseRec = [PSCustomObject]@{ GefyraName = 'isthmia'; GefyraStatus = $script:Config.Statuses.Open }
+        $matched = Get-BridgeRawComparisonDiff -PreviousStateArray @($singleRec) -CurrentStateArray @($caseRec) -Configuration $script:Config
+        $matched -is [object[]] | Should -BeTrue
+        $matched.Count | Should -Be -ExpectedValue 1
+        $matched[0].SideIndicator | Should -BeExactly -ExpectedValue '=='
+
+        $removed = Get-BridgeRawComparisonDiff -PreviousStateArray @($singleRec) -CurrentStateArray @() -Configuration $script:Config
+        $removed -is [object[]] | Should -BeTrue
+        $removed.Count | Should -Be -ExpectedValue 1
+        $removed[0].SideIndicator | Should -BeExactly -ExpectedValue '<='
+    }
 }
 }
 

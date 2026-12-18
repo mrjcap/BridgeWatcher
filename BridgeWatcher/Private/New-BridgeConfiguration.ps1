@@ -137,9 +137,15 @@ function Test-BridgeHttpsUrl {
     param([object]$Url)
 
     $parsed = $null
-    return ($Url -is [string] -and [uri]::IsWellFormedUriString($Url, [UriKind]::Absolute) -and
+    if (-not ($Url -is [string] -and [uri]::IsWellFormedUriString($Url, [UriKind]::Absolute) -and
         [uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$parsed) -and
-        $parsed.Scheme -eq 'https' -and $parsed.Host -and [string]::IsNullOrEmpty($parsed.UserInfo))
+        $parsed.Scheme -eq 'https' -and $parsed.Host -and [string]::IsNullOrEmpty($parsed.UserInfo))) {
+        return $false
+    }
+    $afterScheme = $Url.Substring($Url.IndexOf('://') + 3)
+    $authorityEnd = $afterScheme.IndexOfAny([char[]]@('/', '?', '#'))
+    $rawAuthority = if ($authorityEnd -ge 0) { $afterScheme.Substring(0, $authorityEnd) } else { $afterScheme }
+    return ($rawAuthority.IndexOf('@') -lt 0)
 }
 
 <#
@@ -172,6 +178,48 @@ function Assert-BridgeConfigurationUrl {
 
 <#
 .SYNOPSIS
+Reads and deserializes a JSON configuration override file, validating that the root value is a JSON object.
+
+.DESCRIPTION
+Enforces file existence, non-empty content, and root PSCustomObject deserialization across PowerShell 7 and legacy compatibility paths.
+
+.PARAMETER ConfigurationPath
+The path to the JSON override file.
+#>
+function Read-BridgeConfigurationOverrideJson {
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$ConfigurationPath
+    )
+
+    if (-not (Test-Path -LiteralPath $ConfigurationPath -PathType Leaf)) {
+        throw [System.IO.FileNotFoundException]::new("Configuration file not found: $ConfigurationPath", $ConfigurationPath)
+    }
+    $rawJson = Get-Content -LiteralPath $ConfigurationPath -Raw -Encoding utf8 -ErrorAction Stop
+    $leadingTrimmed = if ($null -ne $rawJson) { [regex]::Replace($rawJson, '^(?:\s|//[^\r\n]*|/\*[\s\S]*?\*/)+', '') } else { '' }
+    if ([string]::IsNullOrWhiteSpace($leadingTrimmed) -or $leadingTrimmed.StartsWith('[')) {
+        throw [System.ArgumentException]::new("Configuration file must contain a JSON object: $ConfigurationPath", 'ConfigurationPath')
+    }
+    $isLegacy = $null -ne $env:IsLegacyPowerShell
+    $isLegacyPowerShell = if ($isLegacy) { $env:IsLegacyPowerShell -eq 'true' } else { $PSVersionTable.PSVersion.Major -lt 7 }
+    $convertFromJsonSplat = @{
+        InputObject = $rawJson
+    }
+    if (-not $isLegacyPowerShell -and (Get-Command -Name ConvertFrom-Json).Parameters.ContainsKey('NoEnumerate')) {
+        $convertFromJsonSplat['NoEnumerate'] = $true
+    }
+    $fileConfig = ConvertFrom-Json @convertFromJsonSplat
+    if ($null -eq $fileConfig -or $fileConfig.PSObject.BaseObject -isnot [System.Management.Automation.PSCustomObject]) {
+        throw [System.ArgumentException]::new("Configuration file must contain a JSON object: $ConfigurationPath", 'ConfigurationPath')
+    }
+    return $fileConfig
+}
+
+<#
+.SYNOPSIS
 Imports external JSON configuration overrides into a configuration object.
 
 .DESCRIPTION
@@ -195,22 +243,7 @@ function Import-BridgeConfigurationOverride {
         [string]$ConfigurationPath
     )
 
-    if (-not (Test-Path -LiteralPath $ConfigurationPath -PathType Leaf)) {
-        throw [System.IO.FileNotFoundException]::new("Configuration file not found: $ConfigurationPath", $ConfigurationPath)
-    }
-    $rawJson = Get-Content -LiteralPath $ConfigurationPath -Raw -Encoding utf8
-    $isLegacy = $null -ne $env:IsLegacyPowerShell
-    $isLegacyPowerShell = if ($isLegacy) { $env:IsLegacyPowerShell -eq 'true' } else { $PSVersionTable.PSVersion.Major -lt 7 }
-    $convertFromJsonSplat = @{
-        InputObject = $rawJson
-    }
-    if (-not $isLegacyPowerShell -and (Get-Command -Name ConvertFrom-Json).Parameters.ContainsKey('NoEnumerate')) {
-        $convertFromJsonSplat['NoEnumerate'] = $true
-    }
-    $fileConfig = ConvertFrom-Json @convertFromJsonSplat
-    if ($null -eq $fileConfig -or $fileConfig.PSObject.BaseObject -isnot [System.Management.Automation.PSCustomObject]) {
-        throw [System.ArgumentException]::new("Configuration file must contain a JSON object: $ConfigurationPath", 'ConfigurationPath')
-    }
+    $fileConfig = Read-BridgeConfigurationOverrideJson -ConfigurationPath $ConfigurationPath
     foreach ($section in @('Urls', 'Defaults')) {
         $sectionProp = $fileConfig.PSObject.Properties[$section]
         if ($null -eq $sectionProp -or $null -eq $sectionProp.Value) {
@@ -224,7 +257,30 @@ function Import-BridgeConfigurationOverride {
         }
     }
     Assert-BridgeConfigurationDefault -Defaults $Config.Defaults
+    $Config.Defaults.TimezoneIds = [string[]]@($Config.Defaults.TimezoneIds)
     Assert-BridgeConfigurationUrl -Urls $Config.Urls
+    $Config.Urls.BaseImage = ([uri]$Config.Urls.BaseImage).GetLeftPart([System.UriPartial]::Path).TrimEnd('/')
+}
+
+<#
+.SYNOPSIS
+Resolves a user-writable default log directory when no explicit log path or TestDrive is configured.
+
+.DESCRIPTION
+Prefers a BridgeWatcher logs subdirectory under LocalApplicationData and falls back to the system temporary directory so installations under read-only roots never climb into Program Files or produce relative paths.
+
+.PARAMETER LocalAppData
+The platform LocalApplicationData folder path, if available.
+#>
+function Resolve-BridgeDefaultLogDirectory {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter()][AllowNull()][AllowEmptyString()][string]$LocalAppData = ''
+    )
+
+    $baseDir = Resolve-BridgeFirstNonEmptyString -Candidates @($LocalAppData, [System.IO.Path]::GetTempPath())
+    return [System.IO.Path]::Combine($baseDir, 'BridgeWatcher', 'logs')
 }
 
 <#
@@ -278,15 +334,15 @@ function New-BridgeConfiguration {
 
     param(
         [Parameter()]
-        [ValidateNotNullOrEmpty()]
+        [ValidateScript({ -not [string]::IsNullOrWhiteSpace($_) })]
         [string]$BaseUrl,
 
         [Parameter()]
-        [ValidateNotNullOrEmpty()]
+        [ValidateScript({ -not [string]::IsNullOrWhiteSpace($_) })]
         [string]$OCRApiUrl,
 
         [Parameter()]
-        [ValidateNotNullOrEmpty()]
+        [ValidateScript({ -not [string]::IsNullOrWhiteSpace($_) })]
         [string]$PushoverApiUrl,
 
         [Parameter()]
@@ -310,23 +366,28 @@ function New-BridgeConfiguration {
 
     $hasTestDrive = Test-Path -Path 'TestDrive:\'
     $testDriveLog = if ($hasTestDrive) { 'TestDrive:\logs' } else { '' }
-    $defaultLogDir = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName($PSScriptRoot)), 'logs')
-    $LogDirectory = Resolve-BridgeFirstNonEmptyString -Candidates @($LogDirectory, $Env:BRIDGEWATCHER_OUT, $testDriveLog, $defaultLogDir)
+    $localAppData = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)
+    $LogDirectory = Resolve-BridgeFirstNonEmptyString -Candidates @($LogDirectory, $Env:BRIDGEWATCHER_OUT, $testDriveLog)
+    if ([string]::IsNullOrEmpty($LogDirectory)) {
+        $LogDirectory = Resolve-BridgeDefaultLogDirectory -LocalAppData $localAppData
+    }
 
     $testDrivePending = if ($hasTestDrive) { 'TestDrive:\pending-checkpoints' } else { '' }
-    $localAppData = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)
-    $userPendingBase = Resolve-BridgeFirstNonEmptyString -Candidates @($localAppData, $LogDirectory)
+    $userPendingBase = Resolve-BridgeFirstNonEmptyString -Candidates @($localAppData, [System.IO.Path]::GetTempPath())
     $defaultPendingDir = [System.IO.Path]::Combine($userPendingBase, 'BridgeWatcher', 'pending-checkpoints')
     $pendingCheckpointDir = Resolve-BridgeFirstNonEmptyString -Candidates @($Env:BRIDGEWATCHER_PENDING_DIR, $testDrivePending, $defaultPendingDir)
 
     $sourceUrl = Resolve-BridgeFirstNonEmptyString -Candidates @($BaseUrl, 'https://www.topvision.gr/dioriga')
     $ocrUrl = Resolve-BridgeFirstNonEmptyString -Candidates @($OCRApiUrl, 'https://vision.googleapis.com/v1/images:annotate')
     $poUrl = Resolve-BridgeFirstNonEmptyString -Candidates @($PushoverApiUrl, 'https://api.pushover.net/1/messages.json')
+    $hasQueryOrFragment = ($sourceUrl.IndexOf('?') -ge 0) -or ($sourceUrl.IndexOf('#') -ge 0)
+    $normalizedSourceUrl = if ($hasQueryOrFragment) { $sourceUrl } else { $sourceUrl.TrimEnd('/') + '/' }
+    $normalizedBaseImage = if ($hasQueryOrFragment) { $sourceUrl.Split([char[]]@('?', '#'), 2)[0].TrimEnd('/') } else { $sourceUrl.TrimEnd('/') }
 
     $config = [PSCustomObject]@{
         Urls                      = [PSCustomObject]@{
-            Source      = $sourceUrl.TrimEnd('/') + '/'
-            BaseImage   = $sourceUrl.TrimEnd('/')
+            Source      = $normalizedSourceUrl
+            BaseImage   = $normalizedBaseImage
             OCRApi      = $ocrUrl
             PushoverApi = $poUrl
         }
@@ -390,6 +451,7 @@ function New-BridgeConfiguration {
     if (-not [string]::IsNullOrWhiteSpace($ConfigurationPath)) {
         Import-BridgeConfigurationOverride -Config $config -ConfigurationPath $ConfigurationPath
     }
+    Assert-BridgeConfigurationTimezoneId -TimezoneIds $config.Defaults.TimezoneIds
     Assert-BridgeConfigurationUrl -Urls $config.Urls
 
     $config.psobject.TypeNames.Insert(0, 'BridgeWatcher.Configuration')

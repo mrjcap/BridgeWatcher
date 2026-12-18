@@ -322,6 +322,45 @@ Describe -Name 'Resolve-BridgeStateForChange' -Fixture {
 
         }
 
+        It -Name 'Resolves duplicate GefyraName records deterministically by GefyraStatus regardless of array order' -Test {
+            $prev = @(
+                [PSCustomObject]@{
+                    GefyraName   = 'Ισθμία'
+                    GefyraStatus = 'Κλειστή με πρόγραμμα'
+                    ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+                    ImageHash    = 'H1'
+                    To           = '01/01/2020 10:00'
+                    Observation  = [PSCustomObject]@{ Status = 'Ανοιχτή'; ConsecutiveOpenCount = 1 }
+                }
+            )
+            $openRec = [PSCustomObject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή'; Timestamp = '2026-12-17T10:00:00+02:00'; ImageUrl = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?2'; ImageHash = $null }
+            $schedRec = [PSCustomObject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Κλειστή με πρόγραμμα'; Timestamp = '2026-12-17T10:00:00+02:00'; ImageUrl = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?2'; ImageHash = 'H2' }
+
+            $defA = @{}
+            $evA = @(Invoke-BridgeStatusComparison -PreviousState $prev -CurrentState @($openRec, $schedRec) -Configuration $script:Config -DeferredOpenings $defA)
+            $defB = @{}
+            $evB = @(Invoke-BridgeStatusComparison -PreviousState $prev -CurrentState @($schedRec, $openRec) -Configuration $script:Config -DeferredOpenings $defB)
+
+            $defA.Count | Should -Be -ExpectedValue 0
+            $defB.Count | Should -Be -ExpectedValue 0
+            ($evA.Type | Sort-Object) -join ',' | Should -BeExactly -ExpectedValue 'Closed'
+            ($evB.Type | Sort-Object) -join ',' | Should -BeExactly -ExpectedValue 'Closed'
+
+            $noStatusChange = [PSCustomObject]@{ GefyraName = 'Ισθμία'; SideIndicator = '=>' }
+            $resolvedNoStatus = Resolve-BridgeStateForChange -Change $noStatusChange -PreviousState $prev -CurrentState @($openRec)
+            $resolvedNoStatus -is [object[]] | Should -BeTrue
+            $resolvedNoStatus.Count | Should -Be -ExpectedValue 1
+
+            $nameOnly = Select-BridgeRecordForChange -Records @($openRec) -TargetName 'Ισθμία' -TargetStatus ''
+            $nameOnly -is [object[]] | Should -BeTrue
+            $nameOnly.Count | Should -Be -ExpectedValue 1
+
+            $fallbackChange = [PSCustomObject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Κλειστή με πρόγραμμα'; SideIndicator = '<=' }
+            $fallbackRes = Resolve-BridgeStateForChange -Change $fallbackChange -PreviousState $prev -CurrentState @()
+            $fallbackRes -is [object[]] | Should -BeTrue
+            $fallbackRes.Count | Should -Be -ExpectedValue 1
+        }
+
     }
 
 }

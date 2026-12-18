@@ -58,6 +58,14 @@ function Get-BridgeNonNullRecordList {
         [object]$Items = @()
     )
 
+    if ($null -eq $Items) {
+        return ,@()
+    }
+    if ($Items -is [System.Collections.IDictionary] -or $Items -is [System.Collections.Generic.IDictionary[string, object]]) {
+        $single = [object[]]::new(1)
+        $single[0] = $Items
+        return ,$single
+    }
     $list = [System.Collections.Generic.List[object]]::new()
     foreach ($item in @($Items)) {
         if ($null -ne $item) {
@@ -102,11 +110,81 @@ function Get-BridgeComparisonIdentityKey {
 }
 
 <#
+.SYNOPSIS
+Checks case-insensitively whether a non-generic IDictionary contains a string key without throwing on incompatible comparers.
+
+.DESCRIPTION
+Tests exact key membership first while catching InvalidOperationException and ArgumentException from SortedList or typed dictionaries, then falls back to an OrdinalIgnoreCase scan of string keys.
+
+.PARAMETER Dictionary
+The IDictionary instance to inspect.
+
+.PARAMETER PropertyName
+The key name to look up.
+#>
+function Test-BridgeDictionaryHasKey {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Dictionary,
+        [Parameter(Mandatory)][string]$PropertyName
+    )
+
+    $hasExact = $false
+    try {
+        $hasExact = ([System.Collections.IDictionary]$Dictionary).Contains($PropertyName)
+    } catch [System.InvalidOperationException], [System.ArgumentException] {
+        $hasExact = $false
+    }
+    if ($hasExact) {
+        return $true
+    }
+    foreach ($dictKey in ([System.Collections.IDictionary]$Dictionary).Keys) {
+        if ($dictKey -is [string] -and [string]::Equals($dictKey, $PropertyName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+<#
+.SYNOPSIS
+Checks case-insensitively whether a generic IDictionary[string, object] contains a key.
+
+.DESCRIPTION
+Checks exact key membership via ContainsKey and falls back to an OrdinalIgnoreCase key scan so ExpandoObject and case-sensitive generic dictionaries behave consistently.
+
+.PARAMETER Dictionary
+The generic string-keyed dictionary to inspect.
+
+.PARAMETER PropertyName
+The key name to look up.
+#>
+function Test-BridgeGenericDictionaryHasKey {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][System.Collections.Generic.IDictionary[string, object]]$Dictionary,
+        [Parameter(Mandatory)][string]$PropertyName
+    )
+
+    if (([System.Collections.Generic.IDictionary[string, object]]$Dictionary).ContainsKey($PropertyName)) {
+        return $true
+    }
+    foreach ($kvp in ([System.Collections.Generic.IDictionary[string, object]]$Dictionary)) {
+        if ([string]::Equals($kvp.Key, $PropertyName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+<#
     .SYNOPSIS
     Checks whether a bridge record defines the specified property or key.
 
     .DESCRIPTION
-    Inspects either an IDictionary or a PSObject to determine whether the named property exists on the bridge record.
+    Inspects an IDictionary, generic IDictionary[string, object], or PSObject to determine whether the named property exists on the bridge record without throwing on typed comparers.
 
     .PARAMETER InputObject
     The bridge record to inspect.
@@ -120,9 +198,47 @@ function Test-BridgeRecordHasProperty {
         [string]$PropertyName
     )
     if ($InputObject -is [System.Collections.IDictionary]) {
-        return $InputObject.Contains($PropertyName)
+        return (Test-BridgeDictionaryHasKey -Dictionary $InputObject -PropertyName $PropertyName)
+    }
+    if ($InputObject -is [System.Collections.Generic.IDictionary[string, object]]) {
+        return (Test-BridgeGenericDictionaryHasKey -Dictionary $InputObject -PropertyName $PropertyName)
     }
     return ($null -ne $InputObject.PSObject.Properties[$PropertyName])
+}
+
+<#
+.SYNOPSIS
+Sets a property or key value on an IDictionary, generic IDictionary[string, object], or PSObject record.
+
+.DESCRIPTION
+Writes directly via interface indexer for dictionary records or adds a PSNoteProperty for PSObjects so ExpandoObject, Hashtable, and PSCustomObject records update uniformly.
+
+.PARAMETER Target
+The bridge record to mutate in memory.
+
+.PARAMETER PropertyName
+The property or dictionary key name to assign.
+
+.PARAMETER Value
+The value to store.
+#>
+function Set-BridgeComparisonRecordProperty {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Updates an in-memory bridge status record without external side effects.')]
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][object]$Target,
+        [Parameter(Mandatory)][string]$PropertyName,
+        [Parameter()][AllowNull()][object]$Value
+    )
+
+    if ($Target -is [System.Collections.IDictionary]) {
+        ([System.Collections.IDictionary]$Target).set_Item($PropertyName, $Value)
+    } elseif ($Target -is [System.Collections.Generic.IDictionary[string, object]]) {
+        ([System.Collections.Generic.IDictionary[string, object]]$Target).set_Item($PropertyName, $Value)
+    } else {
+        $Target.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new($PropertyName, $Value))
+    }
 }
 
 <#
@@ -130,7 +246,7 @@ function Test-BridgeRecordHasProperty {
 Copies a property value onto Target only when Target does not already hold a non-empty value for that property.
 
 .DESCRIPTION
-Handles both IDictionary and PSObject targets without pipeline or Add-Member overhead.
+Handles IDictionary, generic IDictionary[string, object], and PSObject targets without pipeline or Add-Member overhead.
 
 .PARAMETER Target
 The destination bridge record to update.
@@ -150,11 +266,7 @@ function Copy-BridgePropertyIfEmpty {
 
     $currVal = Get-BridgeOptionalProperty -InputObject $Target -PropertyName $PropertyName
     if ([string]::IsNullOrEmpty([string]$currVal)) {
-        if ($Target -is [System.Collections.IDictionary]) {
-            $Target[$PropertyName] = $Value
-        } else {
-            $Target.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new($PropertyName, $Value))
-        }
+        Set-BridgeComparisonRecordProperty -Target $Target -PropertyName $PropertyName -Value $Value
     }
 }
 
@@ -183,7 +295,8 @@ function Copy-BridgePreviousOcrProperty {
     if (-not $PreviousBridge -or -not $CurrentBridge) {
         return
     }
-    if ($PreviousBridge -isnot [System.Collections.IDictionary] -and [object]::ReferenceEquals($PropertyNames, $script:BridgeComparisonOcrProps)) {
+    $isDictLike = ($PreviousBridge -is [System.Collections.IDictionary]) -or ($PreviousBridge -is [System.Collections.Generic.IDictionary[string, object]])
+    if (-not $isDictLike -and [object]::ReferenceEquals($PropertyNames, $script:BridgeComparisonOcrProps)) {
         foreach ($p in $PreviousBridge.PSObject.Properties) {
             if ($null -ne $p.Value -and $script:BridgeComparisonOcrPropSet.Contains($p.Name)) {
                 Copy-BridgePropertyIfEmpty -Target $CurrentBridge -PropertyName $p.Name -Value $p.Value
@@ -230,6 +343,7 @@ function Get-BridgeRawComparisonDiff {
                 ImageUrl      = (Get-BridgeOptionalProperty -InputObject $item -PropertyName 'ImageUrl')
                 ImageHash     = (Get-BridgeOptionalProperty -InputObject $item -PropertyName 'ImageHash')
                 SideIndicator = '=>'
+                SourceRecord  = $item
             })
         }
         return ,$coldDiff.ToArray()
@@ -262,6 +376,7 @@ function Get-BridgeRawComparisonDiff {
             GefyraName    = $item.GefyraName
             GefyraStatus  = $item.GefyraStatus
             SideIndicator = $indicator
+            SourceRecord  = $item
         })
     }
 
@@ -282,6 +397,57 @@ function Get-BridgeRawComparisonDiff {
         }
     }
     return ,$results.ToArray()
+}
+
+<#
+    .SYNOPSIS
+    Deduplicates bridge state records by GefyraName using a deterministic status priority rank.
+
+    .DESCRIPTION
+    Ensures duplicate GefyraName entries in PreviousState yield identical comparison and deferral decisions regardless of input array order, preferring more severe closure statuses over Open or Unknown.
+
+    .PARAMETER Records
+    The non-null bridge record list to normalize.
+
+    .PARAMETER Configuration
+    The BridgeWatcher configuration object supplying status strings.
+#>
+function Select-BridgeNormalizedRecordList {
+    [CmdletBinding()]
+    [OutputType([object[]])]
+    param (
+        [Parameter()][AllowEmptyCollection()][object[]]$Records = @(),
+        [Parameter(Mandatory)][PSCustomObject]$Configuration
+    )
+
+    if ($Records.Count -le 1) {
+        return ,$Records
+    }
+    $rankByStatus = @{
+        [string]$Configuration.Statuses.PermanentlyClosed    = 5
+        [string]$Configuration.Statuses.ClosedForMaintenance = 4
+        [string]$Configuration.Statuses.ClosedWithSchedule   = 3
+        [string]$Configuration.Statuses.Closed               = 2
+        [string]$Configuration.Statuses.Open                 = 1
+    }
+    $bestByBridge = [ordered]@{}
+    foreach ($rec in $Records) {
+        $name = [string]$rec.GefyraName
+        $recRank = 0
+        if ($rankByStatus.ContainsKey([string]$rec.GefyraStatus)) {
+            $recRank = $rankByStatus[[string]$rec.GefyraStatus]
+        }
+        if (-not $bestByBridge.Contains($name)) {
+            $bestByBridge[$name] = @{ Record = $rec; Rank = $recRank }
+        } elseif ($recRank -gt $bestByBridge[$name].Rank) {
+            $bestByBridge[$name] = @{ Record = $rec; Rank = $recRank }
+        }
+    }
+    $normalized = [System.Collections.Generic.List[object]]::new($bestByBridge.Count)
+    foreach ($entry in $bestByBridge.Values) {
+        $normalized.Add($entry.Record)
+    }
+    return ,$normalized.ToArray()
 }
 
 <#
@@ -309,11 +475,7 @@ function Copy-BridgePreviousScheduleBound {
         $previousBound = Get-BridgeOptionalProperty -InputObject $PreviousBridge -PropertyName 'MinimumTo'
     }
     if (-not [string]::IsNullOrEmpty([string]$previousBound)) {
-        if ($CurrentBridge -is [System.Collections.IDictionary]) {
-            $CurrentBridge['MinimumTo'] = $previousBound
-        } else {
-            $CurrentBridge.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new('MinimumTo', $previousBound))
-        }
+        Set-BridgeComparisonRecordProperty -Target $CurrentBridge -PropertyName 'MinimumTo' -Value $previousBound
     }
 }
 
@@ -348,7 +510,12 @@ function Test-BridgeChangeIsActionable {
         return $false
     }
     $prevBridge = Find-BridgeRecordByName -Records $PreviousStateArray -Name $Change.GefyraName
-    $currentBridge = Find-BridgeRecordByName -Records $CurrentStateArray -Name $Change.GefyraName -PreferredStatus $Change.GefyraStatus
+    $sourceRecord = Get-BridgeOptionalProperty -InputObject $Change -PropertyName 'SourceRecord'
+    $currentBridge = if ($null -ne $sourceRecord) {
+        $sourceRecord
+    } else {
+        Find-BridgeRecordByName -Records $CurrentStateArray -Name $Change.GefyraName -PreferredStatus $Change.GefyraStatus
+    }
     $ocrProps = $script:BridgeComparisonOcrProps
 
     if ($Change.SideIndicator -eq '==') {
@@ -458,10 +625,48 @@ function Get-BridgeReferenceUtcTime {
 
 <#
     .SYNOPSIS
+    Resolves the first available system time zone from TimezoneIds using a bounded 64-entry comparison cache.
+
+    .DESCRIPTION
+    Checks BridgeComparisonTzCache before calling TimeZoneInfo.FindSystemTimeZoneById, clears the cache once it reaches 64 entries, and returns $null if no configured ID resolves.
+
+    .PARAMETER TimezoneIds
+    Platform-specific timezone identifiers to check in preference order.
+#>
+function Resolve-BridgeComparisonTimeZone {
+    [CmdletBinding()]
+    [OutputType([System.TimeZoneInfo])]
+    param (
+        [Parameter()][AllowNull()][string[]]$TimezoneIds = @('GTB Standard Time', 'Europe/Athens')
+    )
+
+    $ids = if (-not $TimezoneIds) { @('GTB Standard Time', 'Europe/Athens') } else { $TimezoneIds }
+    foreach ($id in $ids) {
+        $zone = $null
+        if ($script:BridgeComparisonTzCache.TryGetValue($id, [ref]$zone)) {
+            return $zone
+        }
+        try {
+            $zone = [TimeZoneInfo]::FindSystemTimeZoneById($id)
+            if ($script:BridgeComparisonTzCache.Count -ge 64) {
+                $script:BridgeComparisonTzCache.Clear()
+            }
+            $script:BridgeComparisonTzCache[$id] = $zone
+            return $zone
+        } catch {
+            Write-Verbose -Message "Cannot resolve configured time zone '$id': $_"
+            continue
+        }
+    }
+    return $null
+}
+
+<#
+    .SYNOPSIS
     Evaluates whether a strict dd/MM/yyyy HH:mm schedule timestamp is valid and in the past.
 
     .DESCRIPTION
-    Parses TimestampText in the configured bridge time zones using the later UTC instant for ambiguous autumn DST times and rejecting invalid spring-forward gaps.
+    Parses TimestampText in the configured bridge time zones using the later UTC instant for ambiguous autumn DST times and shifting invalid spring-forward gaps by the timezone's DST transition delta.
 
     .PARAMETER TimestampText
     The candidate schedule end timestamp string.
@@ -485,32 +690,22 @@ function Test-BridgeTimestampPassed {
             [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$end)) {
         return [PSCustomObject]@{ Valid = $false; Passed = $false }
     }
-    $referenceUtc = Get-BridgeReferenceUtcTime -ReferenceTimestamp $ReferenceTimestamp
-    $timezoneIds = $Configuration.Defaults.TimezoneIds
-    if (-not $timezoneIds) { $timezoneIds = @('GTB Standard Time', 'Europe/Athens') }
-    foreach ($id in $timezoneIds) {
-        $zone = $null
-        if (-not $script:BridgeComparisonTzCache.TryGetValue($id, [ref]$zone)) {
-            try {
-                $zone = [TimeZoneInfo]::FindSystemTimeZoneById($id)
-                $script:BridgeComparisonTzCache[$id] = $zone
-            } catch {
-                Write-Verbose -Message "Cannot resolve configured time zone '$id': $_"
-                continue
-            }
-        }
-        if ($zone.IsInvalidTime($end)) {
-            return [PSCustomObject]@{ Valid = $true; Passed = $false }
-        }
-        $endUtc = if ($zone.IsAmbiguousTime($end)) {
-            $offset = $zone.GetAmbiguousTimeOffsets($end) | Sort-Object | Select-Object -First 1
-            [datetimeoffset]::new($end, $offset).UtcDateTime
-        } else {
-            [TimeZoneInfo]::ConvertTimeToUtc($end, $zone)
-        }
-        return [PSCustomObject]@{ Valid = $true; Passed = ($endUtc -lt $referenceUtc) }
+    $zone = Resolve-BridgeComparisonTimeZone -TimezoneIds $Configuration.Defaults.TimezoneIds
+    if ($null -eq $zone) {
+        return [PSCustomObject]@{ Valid = $false; Passed = $false }
     }
-    return [PSCustomObject]@{ Valid = $true; Passed = $false }
+    $referenceUtc = Get-BridgeReferenceUtcTime -ReferenceTimestamp $ReferenceTimestamp
+    if ($zone.IsInvalidTime($end)) {
+        $delta = $zone.GetUtcOffset($end.AddHours(3)) - $zone.GetUtcOffset($end.AddHours(-3))
+        $end = $end.Add($delta)
+    }
+    $endUtc = if ($zone.IsAmbiguousTime($end)) {
+        $offset = $zone.GetAmbiguousTimeOffsets($end) | Sort-Object | Select-Object -First 1
+        [datetimeoffset]::new($end, $offset).UtcDateTime
+    } else {
+        [TimeZoneInfo]::ConvertTimeToUtc($end, $zone)
+    }
+    return [PSCustomObject]@{ Valid = $true; Passed = ($endUtc -lt $referenceUtc) }
 }
 
 <#
@@ -542,7 +737,7 @@ function Get-BridgeOpenObservationCount {
     }
     $rawCount = Get-BridgeOptionalProperty -InputObject $observation -PropertyName 'ConsecutiveOpenCount'
     if ($rawCount -is [int] -or $rawCount -is [long]) {
-        return [Math]::Max(0, [int]$rawCount)
+        return [int][System.Math]::Min([long][int]::MaxValue, [System.Math]::Max(0L, [long]$rawCount))
     }
     return 0
 }
@@ -574,7 +769,7 @@ function Get-BridgeReopenConfirmPollCount {
     $defaults = Get-BridgeOptionalProperty -InputObject $Configuration -PropertyName 'Defaults'
     $configured = Get-BridgeOptionalProperty -InputObject $defaults -PropertyName $PropertyName
     if ($configured -is [int] -or $configured -is [long]) {
-        return [Math]::Max(1, [int]$configured)
+        return [int][System.Math]::Min([long][int]::MaxValue, [System.Math]::Max(1L, [long]$configured))
     }
     return $Fallback
 }
@@ -649,6 +844,81 @@ function Test-BridgeScheduledOpening {
 }
 
 <#
+.SYNOPSIS
+Converts one raw comparison diff entry into an actionable bridge status event or updates DeferredOpenings when suppressed.
+
+.DESCRIPTION
+Validates actionability, handles unmapped status combinations by preserving prior state in DeferredOpenings, resolves exact duplicate-bridge records, and evaluates scheduled opening deferral gates.
+
+.PARAMETER Change
+The comparison diff record to evaluate.
+
+.PARAMETER PreviousStateArray
+Normalized prior bridge records.
+
+.PARAMETER CurrentStateArray
+Current bridge records.
+
+.PARAMETER HandlerMap
+Mapping from Status|SideIndicator keys to event types.
+
+.PARAMETER Configuration
+The BridgeWatcher configuration object.
+
+.PARAMETER DeferredOpenings
+Mutable hashtable tracking deferred bridge prior states.
+#>
+function ConvertTo-BridgeComparisonDiffEvent {
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param (
+        [Parameter(Mandatory)]$Change,
+        [Parameter()][AllowEmptyCollection()][object[]]$PreviousStateArray = @(),
+        [Parameter()][AllowEmptyCollection()][object[]]$CurrentStateArray = @(),
+        [Parameter(Mandatory)][hashtable]$HandlerMap,
+        [Parameter(Mandatory)][PSCustomObject]$Configuration,
+        [Parameter(Mandatory)][hashtable]$DeferredOpenings
+    )
+
+    Write-BridgeLogSafe -Level 'Verbose' -Stage 'Ανάλυση' -Message "🌉 $($Change.GefyraName) ➜ $($Change.GefyraStatus) ($($Change.SideIndicator))" -Configuration $Configuration -WarningPrefix 'Comparison diff log write failed'
+    if (-not (Test-BridgeChangeIsActionable -Change $Change -PreviousStateArray $PreviousStateArray -CurrentStateArray $CurrentStateArray -Configuration $Configuration)) {
+        return $null
+    }
+    $key = "$($Change.GefyraStatus)|$($Change.SideIndicator)"
+    if (-not $HandlerMap.ContainsKey($key)) {
+        Write-BridgeLogSafe -Stage 'Σφάλμα' -Message "❓ Άγνωστο combo: $key" -Level 'Warning' -Configuration $Configuration -WarningPrefix 'Unknown status combo log write failed'
+        $priorForUnmapped = Find-BridgeRecordByName -Records $PreviousStateArray -Name $Change.GefyraName
+        if ($null -ne $priorForUnmapped) {
+            $DeferredOpenings[$Change.GefyraName] = $priorForUnmapped
+        }
+        return $null
+    }
+    $type = $HandlerMap[$key]
+    $changedBridgeState = Resolve-BridgeStateForChange -Change $Change -PreviousState $PreviousStateArray -CurrentState $CurrentStateArray
+    if ($changedBridgeState.Count -eq 0) {
+        return $null
+    }
+    $sourceRec = Get-BridgeOptionalProperty -InputObject $Change -PropertyName 'SourceRecord'
+    if ($changedBridgeState.Count -gt 1 -and $null -ne $sourceRec) {
+        $changedBridgeState = @($sourceRec)
+    }
+    if ($type -eq 'Opened') {
+        $saved = Find-BridgeRecordByName -Records $PreviousStateArray -Name $Change.GefyraName
+        if ($saved -and $saved.GefyraStatus -eq $Configuration.Statuses.ClosedWithSchedule -and
+            -not (Test-BridgeScheduledOpening -PreviousBridge $saved -CurrentBridge $changedBridgeState[0] -Configuration $Configuration)) {
+            $DeferredOpenings[$Change.GefyraName] = $saved
+            return $null
+        }
+    }
+    return [PSCustomObject]@{
+        BridgeName = $Change.GefyraName
+        Status     = $Change.GefyraStatus
+        Type       = $type
+        StateInfo  = $changedBridgeState
+    }
+}
+
+<#
     .SYNOPSIS
     Συγκρίνει τις λίστες καταστάσεων γεφυρών και επιστρέφει γεγονότα διαφορών.
 
@@ -704,8 +974,10 @@ function Invoke-BridgeStatusComparison {
     )
     Enter-BridgeLogBatch
     try {
-        $previousStateArray = Get-BridgeNonNullRecordList -Items $PreviousState
-        $currentStateArray = Get-BridgeNonNullRecordList -Items $CurrentState
+        $rawPreviousArray = Get-BridgeNonNullRecordList -Items $PreviousState
+        $previousStateArray = Select-BridgeNormalizedRecordList -Records $rawPreviousArray -Configuration $Configuration
+        $rawCurrentArray = Get-BridgeNonNullRecordList -Items $CurrentState
+        $currentStateArray = Select-BridgeNormalizedRecordList -Records $rawCurrentArray -Configuration $Configuration
 
         $diffEvents = [System.Collections.Generic.List[object]]::new()
         $diff = Get-BridgeRawComparisonDiff -PreviousStateArray $previousStateArray -CurrentStateArray $currentStateArray -Configuration $Configuration
@@ -717,47 +989,10 @@ function Invoke-BridgeStatusComparison {
         }
 
         foreach ($change in $diff) {
-            Write-BridgeLogSafe -Level 'Verbose' -Stage 'Ανάλυση' -Message "🌉 $($change.GefyraName) ➜ $($change.GefyraStatus) ($($change.SideIndicator))" -Configuration $Configuration -WarningPrefix 'Comparison diff log write failed'
-
-            $actionableSplat = @{
-                Change             = $change
-                PreviousStateArray = $previousStateArray
-                CurrentStateArray  = $currentStateArray
-                Configuration      = $Configuration
+            $evt = ConvertTo-BridgeComparisonDiffEvent -Change $change -PreviousStateArray $previousStateArray -CurrentStateArray $currentStateArray -HandlerMap $handlerMap -Configuration $Configuration -DeferredOpenings $DeferredOpenings
+            if ($null -ne $evt) {
+                $diffEvents.Add($evt)
             }
-            if (-not (Test-BridgeChangeIsActionable @actionableSplat)) {
-                continue
-            }
-
-            $key = "$($change.GefyraStatus)|$($change.SideIndicator)"
-            if (-not $handlerMap.ContainsKey($key)) {
-                $writeBridgeLogSplat = @{
-                    Stage   = 'Σφάλμα'
-                    Message = "❓ Άγνωστο combo: $key"
-                    Level   = 'Warning'
-                }
-                Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Unknown status combo log write failed'
-                continue
-            }
-
-            $type = $handlerMap[$key]
-            $changedBridgeState = Resolve-BridgeStateForChange -Change $change -PreviousState $previousStateArray -CurrentState $currentStateArray
-            if ($changedBridgeState.Count -eq 0) { continue }
-
-            if ($type -eq 'Opened') {
-                $saved = Find-BridgeRecordByName -Records $previousStateArray -Name $change.GefyraName
-                if ($saved -and $saved.GefyraStatus -eq $Configuration.Statuses.ClosedWithSchedule -and
-                    -not (Test-BridgeScheduledOpening -PreviousBridge $saved -CurrentBridge $changedBridgeState[0] -Configuration $Configuration)) {
-                    $DeferredOpenings[$change.GefyraName] = $saved
-                    continue
-                }
-            }
-            $diffEvents.Add([PSCustomObject]@{
-                BridgeName = $change.GefyraName
-                Status     = $change.GefyraStatus
-                Type       = $type
-                StateInfo  = $changedBridgeState
-            })
         }
         return $diffEvents.ToArray()
     } catch {
