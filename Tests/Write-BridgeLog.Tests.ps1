@@ -819,7 +819,13 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
 
         $exclusiveHolder = [System.IO.File]::Open($posixLockFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
         try {
-            Read-BridgeLockToken -LockPath $posixLockFile | Should -BeExactly -ExpectedValue ''
+            if ($script:BridgeLogIsWindows) {
+                Read-BridgeLockToken -LockPath $posixLockFile | Should -BeExactly -ExpectedValue ''
+            } else {
+                Read-BridgeLockToken -LockPath $posixLockFile | Should -BeExactly -ExpectedValue 'tok-ok'
+                Mock -CommandName Initialize-BridgePosixLockReader -MockWith { throw [System.DllNotFoundException]::new('Simulated missing libc') }
+                Read-BridgeLockToken -LockPath $posixLockFile | Should -BeExactly -ExpectedValue ''
+            }
         } finally {
             $exclusiveHolder.Dispose()
         }

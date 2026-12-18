@@ -1191,11 +1191,20 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
             $overflow = "$journal.next"
             try {
                 Save-BridgePendingSnapshot -ResolvedSnapshot $Snap -CheckpointState $st1 -Configuration $Cfg
-                $holdJournal = [System.IO.File]::Open($journal, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                $origMoveFn = (Get-Command -Name Move-BridgeFileAtomic -CommandType Function).ScriptBlock
                 try {
+                    $script:NcLockedJournal = $journal
+                    Set-Item -Path Function:script:Move-BridgeFileAtomic -Value {
+                        param([string]$SourcePath, [string]$DestinationPath)
+                        if ($DestinationPath -eq $script:NcLockedJournal) {
+                            throw [System.IO.IOException]::new('Simulated locked primary journal')
+                        }
+                        [System.IO.File]::Move($SourcePath, $DestinationPath, $true)
+                    }
                     Save-BridgePendingSnapshot -ResolvedSnapshot $Snap -CheckpointState $st2 -Configuration $Cfg
                 } finally {
-                    $holdJournal.Dispose()
+                    Set-Item -Path Function:script:Move-BridgeFileAtomic -Value $origMoveFn
+                    Remove-Variable -Name 'NcLockedJournal' -Scope Script -ErrorAction SilentlyContinue
                 }
                 Test-Path -LiteralPath $overflow | Should -BeTrue
 
@@ -1209,13 +1218,22 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
                 Test-Path -LiteralPath $overflow | Should -BeFalse
 
                 Mock -CommandName Write-Warning -MockWith {}
-                $holdPrimary = [System.IO.File]::Open($Snap, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                $origStampFn = (Get-Command -Name Get-BridgeSnapshotFileStamp -CommandType Function).ScriptBlock
                 try {
+                    $script:NcLockedSnap = $Snap
+                    Set-Item -Path Function:script:Get-BridgeSnapshotFileStamp -Value {
+                        param([string]$Path)
+                        if ($Path -eq $script:NcLockedSnap) {
+                            throw [System.IO.IOException]::new('Simulated locked primary snapshot')
+                        }
+                        & $origStampFn -Path $Path
+                    }.GetNewClosure()
                     $script:PendingCheckpointBySnapshot.Clear()
                     { Save-BridgePendingSnapshot -ResolvedSnapshot $Snap -CheckpointState $st2 -Configuration $Cfg } | Should -Not -Throw
                     $script:PendingCheckpointBySnapshot.ContainsKey([System.IO.Path]::GetFullPath($Snap)) | Should -BeTrue
                 } finally {
-                    $holdPrimary.Dispose()
+                    Set-Item -Path Function:script:Get-BridgeSnapshotFileStamp -Value $origStampFn
+                    Remove-Variable -Name 'NcLockedSnap' -Scope Script -ErrorAction SilentlyContinue
                 }
 
                 Set-Content -LiteralPath $overflow -Value '{}' -Encoding utf8

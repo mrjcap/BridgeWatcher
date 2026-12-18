@@ -4,27 +4,37 @@
 
 Describe -Name 'Wave 4 Adversarial Hardening Regression Suite' -Fixture {
     Context -Name 'Locking, Checkpointing, and Logging Hardening' -Fixture {
-        It -Name 'Preserves KeepIntact locked primaries, untrusted overflow files, in-memory sequence superiority, composite stamps, and unlock metadata checks' -Test {
+        It -Name 'Preserves KeepIntact locked primary journals instead of falling back to stale overflow files' -Test {
+            $d01 = Join-Path -Path $TestDrive -ChildPath 'w4-01-isolated'
+            $null = New-Item -ItemType Directory -Path $d01 -Force
+            $res01 = InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir01 = $d01 } -ScriptBlock {
+                param($Dir01)
+                $j01 = Join-Path -Path $Dir01 -ChildPath 'j.pending.json'
+                $o01 = "$j01.next"
+                [System.IO.File]::WriteAllText($j01, '{"Sequence":200,"Stamp":"S1","Data":[{"GefyraName":"Ισθμία","GefyraStatus":"Κλειστή"}]}')
+                [System.IO.File]::WriteAllText($o01, '{"Sequence":100,"Stamp":"S1","Data":[{"GefyraName":"Ισθμία","GefyraStatus":"Ανοιχτή"}]}')
+                $script:W401LockedPath = $j01
+                Mock -CommandName Get-Content -ParameterFilter { $LiteralPath -eq $script:W401LockedPath } -MockWith { throw [System.IO.IOException]::new('Simulated locked primary journal') }
+                try {
+                    $w01 = Read-BridgePendingCheckpointFile -JournalPath $j01 -CurrentStamp 'S1' -WarningAction SilentlyContinue
+                } finally {
+                    Remove-Variable -Name 'W401LockedPath' -Scope Script -ErrorAction SilentlyContinue
+                }
+                return @{
+                    W401NullWinner  = ($null -eq $w01)
+                    W401PrimaryKept = [System.IO.File]::Exists($j01)
+                }
+            }
+            $res01['W401NullWinner'] | Should -BeTrue
+            $res01['W401PrimaryKept'] | Should -BeTrue
+        }
+
+        It -Name 'Preserves untrusted overflow files, in-memory sequence superiority, composite stamps, and unlock metadata checks' -Test {
             $baseDir = Join-Path -Path $TestDrive -ChildPath 'w4-checkpoints'
             $null = New-Item -ItemType Directory -Path $baseDir -Force
             $res = InModuleScope -ModuleName BridgeWatcher -Parameters @{ BaseDir = $baseDir } -ScriptBlock {
                 param($BaseDir)
                 $out = @{}
-
-                $d01 = Join-Path -Path $BaseDir -ChildPath 'w4-01'
-                $null = New-Item -ItemType Directory -Path $d01 -Force
-                $j01 = Join-Path -Path $d01 -ChildPath 'j.pending.json'
-                $o01 = "$j01.next"
-                [System.IO.File]::WriteAllText($j01, '{"Sequence":200,"Stamp":"S1","Data":[{"GefyraName":"Ισθμία","GefyraStatus":"Κλειστή"}]}')
-                [System.IO.File]::WriteAllText($o01, '{"Sequence":100,"Stamp":"S1","Data":[{"GefyraName":"Ισθμία","GefyraStatus":"Ανοιχτή"}]}')
-                $fs01 = [System.IO.FileStream]::new($j01, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Delete)
-                try {
-                    $w01 = Read-BridgePendingCheckpointFile -JournalPath $j01 -CurrentStamp 'S1' -WarningAction SilentlyContinue
-                } finally {
-                    $fs01.Dispose()
-                }
-                $out['W401NullWinner'] = ($null -eq $w01)
-                $out['W401PrimaryKept'] = [System.IO.File]::Exists($j01)
 
                 $d02 = Join-Path -Path $BaseDir -ChildPath 'w4-02'
                 $null = New-Item -ItemType Directory -Path $d02 -Force
@@ -39,17 +49,24 @@ Describe -Name 'Wave 4 Adversarial Hardening Regression Suite' -Fixture {
                     [PSCustomObject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Ανοιχτή' }
                 ) -Configuration $c02
                 [System.IO.File]::WriteAllText($o02, 'x')
-                $f1 = [System.IO.File]::Open($j02, 'Open', 'ReadWrite', 'None')
-                $f2 = [System.IO.File]::Open($o02, 'Open', 'ReadWrite', 'None')
+                $origMoveFn02 = (Get-Command -Name Move-BridgeFileAtomic -CommandType Function).ScriptBlock
                 try {
+                    $script:W4LockedMovePaths = @($j02, $o02)
+                    Set-Item -Path Function:script:Move-BridgeFileAtomic -Value {
+                        param([string]$SourcePath, [string]$DestinationPath)
+                        if ($script:W4LockedMovePaths -contains $DestinationPath) {
+                            throw [System.IO.IOException]::new('Simulated locked journal slot')
+                        }
+                        [System.IO.File]::Move($SourcePath, $DestinationPath, $true)
+                    }
                     Save-BridgePendingSnapshot -ResolvedSnapshot $s02 -CheckpointState @(
                         [PSCustomObject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Κλειστή' },
                         [PSCustomObject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Κλειστή' }
                     ) -Configuration $c02 -WarningAction SilentlyContinue
                 } finally {
-                    $f2.Dispose()
+                    Set-Item -Path Function:script:Move-BridgeFileAtomic -Value $origMoveFn02
+                    Remove-Variable -Name 'W4LockedMovePaths' -Scope Script -ErrorAction SilentlyContinue
                     Remove-Item -LiteralPath $o02 -Force -ErrorAction SilentlyContinue
-                    $f1.Dispose()
                 }
                 $r02 = @(Resolve-BridgePreviousSnapshot -OutputFile $s02 -ResolvedSnapshot $s02 -Configuration $c02)
                 $out['W402Poseidonia'] = ($r02 | Where-Object -FilterScript { $_.GefyraName -eq 'Ποσειδωνία' } | Select-Object -First 1).GefyraStatus
@@ -83,11 +100,20 @@ Describe -Name 'Wave 4 Adversarial Hardening Regression Suite' -Fixture {
                 $c04.Defaults.PendingCheckpointDirectory = Join-Path -Path $d04 -ChildPath 'p'
                 $s04 = Join-Path -Path $d04 -ChildPath 's.json'
                 [System.IO.File]::WriteAllText($s04, '[{"GefyraName":"Ισθμία","GefyraStatus":"Ανοιχτή"}]')
-                $fs04 = [System.IO.File]::Open($s04, 'Open', 'ReadWrite', 'None')
+                $origStampFn04 = (Get-Command -Name Get-BridgeSnapshotFileStamp -CommandType Function).ScriptBlock
                 try {
+                    $script:W4LockedStampPath = $s04
+                    Set-Item -Path Function:script:Get-BridgeSnapshotFileStamp -Value {
+                        param([string]$Path)
+                        if ($Path -eq $script:W4LockedStampPath) {
+                            throw [System.IO.IOException]::new('Simulated locked primary snapshot')
+                        }
+                        & $origStampFn04 -Path $Path
+                    }.GetNewClosure()
                     Save-BridgePendingSnapshot -ResolvedSnapshot $s04 -CheckpointState @([PSCustomObject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Κλειστή' }) -Configuration $c04 -WarningAction SilentlyContinue
                 } finally {
-                    $fs04.Dispose()
+                    Set-Item -Path Function:script:Get-BridgeSnapshotFileStamp -Value $origStampFn04
+                    Remove-Variable -Name 'W4LockedStampPath' -Scope Script -ErrorAction SilentlyContinue
                 }
                 [System.IO.File]::WriteAllText($s04, '[{"GefyraName":"Ισθμία","GefyraStatus":"Ανοιχτή"},{"GefyraName":"Ποσειδωνία","GefyraStatus":"Μόνιμα κλειστή"}]')
                 $r04 = @(Resolve-BridgePreviousSnapshot -OutputFile $s04 -ResolvedSnapshot $s04 -Configuration $c04)
@@ -101,19 +127,28 @@ Describe -Name 'Wave 4 Adversarial Hardening Regression Suite' -Fixture {
                 [System.IO.File]::WriteAllText($j05, '{}')
                 [System.IO.File]::WriteAllText($o05, 'UNTRUSTED')
                 $origAttrFn = (Get-Command -Name Get-BridgeFileAttribute -CommandType Function).ScriptBlock
-                $fs05 = [System.IO.File]::Open($j05, 'Open', 'ReadWrite', 'None')
+                $origMoveFn05 = (Get-Command -Name Move-BridgeFileAtomic -CommandType Function).ScriptBlock
                 try {
                     $script:W4TestUntrustedPath = $o05
+                    $script:W4LockedMovePath05 = $j05
                     Set-Item -Path Function:script:Get-BridgeFileAttribute -Value {
                         param([string]$Path)
                         if ($Path -eq $script:W4TestUntrustedPath) { return [System.IO.FileAttributes]::ReparsePoint }
                         [System.IO.File]::GetAttributes($Path)
                     }
+                    Set-Item -Path Function:script:Move-BridgeFileAtomic -Value {
+                        param([string]$SourcePath, [string]$DestinationPath)
+                        if ($DestinationPath -eq $script:W4LockedMovePath05) {
+                            throw [System.IO.IOException]::new('Simulated locked primary journal')
+                        }
+                        [System.IO.File]::Move($SourcePath, $DestinationPath, $true)
+                    }
                     Write-BridgePendingCheckpointFile -JournalPath $j05 -Stamp 'S1' -CheckpointState @([PSCustomObject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή' }) -WarningAction SilentlyContinue
                 } finally {
+                    Set-Item -Path Function:script:Move-BridgeFileAtomic -Value $origMoveFn05
                     Set-Item -Path Function:script:Get-BridgeFileAttribute -Value $origAttrFn
                     Remove-Variable -Name 'W4TestUntrustedPath' -Scope Script -ErrorAction SilentlyContinue
-                    $fs05.Dispose()
+                    Remove-Variable -Name 'W4LockedMovePath05' -Scope Script -ErrorAction SilentlyContinue
                 }
                 $out['W405OverflowKept'] = [System.IO.File]::Exists($o05)
 
@@ -140,8 +175,6 @@ Describe -Name 'Wave 4 Adversarial Hardening Regression Suite' -Fixture {
                 return $out
             }
 
-            $res['W401NullWinner'] | Should -BeTrue
-            $res['W401PrimaryKept'] | Should -BeTrue
             $res['W402Poseidonia'] | Should -BeExactly -ExpectedValue 'Κλειστή'
             $res['W403Poseidonia'] | Should -BeExactly -ExpectedValue 'Κλειστή'
             $res['W404Count'] | Should -Be -ExpectedValue 2
@@ -158,7 +191,7 @@ Describe -Name 'Wave 4 Adversarial Hardening Regression Suite' -Fixture {
             $null = New-Item -ItemType Directory -Path $trailDir -Force
             $cfg = New-BridgeConfiguration -LogDirectory (Join-Path -Path $TestDrive -ChildPath 'w4-trail-logs')
 
-            $res = InModuleScope -ModuleName BridgeWatcher -Parameters @{ TrailDir = "$trailDir\"; Cfg = $cfg; TestRoot = $TestDrive } -ScriptBlock {
+            $res = InModuleScope -ModuleName BridgeWatcher -Parameters @{ TrailDir = "$trailDir$([System.IO.Path]::DirectorySeparatorChar)"; Cfg = $cfg; TestRoot = $TestDrive } -ScriptBlock {
                 param($TrailDir, $Cfg, $TestRoot)
                 $lockErr = ''
                 try {
