@@ -69,6 +69,7 @@ Describe -Name 'Assigned' -Fixture {
             $workflow = Get-Content -LiteralPath $workflowPath -Raw
             $unitJob = [regex]::Match($workflow, '(?ms)^  unit-tests:\s*\n.*?(?=^  [\w-]+:|\z)').Value
             $unitJob | Should -Match -RegularExpression "(?m)^\s+TimingsPath\s*=\s*'\./Tests/test-timings\.seed\.json'\s*$"
+            $workflow | Should -Match -RegularExpression "(?m)^\s+BRIDGEWATCHER_VERIFY_INVARIANTS:\s*'1'\s*$"
             $seedPath = Join-Path -Path $script:repoRoot -ChildPath 'Tests/test-timings.seed.json'
             (Get-HistoricalTestTiming -Path $seedPath).Count | Should -BeGreaterThan -ExpectedValue 0
         }

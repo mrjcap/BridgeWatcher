@@ -266,6 +266,36 @@ Describe -Name 'Invoke-BridgeOCRRequest' -Fixture {
         Should -Invoke -CommandName Invoke-RestMethod -Times 0 -Exactly -Scope It
     }
 
+    It -Name 'Enforces case-sensitive trusted-body matching and custom positive HttpRequestTimeout in Resolve-BridgeOCRRequestContext' -Test {
+        $cfg = New-BridgeConfiguration
+        Mock -CommandName ConvertFrom-BridgeOCRRequestBody -MockWith { return [pscustomobject]@{} }
+
+        $script:LastGeneratedOcrRequestBody = $null
+        $null = Resolve-BridgeOCRRequestContext -Configuration $cfg -ApiKey 'k' -RequestBody '{"a":1}'
+        Should -Invoke -CommandName ConvertFrom-BridgeOCRRequestBody -Times 1 -Exactly -Scope It
+
+        $script:LastGeneratedOcrRequestBody = '{"a":1}'
+        $null = Resolve-BridgeOCRRequestContext -Configuration $cfg -ApiKey 'k' -RequestBody '{"a":1}'
+        Should -Invoke -CommandName ConvertFrom-BridgeOCRRequestBody -Times 1 -Exactly -Scope It
+
+        $script:LastGeneratedOcrRequestBody = '{"a":1}'
+        $null = Resolve-BridgeOCRRequestContext -Configuration $cfg -ApiKey 'k' -RequestBody '{"A":1}'
+        Should -Invoke -CommandName ConvertFrom-BridgeOCRRequestBody -Times 2 -Exactly -Scope It
+
+        $script:LastGeneratedOcrRequestBody = '{"a":1}'
+        $null = Resolve-BridgeOCRRequestContext -Configuration $cfg -ApiKey 'k' -RequestBody '{"b":2}'
+        Should -Invoke -CommandName ConvertFrom-BridgeOCRRequestBody -Times 3 -Exactly -Scope It
+
+        $cfg.Defaults.HttpRequestTimeout = 25
+        (Resolve-BridgeOCRRequestContext -Configuration $cfg -ApiKey 'k' -RequestBody '{"a":1}').TimeoutSec | Should -Be -ExpectedValue 25
+
+        $cfg.Defaults.HttpRequestTimeout = 0
+        (Resolve-BridgeOCRRequestContext -Configuration $cfg -ApiKey 'k' -RequestBody '{"a":1}').TimeoutSec | Should -Be -ExpectedValue 60
+
+        $cfg.Defaults.HttpRequestTimeout = $null
+        (Resolve-BridgeOCRRequestContext -Configuration $cfg -ApiKey 'k' -RequestBody '{"a":1}').TimeoutSec | Should -Be -ExpectedValue 60
+    }
+
 }
 }
 

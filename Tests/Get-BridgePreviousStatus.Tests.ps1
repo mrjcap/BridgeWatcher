@@ -159,4 +159,43 @@ Import-Module '$moduleManifest' -Force
         $previous.Count | Should -Be -ExpectedValue 1
         $previous[0].GefyraName | Should -BeExactly -ExpectedValue 'Ισθμία'
     }
+
+    It -Name 'Passes Depth to ConvertFrom-Json on PowerShell 6+ and omits Depth when IsLegacyPowerShell is true' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+        $snapFile = Join-Path -Path $caseDir -ChildPath 'legacy-depth.json'
+        Set-Content -LiteralPath $snapFile -Value '[{"GefyraName":"Ισθμία","GefyraStatus":"Ανοιχτή"}]' -Encoding utf8
+
+        $savedLegacy = $env:IsLegacyPowerShell
+        try {
+            InModuleScope -ModuleName BridgeWatcher -Parameters @{ Snap = $snapFile; Cfg = $script:Config } -ScriptBlock {
+                $script:DepthPassedList = [System.Collections.Generic.List[bool]]::new()
+                Mock -CommandName ConvertFrom-Json -MockWith {
+                    param([string]$InputObject, [int]$Depth)
+                    $null = $InputObject
+                    $null = $Depth
+                    $script:DepthPassedList.Add($PSBoundParameters.ContainsKey('Depth'))
+                    return @([pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή' })
+                }
+
+                $env:IsLegacyPowerShell = 'true'
+                $null = Get-BridgePreviousStatus -InputFile $Snap -Configuration $Cfg
+                $env:IsLegacyPowerShell = 'false'
+                $null = Get-BridgePreviousStatus -InputFile $Snap -Configuration $Cfg
+                Remove-Item -Path 'Env:IsLegacyPowerShell' -ErrorAction SilentlyContinue
+                $null = Get-BridgePreviousStatus -InputFile $Snap -Configuration $Cfg
+
+                $script:DepthPassedList.Count | Should -Be -ExpectedValue 3
+                $script:DepthPassedList[0] | Should -BeFalse
+                $script:DepthPassedList[1] | Should -BeTrue
+                $script:DepthPassedList[2] | Should -BeTrue
+            }
+        } finally {
+            if ($null -eq $savedLegacy) {
+                Remove-Item -Path 'Env:IsLegacyPowerShell' -ErrorAction SilentlyContinue
+            } else {
+                $env:IsLegacyPowerShell = $savedLegacy
+            }
+        }
+    }
 }

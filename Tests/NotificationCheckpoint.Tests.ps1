@@ -929,4 +929,244 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
             $fnBody | Should -Match -RegularExpression 'Write-BridgeTempFile'
         }
     }
+
+    It -Name 'Rejects single-sided untrusted journal paths, Unix 022 writable modes, and partially malformed checkpoint envelopes' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+        $journalFile = Join-Path -Path $caseDir -ChildPath 'partial-trust.pending.json'
+        Set-Content -LiteralPath $journalFile -Value '{}' -Encoding utf8BOM
+        $params = @{ CaseDir = $caseDir; JournalFile = $journalFile }
+
+        InModuleScope -ModuleName BridgeWatcher -Parameters $params -ScriptBlock {
+            $expectedParent = [System.IO.Path]::GetDirectoryName($JournalFile)
+            Mock -CommandName Write-Warning -MockWith {}
+            Mock -CommandName Get-BridgeSnapshotFileStamp -MockWith { throw 'Should not read untrusted journal' }
+
+            Mock -CommandName Test-BridgeOwnedPrivatePath -MockWith { $true }
+            Mock -CommandName Test-BridgeOwnedPrivatePath -ParameterFilter { $Path -eq $JournalFile } -MockWith { $false }
+            Get-BridgeJournalFileStamp -Path $JournalFile | Should -BeExactly -ExpectedValue 'UNREADABLE'
+
+            Mock -CommandName Test-BridgeOwnedPrivatePath -MockWith { $true }
+            Mock -CommandName Test-BridgeOwnedPrivatePath -ParameterFilter { $Path -eq $expectedParent } -MockWith { $false }
+            Get-BridgeJournalFileStamp -Path $JournalFile | Should -BeExactly -ExpectedValue 'UNREADABLE'
+            Should -Invoke -CommandName Get-BridgeSnapshotFileStamp -Times 0 -Exactly -Scope It
+        }
+    }
+
+    It -Name 'Rejects Unix 022 group or world-writable modes and partially malformed checkpoint envelopes' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+        $journalFile = Join-Path -Path $caseDir -ChildPath 'unix-mode-envelope.pending.json'
+        Set-Content -LiteralPath $journalFile -Value '{}' -Encoding utf8BOM
+
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ JournalFile = $journalFile } -ScriptBlock {
+            $script:IsWindowsPlatform | Should -Be -ExpectedValue ([bool]$IsWindows)
+            Mock -CommandName Get-BridgeUnixPathMeta -MockWith { [pscustomobject]@{ OwnerUid = 1000; CurrentUid = 1000; Mode = 0x192 } }
+            Test-BridgeOwnedPrivatePath -Path $JournalFile | Should -BeFalse
+
+            Mock -CommandName Get-BridgeUnixPathMeta -MockWith { [pscustomobject]@{ OwnerUid = 1000; CurrentUid = 1000; Mode = 0x182 } }
+            Test-BridgeOwnedPrivatePath -Path $JournalFile | Should -BeFalse
+
+            Mock -CommandName Get-BridgeUnixPathMeta -MockWith { [pscustomobject]@{ OwnerUid = 1000; CurrentUid = 1000; Mode = 0x180 } }
+            Test-BridgeOwnedPrivatePath -Path $JournalFile | Should -BeTrue
+
+            Test-BridgePendingCheckpointEnvelope -Parsed ([pscustomobject]@{ Stamp = 'S1' }) -CurrentStamp 'S1' | Should -BeFalse
+            Test-BridgePendingCheckpointEnvelope -Parsed ([pscustomobject]@{ Stamp = 'S1'; Data = $null }) -CurrentStamp 'S1' | Should -BeFalse
+            Test-BridgePendingCheckpointEnvelope -Parsed ([pscustomobject]@{ Data = @([pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Ανοιχτή' }) }) -CurrentStamp 'S1' | Should -BeFalse
+            Test-BridgePendingCheckpointEnvelope -Parsed ([pscustomobject]@{ Stamp = 'S1'; Data = @([pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = '   ' }) }) -CurrentStamp 'S1' | Should -BeFalse
+            Test-BridgePendingCheckpointEnvelope -Parsed ([pscustomobject]@{ Stamp = 'S1'; Data = @([pscustomobject]@{ GefyraName = '   '; GefyraStatus = 'Ανοιχτή' }) }) -CurrentStamp 'S1' | Should -BeFalse
+            Test-BridgePendingCheckpointEnvelope -Parsed ([pscustomobject]@{ Stamp = 'S1'; Data = @([pscustomobject]@{ GefyraName = 'Ποσειδωνία' }) }) -CurrentStamp 'S1' | Should -BeFalse
+            Test-BridgePendingCheckpointEnvelope -Parsed ([pscustomobject]@{ Stamp = 'S1'; Data = @([pscustomobject]@{ GefyraStatus = 'Ανοιχτή' }) }) -CurrentStamp 'S1' | Should -BeFalse
+            Test-BridgePendingCheckpointEnvelope -Parsed ([pscustomobject]@{ Stamp = 'S1'; Data = @([pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Ανοιχτή' }) }) -CurrentStamp 'S1' | Should -BeTrue
+        }
+    }
+
+    It -Name 'Resolves Configuration.Defaults.PendingCheckpointDirectory and partitions journal path cache when BRIDGEWATCHER_PENDING_DIR is unset' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $customPendingDirA = Join-Path -Path $caseDir -ChildPath 'custom-pending-dir-a'
+        $customPendingDirB = Join-Path -Path $caseDir -ChildPath 'custom-pending-dir-b'
+        $null = New-Item -ItemType Directory -Path $customPendingDirA -Force
+        $null = New-Item -ItemType Directory -Path $customPendingDirB -Force
+        $snapPath = Join-Path -Path $caseDir -ChildPath 'cfg-pending-snap.json'
+        $cfgWithDirA = New-BridgeConfiguration -LogDirectory $caseDir
+        $cfgWithDirA.Defaults | Add-Member -NotePropertyName 'PendingCheckpointDirectory' -NotePropertyValue $customPendingDirA -Force
+        $cfgWithDirB = New-BridgeConfiguration -LogDirectory $caseDir
+        $cfgWithDirB.Defaults | Add-Member -NotePropertyName 'PendingCheckpointDirectory' -NotePropertyValue $customPendingDirB -Force
+
+        $savedEnv = $env:BRIDGEWATCHER_PENDING_DIR
+        try {
+            Remove-Item -Path 'Env:BRIDGEWATCHER_PENDING_DIR' -ErrorAction SilentlyContinue
+            InModuleScope -ModuleName BridgeWatcher -Parameters @{ Snap = $snapPath; CfgA = $cfgWithDirA; CfgB = $cfgWithDirB; ExpectedDirA = $customPendingDirA; ExpectedDirB = $customPendingDirB } -ScriptBlock {
+                $script:PendingJournalPathByKey.Clear()
+                $resolvedA = Get-BridgePendingCheckpointPath -ResolvedSnapshot $Snap -Configuration $CfgA
+                $resolvedB = Get-BridgePendingCheckpointPath -ResolvedSnapshot $Snap -Configuration $CfgB
+                [System.IO.Path]::GetDirectoryName($resolvedA) | Should -BeExactly -ExpectedValue ([System.IO.Path]::GetFullPath($ExpectedDirA))
+                [System.IO.Path]::GetDirectoryName($resolvedB) | Should -BeExactly -ExpectedValue ([System.IO.Path]::GetFullPath($ExpectedDirB))
+
+                Set-StrictMode -Version Latest
+                try {
+                    $cfgNoDefaults = [pscustomobject]@{}
+                    $cfgNullDefaults = [pscustomobject]@{ Defaults = $null }
+                    $cfgEmptyDefaults = [pscustomobject]@{ Defaults = [pscustomobject]@{} }
+                    $cfgNullDir = [pscustomobject]@{ Defaults = [pscustomobject]@{ PendingCheckpointDirectory = $null } }
+                    (Get-BridgePendingCheckpointPath -ResolvedSnapshot $Snap -Configuration $cfgNoDefaults) | Should -Match -RegularExpression '\.pending\.json$'
+                    (Get-BridgePendingCheckpointPath -ResolvedSnapshot $Snap -Configuration $cfgNullDefaults) | Should -Match -RegularExpression '\.pending\.json$'
+                    (Get-BridgePendingCheckpointPath -ResolvedSnapshot $Snap -Configuration $cfgEmptyDefaults) | Should -Match -RegularExpression '\.pending\.json$'
+                    (Get-BridgePendingCheckpointPath -ResolvedSnapshot $Snap -Configuration $cfgNullDir) | Should -Match -RegularExpression '\.pending\.json$'
+                } finally {
+                    Set-StrictMode -Off
+                }
+            }
+        } finally {
+            if ($null -eq $savedEnv) {
+                Remove-Item -Path 'Env:BRIDGEWATCHER_PENDING_DIR' -ErrorAction SilentlyContinue
+            } else {
+                $env:BRIDGEWATCHER_PENDING_DIR = $savedEnv
+            }
+        }
+    }
+
+    It -Name 'Invokes Clear-BridgePendingSnapshot in Confirm-BridgeSnapshotExport unless PendingClearedByLastExport matches case-sensitively' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $snapA = Join-Path -Path $caseDir -ChildPath 'confirm-a.json'
+        $snapB = Join-Path -Path $caseDir -ChildPath 'confirm-b.json'
+        $cfgConfirm = New-BridgeConfiguration -LogDirectory $caseDir
+
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ SnapA = $snapA; SnapB = $snapB; Cfg = $cfgConfirm } -ScriptBlock {
+            $savedCleared = $script:PendingClearedByLastExport
+            try {
+                Mock -CommandName Clear-BridgePendingSnapshot -MockWith {}
+                Mock -CommandName Assert-BridgeSnapshotExport -MockWith {}
+                $okRes = [pscustomobject]@{ Success = $true }
+
+                $script:PendingClearedByLastExport = $null
+                Confirm-BridgeSnapshotExport -ExportResult $okRes -OutputFile $SnapA -ResolvedSnapshot $SnapA -CheckpointState @() -Configuration $Cfg -Cmdlet $null
+                Should -Invoke -CommandName Clear-BridgePendingSnapshot -Times 1 -Exactly -Scope It
+
+                $script:PendingClearedByLastExport = $SnapA
+                Confirm-BridgeSnapshotExport -ExportResult $okRes -OutputFile $SnapA -ResolvedSnapshot $SnapA -CheckpointState @() -Configuration $Cfg -Cmdlet $null
+                Should -Invoke -CommandName Clear-BridgePendingSnapshot -Times 1 -Exactly -Scope It
+
+                $script:PendingClearedByLastExport = $SnapA.ToUpperInvariant()
+                Confirm-BridgeSnapshotExport -ExportResult $okRes -OutputFile $SnapA -ResolvedSnapshot $SnapA -CheckpointState @() -Configuration $Cfg -Cmdlet $null
+                Should -Invoke -CommandName Clear-BridgePendingSnapshot -Times 2 -Exactly -Scope It
+
+                $script:PendingClearedByLastExport = $SnapB
+                Confirm-BridgeSnapshotExport -ExportResult $okRes -OutputFile $SnapA -ResolvedSnapshot $SnapA -CheckpointState @() -Configuration $Cfg -Cmdlet $null
+                Should -Invoke -CommandName Clear-BridgePendingSnapshot -Times 3 -Exactly -Scope It
+            } finally {
+                $script:PendingClearedByLastExport = $savedCleared
+            }
+        }
+    }
+
+    It -Name 'Preserves continuing Observation streaks, avoids redundant journal reads on matching/missing stamps, and enforces exact cache eviction and encoding toggles' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+        $cfgExtra = New-BridgeConfiguration -LogDirectory $caseDir
+        $savedLegacy = $env:IsLegacyPowerShell
+
+        try {
+            InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $caseDir; Cfg = $cfgExtra } -ScriptBlock {
+                $prevWithObs = [pscustomobject]@{
+                    GefyraName   = 'Ποσειδωνία'
+                    GefyraStatus = $Cfg.Statuses.ClosedWithSchedule
+                    Observation  = [pscustomobject]@{ Status = $Cfg.Statuses.Open; ConsecutiveOpenCount = 1 }
+                }
+                $currWithObs = [pscustomobject]@{
+                    GefyraName   = 'Ποσειδωνία'
+                    GefyraStatus = $Cfg.Statuses.ClosedWithSchedule
+                    Observation  = [pscustomobject]@{ Status = $Cfg.Statuses.Open; ConsecutiveOpenCount = 2 }
+                }
+                $kept = Resolve-BridgePendingObservationReset -PreviousRecord $prevWithObs -CurrentRecord $currWithObs
+                $kept.Observation.ConsecutiveOpenCount | Should -Be -ExpectedValue 1
+
+                $snap = Join-Path -Path $Dir -ChildPath 'fast-path-journal.json'
+                $key = [System.IO.Path]::GetFullPath($snap)
+                $cachedRec = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = $Cfg.Statuses.Open }
+                $script:PendingCheckpointBySnapshot[$key] = @{ Stamp = 'P1'; JournalStamp = 'J1'; Data = @($cachedRec) }
+                try {
+                    Mock -CommandName Get-BridgeSnapshotFileStamp -MockWith { 'P1' }
+                    Mock -CommandName Get-BridgeJournalFileStamp -MockWith { 'J1' }
+                    Mock -CommandName Read-BridgePendingCheckpointFile -MockWith { throw 'Should not reread matching journal' }
+                    $r1 = @(Resolve-BridgePreviousSnapshot -ResolvedSnapshot $snap -PreviousState @() -Configuration $Cfg)
+                    $r1.Count | Should -Be -ExpectedValue 1
+
+                    Mock -CommandName Get-BridgeJournalFileStamp -MockWith { 'MISSING' }
+                    $r2 = @(Resolve-BridgePreviousSnapshot -ResolvedSnapshot $snap -PreviousState @() -Configuration $Cfg)
+                    $r2.Count | Should -Be -ExpectedValue 1
+                    Should -Invoke -CommandName Read-BridgePendingCheckpointFile -Times 0 -Exactly -Scope It
+                } finally {
+                    $null = $script:PendingCheckpointBySnapshot.Remove($key)
+                }
+
+                $script:PendingPathHashByKey.Clear()
+                $script:PendingJournalPathByKey.Clear()
+                for ($i = 0; $i -lt 64; $i++) {
+                    $null = Get-BridgePendingCheckpointPath -ResolvedSnapshot (Join-Path -Path $Dir -ChildPath "exact-cap-$i.json") -Configuration $Cfg
+                }
+                $script:PendingPathHashByKey.Count | Should -Be -ExpectedValue 64
+                $script:PendingJournalPathByKey.Count | Should -Be -ExpectedValue 64
+                $null = Get-BridgePendingCheckpointPath -ResolvedSnapshot (Join-Path -Path $Dir -ChildPath 'exact-cap-64.json') -Configuration $Cfg
+                $script:PendingPathHashByKey.Count | Should -Be -ExpectedValue 1
+                $script:PendingJournalPathByKey.Count | Should -Be -ExpectedValue 1
+
+                $script:PendingCheckpointBySnapshot.Clear()
+                Mock -CommandName Write-BridgePendingCheckpointFile -MockWith {}
+                for ($j = 0; $j -lt 16; $j++) {
+                    Save-BridgePendingSnapshot -ResolvedSnapshot (Join-Path -Path $Dir -ChildPath "mem-cap-$j.json") -CheckpointState @($cachedRec) -Configuration $Cfg
+                }
+                $script:PendingCheckpointBySnapshot.Count | Should -Be -ExpectedValue 16
+                Save-BridgePendingSnapshot -ResolvedSnapshot (Join-Path -Path $Dir -ChildPath 'mem-cap-0.json') -CheckpointState @($cachedRec) -Configuration $Cfg
+                $script:PendingCheckpointBySnapshot.Count | Should -Be -ExpectedValue 16
+                Save-BridgePendingSnapshot -ResolvedSnapshot (Join-Path -Path $Dir -ChildPath 'mem-cap-16.json') -CheckpointState @($cachedRec) -Configuration $Cfg
+                $script:PendingCheckpointBySnapshot.Count | Should -Be -ExpectedValue 1
+                Clear-BridgePendingSnapshot -ResolvedSnapshot (Join-Path -Path $Dir -ChildPath 'mem-cap-16.json') -Configuration $Cfg
+                $script:PendingCheckpointBySnapshot.Count | Should -Be -ExpectedValue 0
+                $script:PendingCheckpointBySnapshot.Clear()
+
+                $env:IsLegacyPowerShell = 'true'
+                Get-BridgeJournalEncoding | Should -BeExactly -ExpectedValue 'utf8'
+                $env:IsLegacyPowerShell = 'false'
+                Get-BridgeJournalEncoding | Should -BeExactly -ExpectedValue 'utf8BOM'
+                Remove-Item -Path 'Env:IsLegacyPowerShell' -ErrorAction SilentlyContinue
+                Get-BridgeJournalEncoding | Should -BeExactly -ExpectedValue 'utf8BOM'
+
+                $savedWin = $script:IsWindowsPlatform
+                try {
+                    $script:IsWindowsPlatform = $false
+                    Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'stat' } -MockWith { [pscustomobject]@{ Source = { '1000:700' } } }
+                    Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'id' } -MockWith { $null }
+                    Get-BridgeUnixPathMeta -Path $Dir | Should -BeNullOrEmpty
+                } finally {
+                    $script:IsWindowsPlatform = $savedWin
+                }
+            }
+        } finally {
+            if ($null -eq $savedLegacy) {
+                Remove-Item -Path 'Env:IsLegacyPowerShell' -ErrorAction SilentlyContinue
+            } else {
+                $env:IsLegacyPowerShell = $savedLegacy
+            }
+        }
+    }
+
+    It -Name 'Skips Resolve-BridgeDeferredSnapshot when Update-BridgeStatus has no deferred openings' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+        $snapFile = Join-Path -Path $caseDir -ChildPath 'no-deferred.json'
+        $cfgNoDef = New-BridgeConfiguration -LogDirectory $caseDir
+        $base = $cfgNoDef.Urls.BaseImage.TrimEnd('/')
+        $openState = @(
+            [pscustomobject]@{ GefyraName = $cfgNoDef.BridgeNames.poseidonia; GefyraStatus = $cfgNoDef.Statuses.Open; ImageUrl = "$base/image-bridge-open-no-schedule.php?1"; ImageHash = $null },
+            [pscustomobject]@{ GefyraName = $cfgNoDef.BridgeNames.isthmia; GefyraStatus = $cfgNoDef.Statuses.Open; ImageUrl = "$base/image-bridge-open-no-schedule.php?1"; ImageHash = $null }
+        )
+        ConvertTo-Json -InputObject $openState -Depth 5 | Set-Content -LiteralPath $snapFile -Encoding utf8BOM
+
+        Mock -ModuleName BridgeWatcher -CommandName Get-BridgeStatus -MockWith { return $openState }
+        Mock -ModuleName BridgeWatcher -CommandName Resolve-BridgeDeferredSnapshot -MockWith { throw 'Should not invoke Resolve-BridgeDeferredSnapshot when DeferredOpenings is empty' }
+
+        $null = Update-BridgeStatus -OutputFile $snapFile -ApiKey 'a' -PoUserKey 'u' -PoApiKey 'k' -Configuration $cfgNoDef
+        Should -Invoke -ModuleName BridgeWatcher -CommandName Resolve-BridgeDeferredSnapshot -Times 0 -Exactly -Scope It
+    }
 }

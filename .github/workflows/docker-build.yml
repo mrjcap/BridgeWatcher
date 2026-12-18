@@ -271,6 +271,7 @@ jobs:
           export IMAGE_TAG="$DOCKERHUB_USERNAME/$IMAGE_NAME:$VERSION"
           bash Tests/E2E/run-image-e2e.sh happy
           bash Tests/E2E/run-image-e2e.sh pushover-reject
+          bash Tests/E2E/run-image-e2e.sh readonly-locks
 
       - name: Upload E2E evidence
         if: always() && steps.e2e.outcome == 'failure'

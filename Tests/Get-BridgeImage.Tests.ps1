@@ -137,5 +137,19 @@ a decoy div has data-class panel-primary before the real panel-primary|image-bri
             $scoped | Should -Match -RegularExpression 'image-bridge-open-no-schedule\.php\?99'
             $scoped | Should -Not -Match -RegularExpression 'image-bridge-always-close'
         }
+
+        It -Name 'Preserves sticky panel-body tracking across nested divs and avoids returning null when panel cache is uninitialized' -Test {
+            $nestedPanel = '<div class="panel-heading"><h4>Ισθμία</h4></div><div class="panel-body"><div class="inner"><img src="image-bridge-open-no-schedule.php?7"></div></div></div><div class="panel-body"><img src="image-bridge-always-close.php?9"></div>'
+            $scoped = Select-BridgePanelScopeHtml -BlockHtml $nestedPanel -SkipCommentStrip
+            $scoped | Should -Match -RegularExpression 'image-bridge-open-no-schedule\.php\?7'
+            $scoped | Should -Not -Match -RegularExpression 'image-bridge-always-close'
+
+            $html = '<div class="panel panel-primary"><div class="panel-heading"><h4>Ισθμία</h4></div><div class="panel-body"><img src="image-bridge-open-no-schedule.php?5"></div></div>'
+            $script:LastParsedPanelBlocks = $null
+            $script:LastParsedHtml = $html
+            $blocks = Get-BridgePanelBlockList -HtmlContent $html
+            $blocks | Should -Not -BeNullOrEmpty
+            $blocks.Count | Should -Be -ExpectedValue 1
+        }
     }
 }

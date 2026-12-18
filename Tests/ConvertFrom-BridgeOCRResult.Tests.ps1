@@ -407,6 +407,33 @@ Describe -Name 'ConvertFrom-BridgeOCRResult - Καταγραφή σφάλματ�
         Test-BridgeScheduledOpening -PreviousBridge $prevBridge -CurrentBridge $currBridge -Configuration $script:Config | Should -BeTrue
     }
 
+    It -Name 'Falls back to default Athens timezones on empty array, guards empty responses under StrictMode, and marks exact now == From as Active' -Test {
+        $tz = Resolve-BridgeScheduleTimeZone -TimezoneIds @()
+        $tz | Should -Not -BeNullOrEmpty
+
+        Set-StrictMode -Version Latest
+        try {
+            $emptyResp = [PSCustomObject]@{ responses = @() }
+            (ConvertFrom-BridgeOCRResult -ApiResponse $emptyResp -Configuration $script:Config) | Should -BeNullOrEmpty
+        } finally {
+            Set-StrictMode -Off
+        }
+
+        Mock -CommandName Get-Date -MockWith { [datetime]::new(2030, 1, 15, 8, 0, 0, [DateTimeKind]::Utc) }
+        $exactFromApi = [PSCustomObject]@{
+            responses = @(
+                [PSCustomObject]@{
+                    textAnnotations = @(
+                        [PSCustomObject]@{ description = "15/01/2030 10:00 έως 15/01/2030 12:00" }
+                    )
+                }
+            )
+        }
+        $exactRes = ConvertFrom-BridgeOCRResult -ApiResponse $exactFromApi -Configuration $script:Config
+        $exactRes | Should -Not -BeNullOrEmpty
+        $exactRes.ScheduleState | Should -BeExactly -ExpectedValue 'Active'
+    }
+
 }
 }
 

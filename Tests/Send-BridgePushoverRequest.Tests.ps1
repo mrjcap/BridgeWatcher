@@ -129,5 +129,17 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
         { Send-BridgePushoverRequest -Payload @{ message = 'test' } -Configuration $cfg } | Should -Throw
         Should -Invoke -CommandName Invoke-RestMethod -Times 0 -Exactly -Scope It
     }
+
+    It -Name 'Adds jitter to exponential baseSleep rather than subtracting it on retry backoff' -Test {
+        $script:CapturedSleeps = [System.Collections.Generic.List[int]]::new()
+        Mock -CommandName Get-Random -MockWith { return 2 }
+        Mock -CommandName Start-Sleep -MockWith { param($Seconds) $script:CapturedSleeps.Add([int]$Seconds) }
+        Mock -CommandName Invoke-RestMethod -MockWith { throw [System.IO.IOException]::new('Transient retry') }
+
+        { Send-BridgePushoverRequest -Payload @{ message = 'retry jitter check' } -Configuration $script:Config } | Should -Throw
+        $script:CapturedSleeps.Count | Should -Be -ExpectedValue 2
+        $script:CapturedSleeps[0] | Should -Be -ExpectedValue 4
+        $script:CapturedSleeps[1] | Should -Be -ExpectedValue 6
+    }
 }
 }

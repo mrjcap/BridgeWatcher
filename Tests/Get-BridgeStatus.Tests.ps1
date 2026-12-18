@@ -279,4 +279,31 @@ Describe -Name 'Get-BridgeStatus Configuration Fallbacks' -Fixture {
         Should -Invoke -CommandName Invoke-WebRequest -Times 1 -Exactly
         Should -Invoke -CommandName Get-BridgeStatusFromHtml -Times 1 -Exactly
     }
+
+    It -Name 'Adds jitter to baseSleep during transient web retries and rejects null HTML parse results under StrictMode' -Test {
+        $script:StatusSleeps = [System.Collections.Generic.List[int]]::new()
+        $script:WebAttempts = 0
+        Mock -CommandName Get-Random -MockWith { return 2 }
+        Mock -CommandName Start-Sleep -MockWith { param($Seconds) $script:StatusSleeps.Add([int]$Seconds) }
+        Mock -CommandName Write-BridgeLog -MockWith {}
+        Mock -CommandName Invoke-WebRequest -MockWith {
+            $script:WebAttempts++
+            if ($script:WebAttempts -lt 3) {
+                throw [System.IO.IOException]::new('Transient status fetch failure')
+            }
+            return [pscustomobject]@{ Content = '<html>ok</html>' }
+        }
+        Mock -CommandName Get-BridgeStatusFromHtml -MockWith { return $null }
+
+        $cfg = New-BridgeConfiguration -LogDirectory $TestDrive
+        Set-StrictMode -Version Latest
+        try {
+            { Get-BridgeStatus -Configuration $cfg } | Should -Throw -ExpectedMessage '*Δεν βρέθηκαν γέφυρες στο HTML περιεχόμενο*'
+        } finally {
+            Set-StrictMode -Off
+        }
+        $script:StatusSleeps.Count | Should -Be -ExpectedValue 2
+        $script:StatusSleeps[0] | Should -Be -ExpectedValue 4
+        $script:StatusSleeps[1] | Should -Be -ExpectedValue 6
+    }
 }

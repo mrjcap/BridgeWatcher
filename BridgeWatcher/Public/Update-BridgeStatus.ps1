@@ -580,9 +580,7 @@ function Clear-BridgePendingSnapshot {
         [PSCustomObject]$Configuration = $null
     )
     $key = [System.IO.Path]::GetFullPath($ResolvedSnapshot)
-    if ($script:PendingCheckpointBySnapshot.Count -gt 0) {
-        $null = $script:PendingCheckpointBySnapshot.Remove($key)
-    }
+    $null = $script:PendingCheckpointBySnapshot.Remove($key)
     $journalPath = Get-BridgePendingCheckpointPath -ResolvedSnapshot $key -Configuration $Configuration
     if ([System.IO.File]::Exists($journalPath)) {
         Remove-BridgePendingCheckpointFile -JournalPath $journalPath
