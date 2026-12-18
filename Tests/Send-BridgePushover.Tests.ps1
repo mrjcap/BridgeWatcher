@@ -212,4 +212,19 @@ Describe -Name 'Send-Pushover' -Fixture {
             $Payload.priority -eq $PriorityValue
         }
     }
+
+    It -Name 'Enforces ErrorAction Stop on Send-BridgePushoverRequest under Continue preference' -Test {
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            Mock -ModuleName BridgeWatcher -CommandName Write-BridgeLog -MockWith {}
+            Mock -ModuleName BridgeWatcher -CommandName Send-BridgePushoverRequest -MockWith {
+                Write-Error -Message 'send request non-terminating' -ErrorAction ([string]$PesterBoundParameters['ErrorAction'])
+                return @{ status = 1 }
+            }
+            { Send-BridgePushover -Configuration $script:Config -PoUserKey 'u' -PoApiKey 'k' -Message 'eap test' } | Should -Throw
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+    }
 }

@@ -1,12 +1,13 @@
-﻿$script:InfoPhpImagePattern = 'info\.php\?\d+'
-$script:ScheduleImageSrcPattern = '(?:^|/)image-bridge-open-with-schedule[^/?#]*\.php(?:[?#]|$)'
+﻿$script:InfoPhpImagePattern = '(?i)(?:^|/)info\.php\?\d+'
+$script:ScheduleImageSrcPattern = '(?i)(?:^|/)image-bridge-open-with-schedule[^/?#]*\.php(?:[?#]|$)'
 $script:StatusPatternStrings = @{
-    Maintenance        = 'image-bridge-close-for-maintenance\.php(\?\d+)?'
-    SchedulePoseidonia = 'image-bridge-open-with-schedule-posidonia\.php(\?\d+)?'
-    ScheduleIsthmia    = 'image-bridge-open-with-schedule-isthmia\.php(\?\d+)?'
-    AlwaysClose        = 'image-bridge-always-close\.php(\?\d+)?'
-    OpenNoSchedule     = 'image-bridge-open-no-schedule\.php(\?\d+)?'
+    Maintenance        = '(?i)(?:^|/)image-bridge-close-for-maintenance\.php(?:[?#]|$)'
+    SchedulePoseidonia = '(?i)(?:^|/)image-bridge-open-with-schedule-posidonia\.php(?:[?#]|$)'
+    ScheduleIsthmia    = '(?i)(?:^|/)image-bridge-open-with-schedule-isthmia\.php(?:[?#]|$)'
+    AlwaysClose        = '(?i)(?:^|/)image-bridge-always-close\.php(?:[?#]|$)'
+    OpenNoSchedule     = '(?i)(?:^|/)image-bridge-open-no-schedule\.php(?:[?#]|$)'
 }
+$script:StatusPathSplitChars = [char[]]@('?', '#')
 
 <#
 .SYNOPSIS
@@ -29,21 +30,22 @@ function Find-BridgeStatusPatternMatch {
 
     $hasInfo = $false
     $hasSchedule = $false
-    $srcs = [string[]]::new($BridgeImages.Count)
+    $srcPaths = [string[]]::new($BridgeImages.Count)
     for ($i = 0; $i -lt $BridgeImages.Count; $i++) {
-        $s = [string]$BridgeImages[$i].src
-        $srcs[$i] = $s
+        $s = ([string]$BridgeImages[$i].src).Trim()
+        $p = $s.Split($script:StatusPathSplitChars, 2)[0]
+        $srcPaths[$i] = $p
         if ($s -match $script:InfoPhpImagePattern) {
             $hasInfo = $true
         }
-        if ($s -match $script:ScheduleImageSrcPattern) {
+        if ($p -match $script:ScheduleImageSrcPattern) {
             $hasSchedule = $true
         }
     }
     foreach ($statusEntry in $StatusPatterns.GetEnumerator()) {
         $pattern = [string]$statusEntry.Value
-        for ($i = 0; $i -lt $srcs.Length; $i++) {
-            if ($srcs[$i] -match $pattern) {
+        for ($i = 0; $i -lt $srcPaths.Length; $i++) {
+            if ($srcPaths[$i] -match $pattern) {
                 return @{
                     Status      = $statusEntry.Key
                     Image       = $BridgeImages[$i]

@@ -1,4 +1,6 @@
-﻿<#
+﻿$script:StatusFatalStatusCodes = @(300, 301, 302, 303, 307, 308, 400, 401, 403, 404)
+
+<#
     .SYNOPSIS
     Fetches the bridge status webpage with retry and fatal HTTP status handling.
     .DESCRIPTION
@@ -27,7 +29,7 @@ function Invoke-BridgeStatusWebRequest {
             return Invoke-WebRequest -Uri $Uri -TimeoutSec $Configuration.Defaults.HttpRequestTimeout -UseBasicParsing -MaximumRedirection 0 -ErrorAction 'Stop'
         } catch {
             $httpError = $_
-            $errInfo = Get-BridgeHttpExceptionInfo -Exception $httpError.Exception -FatalStatusCodes @(400, 401, 403, 404)
+            $errInfo = Get-BridgeHttpExceptionInfo -Exception $httpError.Exception -FatalStatusCodes $script:StatusFatalStatusCodes
             $errorResponse = $errInfo.Response
             try {
                 if ($errInfo.IsFatal -or $i -eq $maxRetries) {
@@ -47,6 +49,175 @@ function Invoke-BridgeStatusWebRequest {
             }
         }
     }
+}
+
+<#
+.SYNOPSIS
+Detects a leading UTF-8 or UTF-16 byte-order mark in an HTML response buffer.
+
+.DESCRIPTION
+Inspects the opening bytes of Bytes according to HTML5 BOM precedence (UTF-8 EF BB BF, UTF-16LE FF FE, UTF-16BE FE FF) and returns the matching encoding and byte offset, or $null when no BOM is present.
+
+.PARAMETER Bytes
+The raw response byte array.
+#>
+function Get-BridgeHtmlBomEncoding {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes
+    )
+
+    if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) {
+        return @{ Encoding = [System.Text.Encoding]::UTF8; Offset = 3 }
+    }
+    if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE) {
+        return @{ Encoding = [System.Text.Encoding]::Unicode; Offset = 2 }
+    }
+    if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xFE -and $Bytes[1] -eq 0xFF) {
+        return @{ Encoding = [System.Text.Encoding]::BigEndianUnicode; Offset = 2 }
+    }
+    return $null
+}
+
+<#
+.SYNOPSIS
+Resolves a .NET Encoding by charset name without throwing on unknown or invalid names.
+
+.DESCRIPTION
+Calls System.Text.Encoding.GetEncoding inside a guarded try/catch and returns the resolved Encoding or $null when the name is empty or unrecognized.
+
+.PARAMETER Name
+The candidate HTTP or HTML charset name.
+#>
+function Resolve-BridgeValidatedEncoding {
+    [CmdletBinding()]
+    [OutputType([System.Text.Encoding])]
+    param (
+        [Parameter()][AllowNull()][AllowEmptyString()][string]$Name
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        return $null
+    }
+    $resolveFailure = $null
+    try {
+        return [System.Text.Encoding]::GetEncoding($Name)
+    } catch {
+        $resolveFailure = $_
+    }
+    Write-Verbose -Message "Unrecognized HTML charset '$Name': $($resolveFailure.Exception.Message)"
+    return $null
+}
+
+<#
+.SYNOPSIS
+Extracts the declared character set name from an HTTP response Content-Type header or HTML meta charset tag.
+
+.DESCRIPTION
+Validates Response.Headers['Content-Type'] charset first (falling through to HTML meta scanning if the header charset is unrecognized) and strips HTML comments from the opening 4096 ASCII bytes before matching a meta charset declaration.
+
+.PARAMETER Bytes
+The raw response byte array.
+
+.PARAMETER Response
+Optional WebResponseObject providing HTTP headers.
+#>
+function Get-BridgeHtmlCharsetName {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes,
+        [Parameter()][AllowNull()][object]$Response = $null
+    )
+
+    if ($Bytes.Length -eq 0) {
+        return ''
+    }
+    if ($null -ne $Response) {
+        $headersProp = $Response.PSObject.Properties['Headers']
+        $headers = if ($null -ne $headersProp) { $headersProp.Value } else { $null }
+        if ($headers -is [System.Collections.IDictionary] -and ([System.Collections.IDictionary]$headers).Contains('Content-Type')) {
+            $ctVal = [string](([System.Collections.IDictionary]$headers).get_Item('Content-Type'))
+            if ($ctVal -match '(?i)\bcharset\s*=\s*"?([a-z0-9._-]+)"?' -and $null -ne (Resolve-BridgeValidatedEncoding -Name $Matches[1])) {
+                return $Matches[1]
+            }
+        }
+    }
+    $headLen = [System.Math]::Min(4096, $Bytes.Length)
+    $asciiHead = [System.Text.Encoding]::ASCII.GetString($Bytes, 0, $headLen)
+    $uncommentedHead = $asciiHead -replace '(?s)<!--(?:>|->|.*?--!?>|.*$)', ''
+    if ($uncommentedHead -match '(?i)<meta\b[^>]*\bcharset\s*=\s*["'']?([a-z0-9._-]+)') {
+        return $Matches[1]
+    }
+    return ''
+}
+
+<#
+.SYNOPSIS
+Decodes raw HTML response bytes using HTML5 BOM precedence, validated Content-Type charset, uncommented HTML meta charset, or UTF-8 fallback.
+
+.DESCRIPTION
+Handles empty byte arrays cleanly, honors UTF-8 and UTF-16 BOMs first, registers CodePagesEncodingProvider for legacy Greek encodings such as windows-1253 and ISO-8859-7, and falls back to UTF-8 when no valid charset is declared.
+
+.PARAMETER Bytes
+The raw response byte array.
+
+.PARAMETER Response
+The WebResponseObject whose headers may supply a charset parameter.
+#>
+function ConvertFrom-BridgeHtmlByteBuffer {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes,
+        [Parameter()][AllowNull()][object]$Response = $null
+    )
+
+    if ($Bytes.Length -eq 0) {
+        return ''
+    }
+    [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance)
+    $bomInfo = Get-BridgeHtmlBomEncoding -Bytes $Bytes
+    if ($null -ne $bomInfo) {
+        return $bomInfo.Encoding.GetString($Bytes, $bomInfo.Offset, $Bytes.Length - $bomInfo.Offset)
+    }
+    $charset = Get-BridgeHtmlCharsetName -Bytes $Bytes -Response $Response
+    $resolved = Resolve-BridgeValidatedEncoding -Name $charset
+    $encoding = if ($null -ne $resolved) { $resolved } else { [System.Text.Encoding]::UTF8 }
+    return $encoding.GetString($Bytes)
+}
+
+<#
+.SYNOPSIS
+Extracts decoded HTML text from an Invoke-WebRequest response object with full BOM and meta charset accuracy.
+
+.DESCRIPTION
+Decodes raw byte responses and prefers RawContentStream bytes when Content-Type omits an explicit charset so HTML meta charset declarations beyond PowerShell 7's 1024-byte prescan decode Greek text accurately.
+
+.PARAMETER Response
+The response object returned by Invoke-BridgeStatusWebRequest.
+#>
+function Get-BridgeResponseHtmlText {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNull()][object]$Response
+    )
+
+    if ($Response.Content -is [byte[]]) {
+        return (ConvertFrom-BridgeHtmlByteBuffer -Bytes $Response.Content -Response $Response)
+    }
+    $headersProp = $Response.PSObject.Properties['Headers']
+    $headers = if ($null -ne $headersProp) { $headersProp.Value } else { $null }
+    $hasHeaderCharset = ($headers -is [System.Collections.IDictionary]) -and
+        ([System.Collections.IDictionary]$headers).Contains('Content-Type') -and
+        ([string](([System.Collections.IDictionary]$headers).get_Item('Content-Type')) -match '(?i)\bcharset\s*=')
+    $rawProp = $Response.PSObject.Properties['RawContentStream']
+    if (-not $hasHeaderCharset -and $null -ne $rawProp -and $rawProp.Value -is [System.IO.MemoryStream] -and $rawProp.Value.Length -gt 0) {
+        return (ConvertFrom-BridgeHtmlByteBuffer -Bytes ([byte[]]$rawProp.Value.ToArray()) -Response $Response)
+    }
+    return [string]$Response.Content
 }
 
 <#
@@ -87,8 +258,13 @@ function Get-BridgeStatus {
     process {
         $Uri = $Configuration.Urls.Source
         Write-BridgeLogSafe -Configuration $Configuration -Stage $Configuration.LoggingConfig.InfoStage -Message '🌐 Λήψη περιεχομένου' -WarningPrefix 'Status fetch start log write failed'
-        $response = Invoke-BridgeStatusWebRequest -Uri $Uri -Configuration $Configuration -Cmdlet $PSCmdlet
-        $htmlData = $response.Content
+        $response = $null
+        try {
+            $response = Invoke-BridgeStatusWebRequest -Uri $Uri -Configuration $Configuration -Cmdlet $PSCmdlet
+            $htmlData = Get-BridgeResponseHtmlText -Response $response
+        } finally {
+            Close-BridgeWebResponse -Response $response
+        }
         Write-BridgeLogSafe -Configuration $Configuration -Stage $Configuration.LoggingConfig.InfoStage -Message '🔍 Ανάλυση HTML για εύρεση καταστάσεων γέφυρας' -WarningPrefix 'HTML parsing start log write failed'
         try {
             $bridgeStatuses = Get-BridgeStatusFromHtml -Configuration $Configuration -Html $htmlData -Timestamp (Get-Date -Format o) -ErrorAction Stop

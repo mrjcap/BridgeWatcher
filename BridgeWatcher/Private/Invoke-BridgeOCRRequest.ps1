@@ -1,4 +1,5 @@
 ﻿$script:LastGeneratedOcrRequestBody = $null
+$script:OcrFatalStatusCodes = @(300, 301, 302, 303, 307, 308, 400, 401, 403, 404, 413, 422)
 
 <#
 .SYNOPSIS
@@ -60,13 +61,39 @@ function Resolve-BridgeOCRRequestContext {
         throw [System.ArgumentException]::new('The OCR API URL must be an absolute HTTPS URL without embedded credentials.')
     }
     $timeout = 60
-    $configuredTimeout = $Configuration.Defaults.HttpRequestTimeout
-    if ($null -ne $configuredTimeout -and [int]$configuredTimeout -gt 0) {
-        $timeout = [int]$configuredTimeout
+    $timeoutProp = $Configuration.Defaults.PSObject.Properties['HttpRequestTimeout']
+    if ($null -ne $timeoutProp -and $null -ne $timeoutProp.Value -and [int]$timeoutProp.Value -gt 0) {
+        $timeout = [int]$timeoutProp.Value
     }
     return @{
         Url        = $url
         TimeoutSec = $timeout
+    }
+}
+
+<#
+.SYNOPSIS
+Validates that an OCR API response is a structured object rather than an empty string, XML/HTML error page, or bare array.
+
+.DESCRIPTION
+Throws IOException inside the Invoke-BridgeOCRRequest retry loop when Invoke-RestMethod returns null, a string, an XML document, or an array so transient soft-error HTTP 200/204 responses are retried.
+
+.PARAMETER Response
+The value returned by Invoke-RestMethod.
+#>
+function Assert-BridgeOcrResponseValid {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter()][AllowNull()][object]$Response
+    )
+    if ($null -eq $Response) {
+        throw [System.IO.IOException]::new('OCR API returned an empty or null response body.')
+    }
+    $isStructured = ($Response -is [System.Collections.IDictionary]) -or
+        ($Response.PSObject.BaseObject -is [System.Management.Automation.PSCustomObject])
+    if (-not $isStructured) {
+        throw [System.IO.IOException]::new("OCR API returned an unexpected non-object response body ($($Response.GetType().FullName)).")
     }
 }
 
@@ -123,9 +150,10 @@ function Invoke-BridgeOCRRequest {
         for ($i = 1; $i -le $maxRetries; $i++) {
             try {
                 $result = Invoke-RestMethod @invokeRestMethodSplat
+                Assert-BridgeOcrResponseValid -Response $result
                 break
             } catch {
-                $errInfo = Get-BridgeHttpExceptionInfo -Exception $_.Exception -FatalStatusCodes @(400, 401, 403, 404, 413, 422)
+                $errInfo = Get-BridgeHttpExceptionInfo -Exception $_.Exception -FatalStatusCodes $script:OcrFatalStatusCodes
                 $response = $errInfo.Response
                 try {
                     if ($errInfo.IsFatal -or $i -eq $maxRetries) { throw }

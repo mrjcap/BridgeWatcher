@@ -21,8 +21,11 @@ function Resolve-BridgeCachedBaseUri {
         [string]$BaseUrl
     )
 
-    $uriObj = [uri]("$($BaseUrl.TrimEnd('/'))/")
-    $hostName = if ($uriObj.Host.StartsWith('www.', [System.StringComparison]::OrdinalIgnoreCase)) { $uriObj.Host.Substring(4) } else { $uriObj.Host }
+    $parsedBase = [uri]$BaseUrl
+    $pathOnly = $parsedBase.GetLeftPart([System.UriPartial]::Path).TrimEnd('/')
+    $uriObj = [uri]"$pathOnly/"
+    $idnHost = $uriObj.IdnHost
+    $hostName = if ($idnHost.StartsWith('www.', [System.StringComparison]::OrdinalIgnoreCase)) { $idnHost.Substring(4) } else { $idnHost }
     $script:LastBaseUrlString = $BaseUrl
     $script:LastBaseUriObject = $uriObj
     $script:LastBaseHostStripped = $hostName
@@ -163,6 +166,88 @@ function Get-BridgeCachedImageHash {
 
 <#
 .SYNOPSIS
+Tests whether a downloaded image byte buffer begins with HTML, SVG, or XML markup after stripping BOMs, comments, and XML declarations.
+
+.DESCRIPTION
+Handles UTF-8 and UTF-16 byte-order marks, leading whitespace beyond 64 bytes, XML prologs, and leading HTML comments so disguised WAF or PHP error pages are never hashed or sent to Vision OCR.
+
+.PARAMETER Bytes
+The raw response byte array to inspect.
+#>
+function Test-BridgeHtmlImagePayload {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][byte[]]$Bytes
+    )
+
+    $offset = 0
+    $encoding = [System.Text.Encoding]::ASCII
+    if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) {
+        $offset = 3
+        $encoding = [System.Text.Encoding]::UTF8
+    } elseif ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE) {
+        $offset = 2
+        $encoding = [System.Text.Encoding]::Unicode
+    } elseif ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xFE -and $Bytes[1] -eq 0xFF) {
+        $offset = 2
+        $encoding = [System.Text.Encoding]::BigEndianUnicode
+    }
+    $prefixLen = [System.Math]::Min(512, $Bytes.Length - $offset)
+    if ($prefixLen -le 0) {
+        return $false
+    }
+    $prefixText = $encoding.GetString($Bytes, $offset, $prefixLen)
+    $stripped = [regex]::Replace($prefixText, '(?is)^(?:\s|<\?xml\b[^>]*\?>|<!--(?:>|->|.*?--!?>|.*$))+', '', [System.Text.RegularExpressions.RegexOptions]::None, [timespan]::FromSeconds(1))
+    return ($stripped -match '(?i)^(?:<!DOCTYPE\b|<html[\s>]|<head[\s>]|<body[\s>]|<svg[\s>]|<title[\s>]|<script[\s>])')
+}
+
+<#
+.SYNOPSIS
+Extracts raw bytes from an Invoke-WebRequest response object.
+.DESCRIPTION
+Prefers RawContentStream when it is a non-empty MemoryStream, falls back to byte array Content, and otherwise UTF-8 encodes string Content.
+.PARAMETER Response
+The HTTP response object returned by Invoke-WebRequest.
+.OUTPUTS
+[byte[]]
+#>
+function ConvertTo-BridgeImageByteBuffer {
+    [CmdletBinding()]
+    [OutputType([byte[]])]
+    param(
+        [Parameter(Mandatory)][ValidateNotNull()][object]$Response
+    )
+
+    $headersProp = $Response.PSObject.Properties['Headers']
+    if ($null -ne $headersProp -and $null -ne $headersProp.Value -and $headersProp.Value -is [System.Collections.IDictionary]) {
+        $contentType = $null
+        if (([System.Collections.IDictionary]$headersProp.Value).Contains('Content-Type')) {
+            $contentType = [string](([System.Collections.IDictionary]$headersProp.Value).get_Item('Content-Type'))
+        }
+        if (-not [string]::IsNullOrEmpty($contentType) -and $contentType -match '(?i)\b(?:text/html|application/xhtml\+xml|image/svg\+xml)\b') {
+            throw [System.IO.IOException]::new("Image download returned unexpected HTML Content-Type '$contentType'.")
+        }
+    }
+    $rawProp = $Response.PSObject.Properties['RawContentStream']
+    [byte[]]$bytes = if ($null -ne $rawProp -and $rawProp.Value -is [System.IO.MemoryStream] -and $rawProp.Value.Length -gt 0) {
+        [byte[]]($rawProp.Value.ToArray())
+    } elseif ($Response.Content -is [byte[]]) {
+        $Response.Content
+    } else {
+        [System.Text.Encoding]::UTF8.GetBytes([string]$Response.Content)
+    }
+    if ($null -eq $bytes -or $bytes.Length -eq 0) {
+        throw [System.IO.IOException]::new('Image download returned an empty response body.')
+    }
+    if (Test-BridgeHtmlImagePayload -Bytes $bytes) {
+        throw [System.IO.IOException]::new('Image download returned an HTML document instead of image bytes.')
+    }
+    $PSCmdlet.WriteObject($bytes, $false)
+}
+
+<#
+.SYNOPSIS
 Λήψη δεδομένων εικόνας.
 .DESCRIPTION
 Κατεβάζει την εικόνα και επιστρέφει τα bytes της.
@@ -185,32 +270,20 @@ function Get-BridgeImageBuffer {
     }
     $fatalCodes = @(300, 301, 302, 303, 307, 308, 400, 401, 403, 404)
     $maxRetries = 3
-    $response = $null
     for ($attempt = 1; $attempt -le $maxRetries; $attempt++) {
+        $response = $null
         try {
             $response = Invoke-WebRequest -Uri $Url -TimeoutSec $TimeoutSec -UseBasicParsing -MaximumRedirection 0 -ErrorAction Stop -Method Get
-            break
+            [byte[]]$bytes = ConvertTo-BridgeImageByteBuffer -Response $response
+            $PSCmdlet.WriteObject($bytes, $false)
+            return
         } catch {
             $errInfo = Get-BridgeHttpExceptionInfo -Exception $_.Exception -FatalStatusCodes $fatalCodes
             if ($errInfo.Response -is [System.IDisposable]) { $errInfo.Response.Dispose() }
             if ($errInfo.IsFatal -or $attempt -eq $maxRetries -or $_.Exception.Message -match '\((30[012378]|40[0134])\)') { throw }
             Start-Sleep -Milliseconds ((200 * $attempt) + (Get-Random -Minimum 25 -Maximum 125))
-        }
-    }
-    try {
-        $rawProp = $response.PSObject.Properties['RawContentStream']
-        if ($null -ne $rawProp -and $rawProp.Value -is [System.IO.MemoryStream] -and $rawProp.Value.Length -gt 0) {
-            $PSCmdlet.WriteObject([byte[]]($rawProp.Value.ToArray()), $false)
-            return
-        }
-        if ($response.Content -is [byte[]]) {
-            $PSCmdlet.WriteObject($response.Content, $false)
-            return
-        }
-        $PSCmdlet.WriteObject([System.Text.Encoding]::UTF8.GetBytes([string]$response.Content), $false)
-    } finally {
-        if ($response -is [System.IDisposable]) {
-            $response.Dispose()
+        } finally {
+            Close-BridgeWebResponse -Response $response
         }
     }
 }
@@ -324,7 +397,8 @@ function Resolve-BridgeTrustedImageUrl {
     $imageUriObj = $null
     $resolved = [uri]::TryCreate($baseUri, $ImageSrc, [ref]$imageUriObj)
     $imageHost = if ($resolved) {
-        if ($imageUriObj.Host.StartsWith('www.', [System.StringComparison]::OrdinalIgnoreCase)) { $imageUriObj.Host.Substring(4) } else { $imageUriObj.Host }
+        $imgIdnHost = $imageUriObj.IdnHost
+        if ($imgIdnHost.StartsWith('www.', [System.StringComparison]::OrdinalIgnoreCase)) { $imgIdnHost.Substring(4) } else { $imgIdnHost }
     } else {
         ''
     }
@@ -342,7 +416,14 @@ function Resolve-BridgeTrustedImageUrl {
             $displayUrl
         ))
     }
-    return $imageUriObj.AbsoluteUri
+    $authorityPart = $imageUriObj.GetLeftPart([System.UriPartial]::Authority)
+    $suffixPart = $imageUriObj.AbsoluteUri.Substring($authorityPart.Length).Replace('[', '%5B').Replace(']', '%5D')
+    $firstHash = $suffixPart.IndexOf('#')
+    if ($firstHash -ge 0) {
+        $fragBody = $suffixPart.Substring($firstHash + 1).Replace('#', '%23')
+        $suffixPart = $suffixPart.Substring(0, $firstHash + 1) + $fragBody
+    }
+    return "$authorityPart$suffixPart"
 }
 
 <#
