@@ -532,7 +532,7 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
 
         $bareLock = Resolve-BridgeLockFilePath -Prefix 'BareTest' -FullKey 'bareleaf.log' -LockCacheKey 'bare-key'
         [System.IO.Path]::GetDirectoryName($bareLock) | Should -BeExactly -ExpectedValue ([System.IO.Path]::GetTempPath().TrimEnd('\', '/'))
-        $trailingSlashLock = Resolve-BridgeLockFilePath -Prefix 'TrailTest' -FullKey ($caseDir.TrimEnd('\', '/') + '\') -LockCacheKey 'trail-key'
+        $trailingSlashLock = Resolve-BridgeLockFilePath -Prefix 'TrailTest' -FullKey ($caseDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar) -LockCacheKey 'trail-key'
         [System.IO.Path]::GetDirectoryName($trailingSlashLock) | Should -BeExactly -ExpectedValue ([System.IO.Path]::GetTempPath().TrimEnd('\', '/'))
 
         $retDir = Join-Path -Path $caseDir -ChildPath 'exact-cutoff'
@@ -550,17 +550,28 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         Test-Path -LiteralPath $boundaryLog | Should -BeTrue
         Test-Path -LiteralPath $boundaryLock | Should -BeTrue
 
-        foreach ($rooted in @('C:\', 'C:/logs', '/')) {
-            $script:BridgeLogLastRawDir = $null
-            $script:BridgeLogLastResolvedDir = $null
-            $null = Resolve-BridgeLogDirectory -RawLogDirectory $rooted
-            $script:BridgeLogLastRawDir | Should -BeExactly -ExpectedValue $rooted
+        $createdDriveC = $false
+        if ($null -eq (Get-PSDrive -Name 'C' -ErrorAction SilentlyContinue)) {
+            $null = New-PSDrive -Name 'C' -PSProvider FileSystem -Root $caseDir
+            $createdDriveC = $true
         }
-        foreach ($relative in @('ab', 'C:rel', 'ab/sub', 'sub\dir')) {
-            $script:BridgeLogLastRawDir = $null
-            $script:BridgeLogLastResolvedDir = $null
-            $null = Resolve-BridgeLogDirectory -RawLogDirectory $relative
-            $script:BridgeLogLastRawDir | Should -BeNullOrEmpty
+        try {
+            foreach ($rooted in @('C:\', 'C:/logs', '/')) {
+                $script:BridgeLogLastRawDir = $null
+                $script:BridgeLogLastResolvedDir = $null
+                $null = Resolve-BridgeLogDirectory -RawLogDirectory $rooted
+                $script:BridgeLogLastRawDir | Should -BeExactly -ExpectedValue $rooted
+            }
+            foreach ($relative in @('ab', 'C:rel', 'ab/sub', 'sub\dir')) {
+                $script:BridgeLogLastRawDir = $null
+                $script:BridgeLogLastResolvedDir = $null
+                $null = Resolve-BridgeLogDirectory -RawLogDirectory $relative
+                $script:BridgeLogLastRawDir | Should -BeNullOrEmpty
+            }
+        } finally {
+            if ($createdDriveC) {
+                Remove-PSDrive -Name 'C' -Force -ErrorAction SilentlyContinue
+            }
         }
 
         $d1 = [datetime]::new(2030, 1, 15, 10, 0, 0)
@@ -596,9 +607,11 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         $nextSec = [datetime]::new(2030, 1, 15, 10, 0, 1, 200)
         Mock -CommandName Get-Date -MockWith { return $fracNow }
         $sentinelDir = Join-Path -Path $caseDir -ChildPath 'wrong-sentinel-dir'
-        $script:BridgeLogLastRawDir = $caseDir.ToLowerInvariant()
+        $caseSubLower = Join-Path -Path $caseDir -ChildPath 'caseleaf'
+        $caseSubUpper = Join-Path -Path $caseDir -ChildPath 'CASELEAF'
+        $script:BridgeLogLastRawDir = $caseSubLower
         $script:BridgeLogLastResolvedDir = $sentinelDir
-        $cfgUpper = New-BridgeConfiguration -LogDirectory $caseDir.ToUpperInvariant()
+        $cfgUpper = New-BridgeConfiguration -LogDirectory $caseSubUpper
         Write-BridgeLog -Configuration $cfgUpper -Stage 'Ανάλυση' -Message 'case-check' -Level 'Verbose'
         $script:BridgeLogLastResolvedDir | Should -Not -BeExactly -ExpectedValue $sentinelDir
         ($script:BridgeLogLastSecondTicks % 10000000L) | Should -Be -ExpectedValue 0
@@ -611,10 +624,10 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         Enter-BridgeLogBatch
         try {
             Mock -CommandName Add-BridgeLogBatchEntry -MockWith {}
-            $cfgLower = New-BridgeConfiguration -LogDirectory $caseDir.ToLowerInvariant()
+            $cfgLower = New-BridgeConfiguration -LogDirectory $caseSubLower
             $script:BridgeLogLastRawDir = $null
             $script:BridgeLogLastPathDir = $null
-            $script:BridgeLogBatchActivePath = (Join-Path -Path $caseDir.ToUpperInvariant() -ChildPath "BRIDGEWATCHER-$([DateTime]::Now.ToString('yyyy-MM-dd')).LOG")
+            $script:BridgeLogBatchActivePath = (Join-Path -Path $caseSubUpper -ChildPath "BRIDGEWATCHER-$([DateTime]::Now.ToString('yyyy-MM-dd')).LOG")
             $script:BridgeLogBatchActiveList = [System.Collections.Generic.List[string]]::new()
             Write-BridgeLog -Configuration $cfgLower -Stage 'Ανάλυση' -Message 'case-batch' -Level 'Verbose'
             Should -Invoke -CommandName Add-BridgeLogBatchEntry -Times 1 -Exactly -Scope It

@@ -191,12 +191,23 @@ Describe -Name 'MC/DC Compound Predicate Truth-Table Matrix' -Fixture {
     Context -Name 'Write-BridgeLog.ps1 drive-root path predicate' -Fixture {
         It -Name 'Exercises all 5 MC/DC rows of Resolve-BridgeLogDirectory Windows drive-root guard (L416)' -Test {
             $res = InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
-                return [pscustomobject]@{
-                    ShortRelative = Resolve-BridgeLogDirectory -RawLogDirectory 'ab'
-                    NonDrive      = Resolve-BridgeLogDirectory -RawLogDirectory 'abc'
-                    DriveRelative = Resolve-BridgeLogDirectory -RawLogDirectory 'C:logs'
-                    DriveBack     = Resolve-BridgeLogDirectory -RawLogDirectory 'C:\bw-mcdc-logs'
-                    DriveForward  = Resolve-BridgeLogDirectory -RawLogDirectory 'C:/bw-mcdc-logs'
+                $createdDriveC = $false
+                if ($null -eq (Get-PSDrive -Name 'C' -ErrorAction SilentlyContinue)) {
+                    $null = New-PSDrive -Name 'C' -PSProvider FileSystem -Root ([System.IO.Path]::GetTempPath())
+                    $createdDriveC = $true
+                }
+                try {
+                    return [pscustomobject]@{
+                        ShortRelative = Resolve-BridgeLogDirectory -RawLogDirectory 'ab'
+                        NonDrive      = Resolve-BridgeLogDirectory -RawLogDirectory 'abc'
+                        DriveRelative = Resolve-BridgeLogDirectory -RawLogDirectory 'C:logs'
+                        DriveBack     = Resolve-BridgeLogDirectory -RawLogDirectory 'C:\bw-mcdc-logs'
+                        DriveForward  = Resolve-BridgeLogDirectory -RawLogDirectory 'C:/bw-mcdc-logs'
+                    }
+                } finally {
+                    if ($createdDriveC) {
+                        Remove-PSDrive -Name 'C' -Force -ErrorAction SilentlyContinue
+                    }
                 }
             }
             $res.ShortRelative | Should -Not -BeNullOrEmpty

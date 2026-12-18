@@ -16,11 +16,50 @@ if [[ "$MODE" == "readonly-locks" ]]; then
   [[ -d "$ROOT/test-logs" ]] || { echo "::error::test-logs must be prepared by the workflow step" >&2; exit 2; }
   sudo rm -rf "$LOGS"
   sudo install -d -o 99 -g 100 -m 750 "$LOGS"
+  IFS= read -r -d '' RO_LOCK_SCRIPT <<'PWSH' || true
+$ErrorActionPreference = 'Stop'
+$mod = '/home/appuser/scripts/modules/BridgeWatcher/BridgeWatcher.psd1'
+Import-Module -Name $mod -Force
+$snap = '/app/logs/readonly_lock_status.json'
+$counter = '/app/logs/lock_counter.txt'
+$jobs = @(1..2 | ForEach-Object {
+    Start-Job -ArgumentList $mod, $snap, $counter, $_ -ScriptBlock {
+        param($mPath, $s, $c, $wid)
+        Import-Module -Name $mPath -Force
+        $m = Get-Module -Name 'BridgeWatcher'
+        $lcfg = New-BridgeConfiguration -LogDirectory '/app/logs'
+        & $m {
+            param($cfgIn, $sp, $cp, $id)
+            for ($i = 1; $i -le 10; $i++) {
+                $lk = Wait-BridgePathLock -Prefix 'BridgeWatcherRo' -PathKey $sp -TimeoutSeconds 15
+                try {
+                    $v = if ([System.IO.File]::Exists($cp)) { [int]([System.IO.File]::ReadAllText($cp).Trim()) } else { 0 }
+                    [System.IO.File]::WriteAllText($cp, [string]($v + 1))
+                    Write-BridgeLog -Stage $cfgIn.LoggingConfig.InfoStage -Message "RO-W${id}-I${i}" -Level $cfgIn.LoggingConfig.VerboseLevel -Configuration $cfgIn
+                    $res = Export-BridgeStatusJson -Data @([pscustomobject]@{ GefyraName = $cfgIn.BridgeNames.poseidonia; GefyraStatus = $cfgIn.Statuses.Open }) -Path $sp -Configuration $cfgIn -Confirm:$false
+                    if (-not $res.Success) { throw $res.ErrorMessage }
+                } finally {
+                    if ($null -ne $lk) { $lk.Dispose() }
+                }
+            }
+        } $lcfg $s $c $wid
+    }
+})
+$null = Wait-Job -Job $jobs
+$failed = @($jobs | Where-Object { $_.State -ne 'Completed' })
+Receive-Job -Job $jobs | Out-Null
+Remove-Job -Job $jobs -Force
+if ($failed.Count -gt 0) { throw 'Read-only lock worker failed' }
+$finalCount = [int]([System.IO.File]::ReadAllText($counter).Trim())
+if ($finalCount -ne 20) { throw "Counter mismatch: expected 20, got $finalCount" }
+$parsed = @([System.IO.File]::ReadAllText($snap) | ConvertFrom-Json)
+if ($parsed.Count -ne 1) { throw 'Invalid snapshot JSON' }
+Write-Output 'readonly-locks passed: 20/20 serialized acquisitions under Linux --read-only rootfs.'
+PWSH
   timeout 90 docker run --rm --pull=never \
     --read-only --tmpfs /tmp:rw,noexec,nosuid --cap-drop ALL --security-opt no-new-privileges \
     -v "$LOGS:/app/logs" --entrypoint pwsh "$IMAGE_TAG" \
-    -NoLogo -NoProfile -NonInteractive -Command \
-    '$ErrorActionPreference = "Stop"; $mod = "/home/appuser/scripts/modules/BridgeWatcher/BridgeWatcher.psd1"; Import-Module -Name $mod -Force; $snap = "/app/logs/readonly_lock_status.json"; $counter = "/app/logs/lock_counter.txt"; $jobs = @(1..2 | ForEach-Object { Start-Job -ArgumentList $mod, $snap, $counter, $_ -ScriptBlock { param($mPath, $s, $c, $wid); Import-Module -Name $mPath -Force; $m = Get-Module -Name "BridgeWatcher"; $lcfg = New-BridgeConfiguration -LogDirectory "/app/logs"; & $m { param($cfgIn, $sp, $cp, $id); for ($i = 1; $i -le 10; $i++) { $lk = Wait-BridgePathLock -Prefix "BridgeWatcherRo" -PathKey $sp -TimeoutSeconds 15; try { $v = if ([System.IO.File]::Exists($cp)) { [int]([System.IO.File]::ReadAllText($cp).Trim()) } else { 0 }; [System.IO.File]::WriteAllText($cp, [string]($v + 1)); Write-BridgeLog -Stage $cfgIn.LoggingConfig.InfoStage -Message "RO-W${id}-I${i}" -Level $cfgIn.LoggingConfig.VerboseLevel -Configuration $cfgIn; $res = Export-BridgeStatusJson -Data @([pscustomobject]@{ GefyraName = $cfgIn.BridgeNames.poseidonia; GefyraStatus = $cfgIn.Statuses.Open }) -Path $sp -Configuration $cfgIn -Confirm:$false; if (-not $res.Success) { throw $res.ErrorMessage } } finally { if ($null -ne $lk) { $lk.Dispose() } } } } $lcfg $s $c $wid } }); $null = Wait-Job -Job $jobs; $failed = @($jobs | Where-Object { $_.State -ne "Completed" }); Receive-Job -Job $jobs | Out-Null; Remove-Job -Job $jobs -Force; if ($failed.Count -gt 0) { throw "Read-only lock worker failed" }; $finalCount = [int]([System.IO.File]::ReadAllText($counter).Trim()); if ($finalCount -ne 20) { throw "Counter mismatch: expected 20, got $finalCount" }; $parsed = @([System.IO.File]::ReadAllText($snap) | ConvertFrom-Json); if ($parsed.Count -ne 1) { throw "Invalid snapshot JSON" }; Write-Output "readonly-locks passed: 20/20 serialized acquisitions under Linux --read-only rootfs."'
+    -NoLogo -NoProfile -NonInteractive -Command "$RO_LOCK_SCRIPT"
   exit 0
 fi
 : "${E2E_FIXTURE_IMAGE:?E2E_FIXTURE_IMAGE is required}"
