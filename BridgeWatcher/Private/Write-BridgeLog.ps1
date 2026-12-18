@@ -2,9 +2,11 @@
 $script:BridgeLockPathByKey = [System.Collections.Generic.Dictionary[string, hashtable]]::new([System.StringComparer]::Ordinal)
 $script:BridgeLogUtf8Bom = [System.Text.UTF8Encoding]::new($true)
 $script:BridgeLogUtf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$script:BridgeLogIsWindows = ($PSVersionTable.PSEdition -eq 'Desktop' -or [bool]$IsWindows)
+$script:BridgeLogPathComparer = ([System.StringComparer]::Ordinal, [System.StringComparer]::OrdinalIgnoreCase)[[int]$script:BridgeLogIsWindows]
 $script:BridgeLogBatchDepth = 0
-$script:BridgeLogBatchByPath = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]]::new([System.StringComparer]::Ordinal)
-$script:BridgeLogBatchDirByPath = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+$script:BridgeLogBatchByPath = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]]::new($script:BridgeLogPathComparer)
+$script:BridgeLogBatchDirByPath = [System.Collections.Generic.Dictionary[string, string]]::new($script:BridgeLogPathComparer)
 $script:BridgeLogLastRawDir = $null
 $script:BridgeLogLastResolvedDir = $null
 $script:BridgeLogLastDateTicks = [long]-1
@@ -62,7 +64,7 @@ function Get-BridgeLogBatchPendingItem {
             })
             $null = $script:BridgeLogBatchByPath.Remove($LogPath)
             $null = $script:BridgeLogBatchDirByPath.Remove($LogPath)
-            if ($LogPath -ceq $script:BridgeLogBatchActivePath) {
+            if ($null -ne $script:BridgeLogBatchActivePath -and $script:BridgeLogPathComparer.Equals($LogPath, $script:BridgeLogBatchActivePath)) {
                 $script:BridgeLogBatchActivePath = $null
                 $script:BridgeLogBatchActiveList = $null
             }
@@ -130,7 +132,7 @@ function Write-BridgeLogBatchFlush {
             }
         }
         if ($null -ne $flushFailure) {
-            Write-Warning -Message "Failed to write to log file '$targetLogPath': $($flushFailure.Exception.Message)"
+            Write-Warning -Message "Failed to write to log file '$targetLogPath': $($flushFailure.Exception.Message)" -WarningAction Continue
         } elseif ($isNewDailyLog) {
             Remove-BridgeExpiredLogFile -LogDirectory $logDir
         }
@@ -281,7 +283,7 @@ function Resolve-BridgeLockFilePath {
         try {
             $null = [System.IO.Directory]::CreateDirectory($parentDir)
         } catch {
-            $parentReady = $false
+            $parentReady = [System.IO.Directory]::Exists($parentDir)
             Write-Verbose -Message "Could not create lock parent directory '$parentDir': $($_.Exception.Message)"
         }
     }
@@ -301,10 +303,220 @@ function Resolve-BridgeLockFilePath {
 
 <#
 .SYNOPSIS
+Loads the native POSIX libc lock token reader type once per session.
+
+.DESCRIPTION
+Declares P/Invoke bindings for non-variadic libc fopen, fread, and fclose via Add-Type -MemberDefinition so POSIX lock verification can inspect the live lock inode without invoking advisory flock(LOCK_SH).
+#>
+function Initialize-BridgePosixLockReader {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param ()
+
+    if ($null -ne ('BridgeWatcherNative.PosixLockReader' -as [type])) {
+        return
+    }
+    $memberDefinition = @'
+[DllImport("libc", EntryPoint = "fopen", CallingConvention = CallingConvention.Cdecl)]
+public static extern IntPtr PosixFopen(
+    [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+    [MarshalAs(UnmanagedType.LPUTF8Str)] string mode);
+
+[DllImport("libc", EntryPoint = "fread", CallingConvention = CallingConvention.Cdecl)]
+public static extern UIntPtr PosixFread(byte[] buffer, UIntPtr size, UIntPtr count, IntPtr stream);
+
+[DllImport("libc", EntryPoint = "fclose", CallingConvention = CallingConvention.Cdecl)]
+public static extern int PosixFclose(IntPtr stream);
+
+public static string ReadToken(string path) {
+    IntPtr fp = PosixFopen(path, "rb");
+    if (fp == IntPtr.Zero) {
+        return string.Empty;
+    }
+    try {
+        byte[] buf = new byte[64];
+        int count = (int)PosixFread(buf, (UIntPtr)1, (UIntPtr)buf.Length, fp);
+        return count > 0 ? System.Text.Encoding.ASCII.GetString(buf, 0, count) : string.Empty;
+    } finally {
+        PosixFclose(fp);
+    }
+}
+'@
+    $null = Add-Type -MemberDefinition $memberDefinition -Name 'PosixLockReader' -Namespace 'BridgeWatcherNative' -ErrorAction Stop
+}
+
+<#
+.SYNOPSIS
+Reads the active ASCII lock verification token stored in a lock file path.
+
+.DESCRIPTION
+Returns the current token text at LockPath when present and readable, using non-locking libc fopen/fread/fclose on POSIX so advisory flock(LOCK_SH) never deadlocks against the caller's own exclusive LOCK_EX handle.
+
+.PARAMETER LockPath
+The filesystem path of the lock file to inspect.
+#>
+function Read-BridgeLockToken {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$LockPath
+    )
+
+    if (-not [System.IO.File]::Exists($LockPath)) {
+        return ''
+    }
+    try {
+        if (-not $script:BridgeLogIsWindows) {
+            Initialize-BridgePosixLockReader
+            return [BridgeWatcherNative.PosixLockReader]::ReadToken($LockPath)
+        }
+        return [System.IO.File]::ReadAllText($LockPath, [System.Text.Encoding]::ASCII)
+    } catch [System.IO.IOException], [System.UnauthorizedAccessException], [System.DllNotFoundException], [System.ArgumentNullException] {
+        Write-Verbose -Message "Could not read lock verification token from '$LockPath': $($_.Exception.Message)"
+        return ''
+    }
+}
+
+<#
+.SYNOPSIS
+Verifies that an acquired lock stream belongs to the live canonical lock file inode.
+
+.DESCRIPTION
+Detects two real-OS lock split-brain hazards after File.Open succeeds: a temporary-directory fallback lock acquired while the canonical target parent directory now exists on disk, and a POSIX advisory flock held on an unlinked or replaced inode.
+
+.PARAMETER LockStream
+The exclusively opened FileStream handle returned by File.Open.
+
+.PARAMETER LockPath
+The filesystem path that was opened to obtain LockStream.
+
+.PARAMETER ExpectedParentDir
+The canonical parent directory of the protected target file.
+#>
+function Test-BridgeLockHandleCurrent {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNull()][System.IO.FileStream]$LockStream,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$LockPath,
+        [Parameter()][AllowNull()][AllowEmptyString()][string]$ExpectedParentDir = ''
+    )
+
+    if (-not [string]::IsNullOrEmpty($ExpectedParentDir)) {
+        $lockParent = [System.IO.Path]::GetDirectoryName($LockPath)
+        if (-not $script:BridgeLogPathComparer.Equals($lockParent, $ExpectedParentDir) -and [System.IO.Directory]::Exists($ExpectedParentDir)) {
+            return $false
+        }
+    }
+    if ($script:BridgeLogIsWindows) {
+        return $true
+    }
+    $token = [guid]::NewGuid().ToString('N')
+    $tokenBytes = [System.Text.Encoding]::ASCII.GetBytes($token)
+    $LockStream.SetLength(0)
+    $null = $LockStream.Seek(0, [System.IO.SeekOrigin]::Begin)
+    $LockStream.Write($tokenBytes, 0, $tokenBytes.Length)
+    $LockStream.Flush($false)
+    return ((Read-BridgeLockToken -LockPath $LockPath) -ceq $token)
+}
+
+<#
+.SYNOPSIS
+Opens an exclusive FileStream for a lock file path and verifies it points to the live canonical inode.
+
+.DESCRIPTION
+Acquires FileShare.None on LockPath, verifies handle liveness with Test-BridgeLockHandleCurrent, and guarantees disposal of the candidate handle if verification returns false or throws.
+
+.PARAMETER LockPath
+The filesystem path of the lock file to open.
+
+.PARAMETER ExpectedParentDir
+The canonical parent directory of the protected target file.
+#>
+function Open-BridgeVerifiedLockStream {
+    [CmdletBinding()]
+    [OutputType([System.IO.FileStream])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$LockPath,
+        [Parameter()][AllowNull()][AllowEmptyString()][string]$ExpectedParentDir = ''
+    )
+
+    $candidateStream = $null
+    try {
+        $candidateStream = [System.IO.File]::Open(
+            $LockPath,
+            [System.IO.FileMode]::OpenOrCreate,
+            [System.IO.FileAccess]::ReadWrite,
+            [System.IO.FileShare]::None
+        )
+        if (-not (Test-BridgeLockHandleCurrent -LockStream $candidateStream -LockPath $LockPath -ExpectedParentDir $ExpectedParentDir)) {
+            return $null
+        }
+        $verifiedStream = $candidateStream
+        $candidateStream = $null
+        return $verifiedStream
+    } finally {
+        if ($null -ne $candidateStream) {
+            $candidateStream.Dispose()
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+Normalizes a logical lock target path and rejects directory or trailing-separator keys.
+
+.DESCRIPTION
+Resolves PathKey to a canonical full path, ensures it includes a non-empty file name so lock convergence never livelocks against an existing directory, and returns the normalized key and parent directory.
+
+.PARAMETER PathKey
+The caller-supplied logical target path to lock.
+#>
+function Resolve-BridgeLockTargetPath {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$PathKey
+    )
+
+    $fullKey = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PathKey))
+    $leafName = [System.IO.Path]::GetFileName($fullKey)
+    if ([string]::IsNullOrEmpty($leafName)) {
+        throw [System.IO.IOException]::new("Lock target '$PathKey' must specify a file path rather than a directory.")
+    }
+    return @{
+        FullKey           = $fullKey
+        ExpectedParentDir = [System.IO.Path]::GetDirectoryName($fullKey)
+    }
+}
+
+<#
+.SYNOPSIS
+Tests whether a caught lock exception represents a missing parent directory error.
+
+.DESCRIPTION
+Checks both the outer exception and its immediate inner exception for DirectoryNotFoundException so wrapped MethodInvocationException instances still trigger parent-directory cache invalidation.
+
+.PARAMETER ErrorRecord
+The caught PowerShell ErrorRecord from an attempted lock open.
+#>
+function Test-BridgeDirectoryNotFoundError {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$ErrorRecord
+    )
+
+    return ($ErrorRecord.Exception -is [System.IO.DirectoryNotFoundException]) -or
+        ($ErrorRecord.Exception.InnerException -is [System.IO.DirectoryNotFoundException])
+}
+
+<#
+.SYNOPSIS
 Acquires an exclusive cross-process file lock for a logical target file path.
 
 .DESCRIPTION
-Places a deterministic SHA-256 lock file beside the target file (creating its parent directory when absent so concurrent workers share the same underlying lock inode regardless of temporary-directory settings, initialization ordering, or directory symlinks), falling back to the system temporary directory only when the parent directory cannot be created. Retries with jitter until an exclusive FileStream handle is obtained or the timeout elapses.
+Places a deterministic SHA-256 lock file beside the target file (creating its parent directory when absent so concurrent workers share the same underlying lock inode regardless of temporary-directory settings, initialization ordering, or directory symlinks), falling back to the system temporary directory only when the parent directory cannot be created. Retries with jitter until a verified live exclusive FileStream handle is obtained or the timeout elapses.
 
 .PARAMETER Prefix
 Short namespace prefix for the lock file name.
@@ -327,7 +539,9 @@ function Wait-BridgePathLock {
         [Parameter()][ValidateRange(0.01, 3600)][double]$TimeoutSeconds = 30
     )
 
-    $fullKey = [System.IO.Path]::GetFullPath($PathKey)
+    $targetInfo = Resolve-BridgeLockTargetPath -PathKey $PathKey
+    $fullKey = $targetInfo.FullKey
+    $expectedParentDir = $targetInfo.ExpectedParentDir
     $lockCacheKey = "$Prefix`0$fullKey"
     $cachedEntry = $null
     if ($script:BridgeLockPathByKey.TryGetValue($lockCacheKey, [ref]$cachedEntry) -and [System.IO.Directory]::Exists($cachedEntry.ParentDir)) {
@@ -339,18 +553,19 @@ function Wait-BridgePathLock {
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     while ($null -eq $lockStream) {
         try {
-            $lockStream = [System.IO.File]::Open(
-                $lockPath,
-                [System.IO.FileMode]::OpenOrCreate,
-                [System.IO.FileAccess]::ReadWrite,
-                [System.IO.FileShare]::None
-            )
+            $verified = Open-BridgeVerifiedLockStream -LockPath $lockPath -ExpectedParentDir $expectedParentDir
+            if ($null -eq $verified) {
+                $null = $script:BridgeLockPathByKey.Remove($lockCacheKey)
+                $lockPath = Resolve-BridgeLockFilePath -Prefix $Prefix -FullKey $fullKey -LockCacheKey $lockCacheKey
+                throw [System.IO.IOException]::new("Lock file '$lockPath' was replaced or superseded before acquisition completed.")
+            }
+            $lockStream = $verified
         } catch [System.IO.IOException] {
             $lastError = $_
             if ([DateTime]::UtcNow -ge $deadline) {
                 throw [System.TimeoutException]::new("Timed out waiting for lock '$lockPath'.", $lastError.Exception)
             }
-            if ($lastError.Exception -is [System.IO.DirectoryNotFoundException]) {
+            if (Test-BridgeDirectoryNotFoundError -ErrorRecord $lastError) {
                 $null = $script:BridgeLockPathByKey.Remove($lockCacheKey)
                 $lockPath = Resolve-BridgeLockFilePath -Prefix $Prefix -FullKey $fullKey -LockCacheKey $lockCacheKey
             }
@@ -414,7 +629,7 @@ function Resolve-BridgeLogDirectory {
 
     $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RawLogDirectory)
     $isWinRooted = $RawLogDirectory.Length -ge 3 -and $RawLogDirectory[1] -eq ':' -and ($RawLogDirectory[2] -eq '\' -or $RawLogDirectory[2] -eq '/')
-    $isUnixRooted = $RawLogDirectory.Length -ge 1 -and $RawLogDirectory[0] -eq '/'
+    $isUnixRooted = (-not $script:BridgeLogIsWindows) -and $RawLogDirectory.Length -ge 1 -and $RawLogDirectory[0] -eq '/'
     if ($isWinRooted -or $isUnixRooted) {
         $script:BridgeLogLastRawDir = $RawLogDirectory
         $script:BridgeLogLastResolvedDir = $resolved
@@ -445,13 +660,14 @@ function Resolve-BridgeLogPathCache {
         [string]$LogDirectory
     )
 
+    $invariant = [System.Globalization.CultureInfo]::InvariantCulture
     $dateTicks = $Now.Date.Ticks
     if ($dateTicks -ne $script:BridgeLogLastDateTicks) {
-        $script:BridgeLogLastDateStr = $Now.ToString('yyyy-MM-dd')
+        $script:BridgeLogLastDateStr = $Now.ToString('yyyy-MM-dd', $invariant)
         $script:BridgeLogLastDateTicks = $dateTicks
     }
     if ($SecondTicks -ne $script:BridgeLogLastSecondTicks) {
-        $script:BridgeLogLastTimeStr = $Now.ToString('HH:mm:ss')
+        $script:BridgeLogLastTimeStr = $Now.ToString('HH:mm:ss', $invariant)
         $script:BridgeLogLastSecondTicks = $SecondTicks
     }
     if ($dateTicks -ne $script:BridgeLogLastPathDateTicks -or $LogDirectory -cne $script:BridgeLogLastPathDir) {
@@ -522,7 +738,7 @@ function Write-BridgeLogStream {
     switch ($Level) {
         'Verbose' { Write-Verbose -Message $output }
         'Debug' { Write-Debug -Message $output }
-        'Warning' { Write-Warning -Message $output }
+        'Warning' { Write-Warning -Message $output -WarningAction Continue }
     }
 }
 
@@ -563,7 +779,7 @@ function Write-BridgeLogEntryToDisk {
         Add-BridgeLogLine -Path $LogPath -Line $LogLine -IsNewFile $isNewDailyLog -ErrorAction Stop
     }
     catch {
-        Write-Warning -Message "Failed to write to log file '$LogPath': $($_.Exception.Message)"
+        Write-Warning -Message "Failed to write to log file '$LogPath': $($_.Exception.Message)" -WarningAction Continue
         $Cmdlet.ThrowTerminatingError($_)
     }
     finally {
@@ -627,10 +843,6 @@ function Write-BridgeLog {
         Debug   = $DebugPreference
         Warning = 'Continue'
     }
-    if ((-not $isBatched) -or ($streamPrefByLevel[$Level] -ne 'SilentlyContinue')) {
-        Write-BridgeLogStream -Stage $Stage -Message $Message -Level $Level
-    }
-
     $rawLogDir = $Configuration.Defaults.LogDirectory
     $logDir = if ($rawLogDir -ceq $script:BridgeLogLastRawDir) { $script:BridgeLogLastResolvedDir } else { Resolve-BridgeLogDirectory -RawLogDirectory $rawLogDir }
     $now = if ($isBatched) { [DateTime]::Now } else { Get-Date }
@@ -644,9 +856,13 @@ function Write-BridgeLog {
 
     if (-not $isBatched) {
         Write-BridgeLogEntryToDisk -LogDirectory $logDir -LogPath $logPath -LogLine $logLine -Cmdlet $PSCmdlet
+        Write-BridgeLogStream -Stage $Stage -Message $Message -Level $Level
         return
     }
-    if ($logPath -ceq $script:BridgeLogBatchActivePath) {
+    if ($streamPrefByLevel[$Level] -ne 'SilentlyContinue') {
+        Write-BridgeLogStream -Stage $Stage -Message $Message -Level $Level
+    }
+    if ($null -ne $script:BridgeLogBatchActivePath -and $script:BridgeLogPathComparer.Equals($logPath, $script:BridgeLogBatchActivePath)) {
         $script:BridgeLogBatchActiveList.Add($logLine)
     } else {
         Add-BridgeLogBatchEntry -LogPath $logPath -LogDirectory $logDir -LogLine $logLine

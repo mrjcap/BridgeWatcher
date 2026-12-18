@@ -121,6 +121,48 @@ function Get-BridgeExportJsonDepth {
 
 <#
 .SYNOPSIS
+Atomically moves a staged temporary file into DestinationPath without delete-then-move windows.
+
+.DESCRIPTION
+Uses single-syscall System.IO.File.Move with overwrite on PowerShell 7+, and uses System.IO.File.Replace (or non-overwriting Move when absent) on legacy PowerShell.
+
+.PARAMETER SourcePath
+The staged temporary file path to commit.
+
+.PARAMETER DestinationPath
+The target destination path to create or atomically replace.
+#>
+function Move-BridgeFileAtomic {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$SourcePath,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$DestinationPath
+    )
+    $legacyEnv = [System.Environment]::GetEnvironmentVariable('IsLegacyPowerShell')
+    $isLegacy = if ($null -ne $legacyEnv) { $legacyEnv -eq 'true' } else { $PSVersionTable.PSVersion.Major -lt 7 }
+    if (-not $isLegacy) {
+        [System.IO.File]::Move($SourcePath, $DestinationPath, $true)
+        return
+    }
+    if ([System.IO.File]::Exists($DestinationPath)) {
+        $backupPath = "$DestinationPath.$([guid]::NewGuid().ToString('N')).bak"
+        $replaced = $false
+        try {
+            [System.IO.File]::Replace($SourcePath, $DestinationPath, $backupPath)
+            $replaced = $true
+        } finally {
+            if ($replaced -and [System.IO.File]::Exists($backupPath)) {
+                Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+            }
+        }
+        return
+    }
+    [System.IO.File]::Move($SourcePath, $DestinationPath)
+}
+
+<#
+.SYNOPSIS
 Replaces an existing snapshot file atomically with a staged temporary file and backup path.
 
 .DESCRIPTION
@@ -184,7 +226,7 @@ function Write-BridgeAtomicJson {
             Invoke-BridgeFileReplace -SourcePath $tmpPath -DestinationPath $destination -BackupPath $backupPath
             $replaced = $true
         } else {
-            Move-Item -LiteralPath $tmpPath -Destination $destination -Force -ErrorAction Stop
+            Move-BridgeFileAtomic -SourcePath $tmpPath -DestinationPath $destination
         }
     }
     finally {
@@ -192,7 +234,7 @@ function Write-BridgeAtomicJson {
             Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
         }
         if ($replaced -and [System.IO.File]::Exists($backupPath)) {
-            [System.IO.File]::Delete($backupPath)
+            Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
         } elseif (-not $replaced -and [System.IO.File]::Exists($backupPath) -and -not [System.IO.File]::Exists($destination)) {
             $restoreFailure = $null
             try {
@@ -201,7 +243,7 @@ function Write-BridgeAtomicJson {
                 $restoreFailure = $_
             }
             if ($null -ne $restoreFailure) {
-                Write-Warning -Message "Failed to restore snapshot backup '$backupPath' to '$destination': $($restoreFailure.Exception.Message)"
+                Write-Warning -Message "Failed to restore snapshot backup '$backupPath' to '$destination': $($restoreFailure.Exception.Message)" -WarningAction Continue
             }
         }
     }
@@ -273,6 +315,88 @@ function Write-BridgeExportLogSafe {
 
 <#
 .SYNOPSIS
+Appends a pipeline or parameter data item to the export buffer without StrictMode failures on non-ICollection enumerables.
+
+.DESCRIPTION
+Preserves dictionaries (including empty hashtables) and strings as single items, skips empty ICollection inputs, and materializes non-ICollection IEnumerable streams before buffering.
+
+.PARAMETER Items
+The mutable list collecting export items.
+
+.PARAMETER Data
+The incoming object from Export-BridgeStatusJson.
+#>
+function Add-BridgeExportItem {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$Items,
+        [Parameter()][AllowNull()][object]$Data
+    )
+    if ($null -eq $Data) {
+        return
+    }
+    if ($Data -is [System.Collections.IDictionary] -or $Data -is [string]) {
+        $Items.Add($Data)
+        return
+    }
+    if ($Data -is [System.Collections.ICollection]) {
+        if ($Data.Count -gt 0) {
+            $Items.Add($Data)
+        }
+        return
+    }
+    if ($Data -is [System.Collections.IEnumerable]) {
+        $materialized = [System.Collections.Generic.List[object]]::new()
+        foreach ($elem in $Data) {
+            $materialized.Add($elem)
+        }
+        if ($materialized.Count -gt 0) {
+            $Items.Add($materialized.ToArray())
+        }
+        return
+    }
+    $Items.Add($Data)
+}
+
+<#
+.SYNOPSIS
+Clears the pending snapshot checkpoint after a committed export without reversing export success on cleanup failure.
+
+.DESCRIPTION
+Invokes Clear-BridgePendingSnapshot when available, updates PendingClearedByLastExport on success, and emits a warning instead of throwing if post-commit cleanup fails.
+
+.PARAMETER Path
+The caller-supplied export path.
+
+.PARAMETER Configuration
+The BridgeWatcher configuration object.
+#>
+function Clear-BridgeExportPendingSafe {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][PSCustomObject]$Configuration
+    )
+    if ($null -eq $ExecutionContext.InvokeCommand.GetCommand('Clear-BridgePendingSnapshot', [System.Management.Automation.CommandTypes]::Function)) {
+        return
+    }
+    $resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $clearFailure = $null
+    try {
+        Clear-BridgePendingSnapshot -ResolvedSnapshot $resolvedPath -Configuration $Configuration
+        $script:PendingClearedByLastExport = $resolvedPath
+    } catch {
+        $clearFailure = $_
+    }
+    if ($null -ne $clearFailure) {
+        Write-Warning -Message "Snapshot saved to '$Path', but clearing its pending checkpoint failed: $($clearFailure.Exception.Message)" -WarningAction Continue
+    }
+}
+
+<#
+.SYNOPSIS
 Εξάγει την κατάσταση γέφυρας σε αρχείο JSON.
 
 .DESCRIPTION
@@ -312,6 +436,7 @@ function Export-BridgeStatusJson {
     )
 
     begin {
+        $script:PendingClearedByLastExport = $null
         $items = [System.Collections.Generic.List[object]]::new()
         $resolvedDepth = Get-BridgeExportJsonDepth -JsonDepth $JsonDepth -Configuration $Configuration
 
@@ -323,16 +448,18 @@ function Export-BridgeStatusJson {
     }
 
     process {
-        $isEmptyCollection = ($Data -is [System.Collections.IEnumerable]) -and ($Data -isnot [string]) -and ($Data.Count -eq 0)
-        if ($null -ne $Data -and -not $isEmptyCollection) {
-            $items.Add($Data)
-        }
+        Add-BridgeExportItem -Items $items -Data $Data
     }
 
     end {
         try {
-            $dataToExport = if ($items.Count -eq 1) { $items[0] } else { $items.ToArray() }
+            if ($items.Count -eq 1) {
+                $dataToExport = $items[0]
+            } else {
+                $dataToExport = $items.ToArray()
+            }
 
+            $wroteFile = $false
             if ($PSCmdlet.ShouldProcess($Path, "Create JSON export")) {
                 $dirFailure = Initialize-BridgeExportDirectory -Path $Path -DirectoryNotExistsMessage $directoryNotExistsMessage -ErrorStage $errorStage -Configuration $Configuration
                 if ($null -ne $dirFailure) {
@@ -341,11 +468,8 @@ function Export-BridgeStatusJson {
 
                 $json = ConvertTo-Json -InputObject $dataToExport -Depth $resolvedDepth -Compress
                 Write-BridgeAtomicJson -Path $Path -JsonContent $json
-                if ($null -ne $ExecutionContext.InvokeCommand.GetCommand('Clear-BridgePendingSnapshot', [System.Management.Automation.CommandTypes]::Function)) {
-                    $resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
-                    Clear-BridgePendingSnapshot -ResolvedSnapshot $resolvedPath -Configuration $Configuration
-                    $script:PendingClearedByLastExport = $resolvedPath
-                }
+                $wroteFile = $true
+                Clear-BridgeExportPendingSafe -Path $Path -Configuration $Configuration
 
                 $writeBridgeLogSplat = @{
                     Stage   = $analysisStage
@@ -357,6 +481,7 @@ function Export-BridgeStatusJson {
             $recordCount = Get-BridgeExportRecordCount -DataToExport $dataToExport -BufferedCount $items.Count
             return [PSCustomObject]@{
                 Success      = $true
+                Written      = $wroteFile
                 Data         = @{ ExportedPath = $Path; RecordCount = $recordCount }
                 ErrorMessage = ''
                 ErrorCode    = ''

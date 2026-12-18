@@ -159,7 +159,6 @@ Import-Module '$moduleManifest' -Force
         $previous.Count | Should -Be -ExpectedValue 1
         $previous[0].GefyraName | Should -BeExactly -ExpectedValue 'Ισθμία'
     }
-
     It -Name 'Passes Depth to ConvertFrom-Json on PowerShell 6+ and omits Depth when IsLegacyPowerShell is true' -Test {
         $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $caseDir -Force
@@ -197,5 +196,25 @@ Import-Module '$moduleManifest' -Force
                 $env:IsLegacyPowerShell = $savedLegacy
             }
         }
+    }
+
+    It -Name 'Rejects non-string GefyraName or GefyraStatus schema fields and corrupt UTF-8 byte sequences' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+
+        $badSchemaPath = Join-Path -Path $caseDir -ChildPath 'bad-schema.json'
+        Set-Content -LiteralPath $badSchemaPath -Value '[{"GefyraName":{"x":1},"GefyraStatus":[1,2]}]' -Encoding utf8
+        @(Get-BridgePreviousStatus -InputFile $badSchemaPath -Configuration $script:Config).Count | Should -Be -ExpectedValue 0
+
+        $badUtf8Path = Join-Path -Path $caseDir -ChildPath 'bad-utf8.json'
+        $utfBytes = [System.Text.Encoding]::UTF8.GetBytes('[{"GefyraName":"Ισθμία","GefyraStatus":"Ανοιχτή"}]')
+        $utfBytes[[Array]::IndexOf($utfBytes, [byte]0xCE)] = [byte]0xFF
+        [System.IO.File]::WriteAllBytes($badUtf8Path, $utfBytes)
+        { Get-BridgePreviousStatus -InputFile $badUtf8Path -Configuration $script:Config } | Should -Throw -ErrorId '*BridgeJsonParseError*'
+
+        $badBomPath = Join-Path -Path $caseDir -ChildPath 'bad-utf8-bom.json'
+        $bomBytes = [byte[]]@(0xEF, 0xBB, 0xBF) + $utfBytes
+        [System.IO.File]::WriteAllBytes($badBomPath, $bomBytes)
+        { Get-BridgePreviousStatus -InputFile $badBomPath -Configuration $script:Config } | Should -Throw -ErrorId '*BridgeJsonParseError*'
     }
 }

@@ -19,7 +19,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
             Mock -CommandName ConvertTo-Json -MockWith { throw 'Fake error during file write' }
 
-            Mock -CommandName Move-Item -MockWith {}
+            Mock -CommandName Move-BridgeFileAtomic -MockWith {}
 
 
             Mock -CommandName Write-BridgeLog -MockWith {}
@@ -47,7 +47,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
         It -Name 'Διαγράφει το προσωρινό αρχείο .tmp όταν το Move-Item αποτυγχάνει' -Test {
             $targetPath = Join-Path -Path $TestDrive -ChildPath 'atomic-fail.json'
-            Mock -CommandName Move-Item -MockWith { throw 'Simulated atomic move failure' }
+            Mock -CommandName Move-BridgeFileAtomic -MockWith { throw 'Simulated atomic move failure' }
             Mock -CommandName Write-BridgeLog -MockWith {}
 
             $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ Bridge = 'Test' }) -Path $targetPath
@@ -93,7 +93,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
             Mock -CommandName Write-BridgeTempFile -MockWith {}
 
-            Mock -CommandName Move-Item -MockWith {}
+            Mock -CommandName Move-BridgeFileAtomic -MockWith {}
 
             Mock -CommandName Write-BridgeLog -MockWith {}
 
@@ -126,7 +126,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
             Mock -CommandName Write-BridgeTempFile -MockWith {}
 
-            Mock -CommandName Move-Item -MockWith {}
+            Mock -CommandName Move-BridgeFileAtomic -MockWith {}
 
             Mock -CommandName Write-BridgeLog -MockWith {}
 
@@ -170,7 +170,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
 
 
-            Mock -CommandName Move-Item -MockWith {}
+            Mock -CommandName Move-BridgeFileAtomic -MockWith {}
 
             Mock -CommandName Write-BridgeLog -MockWith { }
 
@@ -230,7 +230,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
 
 
-            Mock -CommandName Move-Item -MockWith {}
+            Mock -CommandName Move-BridgeFileAtomic -MockWith {}
 
             Mock -CommandName ConvertTo-Json -MockWith { '{"test": "data"}' }
             Mock -CommandName Write-BridgeLog -MockWith {}
@@ -252,7 +252,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
         It -Name 'Καλύπτει απουσία Configuration.DefaultJsonDepth (fallback σε 10)' -Test {
             Mock -CommandName Test-Path -MockWith { $true }
             Mock -CommandName New-Item -MockWith { }
-            Mock -CommandName Move-Item -MockWith {}
+            Mock -CommandName Move-BridgeFileAtomic -MockWith {}
             Mock -CommandName ConvertTo-Json -MockWith { '{"test": "data"}' }
             Mock -CommandName Write-BridgeLog -MockWith {}
 
@@ -272,7 +272,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
 
 
-            Mock -CommandName Move-Item -MockWith {}
+            Mock -CommandName Move-BridgeFileAtomic -MockWith {}
 
             Mock -CommandName Write-BridgeLog -MockWith {}
 
@@ -300,7 +300,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
             Mock -CommandName ConvertTo-Json -MockWith { throw 'Test error' }
 
-            Mock -CommandName Move-Item -MockWith {}
+            Mock -CommandName Move-BridgeFileAtomic -MockWith {}
 
             Mock -CommandName Write-BridgeLog -MockWith {}
 
@@ -359,7 +359,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
 
 
-            Mock -CommandName Move-Item -MockWith {}
+            Mock -CommandName Move-BridgeFileAtomic -MockWith {}
 
             Mock -CommandName Write-BridgeLog -MockWith {}
 
@@ -407,7 +407,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
         It -Name 'Returns structured JSON_EXPORT_FAILURE result when both JSON write and error logging fail' -Test {
             $targetPath = Join-Path -Path $TestDrive -ChildPath 'write-and-log-fail.json'
-            Mock -CommandName Move-Item -MockWith { throw [System.IO.IOException]::new('Target locked') }
+            Mock -CommandName Move-BridgeFileAtomic -MockWith { throw [System.IO.IOException]::new('Target locked') }
             Mock -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Disk full for log') }
             Mock -CommandName Write-Warning -MockWith {}
 
@@ -538,6 +538,153 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
             $fnBody = (Get-Item -Path 'Function:Write-BridgeTempFile').ScriptBlock.Ast.Extent.Text
             $fnBody | Should -Match -RegularExpression '\.Flush\(\$true\)'
+        }
+
+        It -Name 'Serializes empty arrays, empty hashtables, single-element arrays, and LINQ enumerables without unrolling or StrictMode crashes' -Test {
+            $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $caseDir -Force
+            Mock -CommandName Write-BridgeLog -MockWith {}
+
+            $emptyArrPath = Join-Path -Path $caseDir -ChildPath 'empty-arr.json'
+            $resEmptyArr = Export-BridgeStatusJson -Configuration $script:Config -Data @() -Path $emptyArrPath -Confirm:$false
+            $resEmptyArr.Success | Should -BeTrue
+            $resEmptyArr.Data.RecordCount | Should -Be -ExpectedValue 0
+            (Get-Content -LiteralPath $emptyArrPath -Raw).Trim() | Should -BeExactly -ExpectedValue '[]'
+
+            $emptyDictPath = Join-Path -Path $caseDir -ChildPath 'empty-dict.json'
+            $resEmptyDict = Export-BridgeStatusJson -Configuration $script:Config -Data @{} -Path $emptyDictPath -Confirm:$false
+            $resEmptyDict.Success | Should -BeTrue
+            $resEmptyDict.Data.RecordCount | Should -Be -ExpectedValue 1
+            (Get-Content -LiteralPath $emptyDictPath -Raw).Trim() | Should -BeExactly -ExpectedValue '{}'
+
+            $singleArrPath = Join-Path -Path $caseDir -ChildPath 'single-arr.json'
+            $resSingleArr = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή' }) -Path $singleArrPath -Confirm:$false
+            $resSingleArr.Success | Should -BeTrue
+            $resSingleArr.Data.RecordCount | Should -Be -ExpectedValue 1
+            (Get-Content -LiteralPath $singleArrPath -Raw).Trim().StartsWith('[') | Should -BeTrue
+
+            $linqNonEmpty = [System.Linq.Enumerable]::Where([object[]]@(1, 2), [Func[object, bool]]{ param($x) $x -gt 0 })
+            $linqPath = Join-Path -Path $caseDir -ChildPath 'linq.json'
+            $resLinq = Export-BridgeStatusJson -Configuration $script:Config -Data $linqNonEmpty -Path $linqPath -Confirm:$false
+            $resLinq.Success | Should -BeTrue
+            $resLinq.Data.RecordCount | Should -Be -ExpectedValue 2
+            (Get-Content -LiteralPath $linqPath -Raw).Trim() | Should -BeExactly -ExpectedValue '[1,2]'
+
+            $linqEmpty = [System.Linq.Enumerable]::Where([object[]]@(1, 2), [Func[object, bool]]{ param($x) $x -gt 99 })
+            $linqEmptyPath = Join-Path -Path $caseDir -ChildPath 'linq-empty.json'
+            $resLinqEmpty = Export-BridgeStatusJson -Configuration $script:Config -Data $linqEmpty -Path $linqEmptyPath -Confirm:$false
+            $resLinqEmpty.Success | Should -BeTrue
+            $resLinqEmpty.Data.RecordCount | Should -Be -ExpectedValue 0
+            (Get-Content -LiteralPath $linqEmptyPath -Raw).Trim() | Should -BeExactly -ExpectedValue '[]'
+
+            $buf = [System.Collections.Generic.List[object]]::new()
+            Add-BridgeExportItem -Items $buf -Data $null
+            $buf.Count | Should -Be -ExpectedValue 0
+        }
+
+        It -Name 'Resets PendingClearedByLastExport on WhatIf, isolates post-commit clear errors, and supports legacy atomic move' -Test {
+            $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $caseDir -Force
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            Mock -CommandName Write-Warning -MockWith {}
+
+            $snapPath = Join-Path -Path $caseDir -ChildPath 'clear-reset.json'
+            $okRes = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή' }) -Path $snapPath -Confirm:$false
+            $okRes.Success | Should -BeTrue
+            $script:PendingClearedByLastExport | Should -Not -BeNullOrEmpty
+
+            $whatIfRes = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Κλειστή' }) -Path $snapPath -WhatIf
+            $whatIfRes.Success | Should -BeTrue
+            $script:PendingClearedByLastExport | Should -BeNullOrEmpty
+
+            Mock -CommandName Clear-BridgePendingSnapshot -MockWith { throw [System.IO.IOException]::new('Journal unlink failed') }
+            $postCommitRes = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή' }) -Path $snapPath -Confirm:$false
+            $postCommitRes.Success | Should -BeTrue
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Journal unlink failed*' }
+
+            $savedLegacy = $env:IsLegacyPowerShell
+            try {
+                $env:IsLegacyPowerShell = 'true'
+                $legacyNewSrc = Join-Path -Path $caseDir -ChildPath 'legacy-new.tmp'
+                $legacyNewDst = Join-Path -Path $caseDir -ChildPath 'legacy-new.json'
+                Write-BridgeTempFile -Path $legacyNewSrc -Content '[]'
+                Move-BridgeFileAtomic -SourcePath $legacyNewSrc -DestinationPath $legacyNewDst
+                (Get-Content -LiteralPath $legacyNewDst -Raw).Trim() | Should -BeExactly -ExpectedValue '[]'
+
+                $legacyOverSrc = Join-Path -Path $caseDir -ChildPath 'legacy-over.tmp'
+                Write-BridgeTempFile -Path $legacyOverSrc -Content '{}'
+                Move-BridgeFileAtomic -SourcePath $legacyOverSrc -DestinationPath $legacyNewDst
+                (Get-Content -LiteralPath $legacyNewDst -Raw).Trim() | Should -BeExactly -ExpectedValue '{}'
+            } finally {
+                $env:IsLegacyPowerShell = $savedLegacy
+            }
+        }
+
+        It -Name 'Enforces ErrorAction Stop, FileShare.None, and LiteralPath wildcard safety across export helpers' -Test {
+            $bracketDir = Join-Path -Path $TestDrive -ChildPath 'exp[1]'
+            $null = New-Item -ItemType Directory -Path $bracketDir -Force
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            Mock -CommandName Write-Warning -MockWith {}
+
+            $lockFile = Join-Path -Path $bracketDir -ChildPath 'lock[1].tmp'
+            $holder = [System.IO.File]::Open($lockFile, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
+            try {
+                { Write-BridgeTempFile -Path $lockFile -Content '{}' } | Should -Throw
+            } finally {
+                $holder.Dispose()
+            }
+
+            $savedLegacy = $env:IsLegacyPowerShell
+            $prevEap = $ErrorActionPreference
+            try {
+                $env:IsLegacyPowerShell = 'true'
+                $legacyDst = Join-Path -Path $bracketDir -ChildPath 'snap[1].json'
+                [System.IO.File]::WriteAllText($legacyDst, '{"old":1}')
+                $legacySrc = Join-Path -Path $bracketDir -ChildPath 'snap[1].src'
+                Write-BridgeTempFile -Path $legacySrc -Content '{"new":2}'
+                Move-BridgeFileAtomic -SourcePath $legacySrc -DestinationPath $legacyDst
+                @(Get-ChildItem -LiteralPath $bracketDir -Filter 'snap[1].json.*.bak').Count | Should -Be -ExpectedValue 0
+
+                Write-BridgeAtomicJson -Path $legacyDst -JsonContent '{"new":3}'
+                @(Get-ChildItem -LiteralPath $bracketDir -Filter 'snap[1].json.*.bak').Count | Should -Be -ExpectedValue 0
+
+                $env:IsLegacyPowerShell = 'false'
+                $failTmpDst = Join-Path -Path $bracketDir -ChildPath 'failtmp[1].json'
+                Mock -CommandName Move-BridgeFileAtomic -MockWith { throw [System.IO.IOException]::new('move failed') }
+                { Write-BridgeAtomicJson -Path $failTmpDst -JsonContent '{}' } | Should -Throw
+                @(Get-ChildItem -LiteralPath $bracketDir -Filter 'failtmp[1].json.*.tmp').Count | Should -Be -ExpectedValue 0
+
+                $restoreDst = Join-Path -Path $bracketDir -ChildPath 'restore[1].json'
+                [System.IO.File]::WriteAllText($restoreDst, '{"keep":true}')
+                Mock -CommandName Invoke-BridgeFileReplace -MockWith {
+                    param($SourcePath, $DestinationPath, $BackupPath)
+                    $null = $SourcePath
+                    [System.IO.File]::Move($DestinationPath, $BackupPath)
+                    throw [System.IO.IOException]::new('replace interrupted')
+                }
+                { Write-BridgeAtomicJson -Path $restoreDst -JsonContent '{"new":4}' } | Should -Throw
+                [System.IO.File]::Exists($restoreDst) | Should -BeTrue
+                (Get-Content -LiteralPath $restoreDst -Raw).Trim() | Should -BeExactly -ExpectedValue '{"keep":true}'
+
+                $ErrorActionPreference = 'Continue'
+                Mock -CommandName Move-Item -MockWith { Write-Error -Message 'restore non-terminating' -ErrorAction ([string]$PesterBoundParameters['ErrorAction']) }
+                { Write-BridgeAtomicJson -Path $restoreDst -JsonContent '{"new":5}' } | Should -Throw
+                Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Failed to restore snapshot backup*' }
+
+                $missingParentFile = Join-Path -Path (Join-Path -Path $TestDrive -ChildPath 'missing-dir-eap') -ChildPath 'out.json'
+                Mock -CommandName New-Item -MockWith { Write-Error -Message 'mkdir non-terminating' -ErrorAction ([string]$PesterBoundParameters['ErrorAction']) }
+                $dirRes = Initialize-BridgeExportDirectory -Path $missingParentFile -DirectoryNotExistsMessage 'No dir' -ErrorStage 'Σφάλμα' -Configuration $script:Config
+                $dirRes | Should -Not -BeNullOrEmpty
+                $dirRes.Success | Should -BeFalse
+                $dirRes.ErrorCode | Should -BeExactly -ExpectedValue 'DIRECTORY_NOT_EXISTS'
+
+                Mock -CommandName Write-BridgeLog -MockWith { Write-Error -Message 'export log non-terminating' -ErrorAction ([string]$PesterBoundParameters['ErrorAction']) }
+                Write-BridgeExportLogSafe -Stage 'Ανάλυση' -Message 'hi' -Level 'Verbose' -Configuration $script:Config
+                Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Export log write failed*' }
+            } finally {
+                $ErrorActionPreference = $prevEap
+                $env:IsLegacyPowerShell = $savedLegacy
+            }
         }
     }
 
