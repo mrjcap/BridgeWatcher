@@ -16,7 +16,55 @@ function Read-BridgeSnapshotText {
         [string]$ResolvedPath
     )
 
-    return [System.IO.File]::ReadAllText($ResolvedPath, [System.Text.Encoding]::UTF8)
+    $stream = $null
+    $reader = $null
+    try {
+        $stream = [System.IO.FileStream]::new(
+            $ResolvedPath,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+        )
+        $strictUtf8 = [System.Text.UTF8Encoding]::new($false, $true)
+        $reader = [System.IO.StreamReader]::new($stream, $strictUtf8, $false)
+        $text = $reader.ReadToEnd()
+        if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) {
+            return $text.Substring(1)
+        }
+        return $text
+    } finally {
+        if ($null -ne $reader) {
+            $reader.Dispose()
+        }
+        if ($null -ne $stream) {
+            $stream.Dispose()
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+Validates that a deserialized previous-status snapshot record has non-empty string GefyraName and GefyraStatus properties.
+
+.DESCRIPTION
+Rejects null records and entries where GefyraName or GefyraStatus is missing, non-string (such as objects or arrays), or whitespace.
+
+.PARAMETER Item
+The candidate deserialized snapshot record to validate.
+#>
+function Test-BridgePreviousStatusRecord {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter()][AllowNull()][object]$Item
+    )
+    if ($null -eq $Item) {
+        return $false
+    }
+    $nameProp = $Item.PSObject.Properties['GefyraName']
+    $statusProp = $Item.PSObject.Properties['GefyraStatus']
+    return ($null -ne $nameProp -and $nameProp.Value -is [string] -and -not [string]::IsNullOrWhiteSpace($nameProp.Value) -and
+        $null -ne $statusProp -and $statusProp.Value -is [string] -and -not [string]::IsNullOrWhiteSpace($statusProp.Value))
 }
 
 <#
@@ -82,11 +130,7 @@ function Get-BridgePreviousStatus {
 
             $validResults = [System.Collections.Generic.List[object]]::new()
             foreach ($item in @($results)) {
-                if ($null -eq $item) { continue }
-                $nameProp = $item.PSObject.Properties['GefyraName']
-                $statusProp = $item.PSObject.Properties['GefyraStatus']
-                if ($null -eq $nameProp -or [string]::IsNullOrWhiteSpace([string]$nameProp.Value) -or
-                    $null -eq $statusProp -or [string]::IsNullOrWhiteSpace([string]$statusProp.Value)) {
+                if (-not (Test-BridgePreviousStatusRecord -Item $item)) {
                     continue
                 }
                 if ($null -eq $item.PSObject.Properties['ImageHash']) {

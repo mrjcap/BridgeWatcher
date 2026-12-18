@@ -157,6 +157,9 @@ Describe -Name 'Δοκιμές ConvertFrom-BridgeOCRResult' -Fixture {
     It -Name 'Applies DST schedule rules consistently (<Case>)' -ForEach @(
         @{ Case = 'ambiguous end time during first pass'; NowUtc = [datetime]::new(2026, 10, 25, 0, 45, 0, [DateTimeKind]::Utc); Description = '25/10/2026 01:00 25/10/2026 03:30'; ExpectedState = 'Active'; ExpectedOpensIn = '45 λεπτά'; ExpectedClosedFor = '3 ώρες, 30 λεπτά' }
         @{ Case = 'ambiguous start time during first pass'; NowUtc = [datetime]::new(2026, 10, 25, 0, 30, 0, [DateTimeKind]::Utc); Description = '25/10/2026 03:15 25/10/2026 04:30'; ExpectedState = 'Active'; ExpectedOpensIn = '120 λεπτά'; ExpectedClosedFor = '2 ώρες, 15 λεπτά' }
+        @{ Case = 'both bounds ambiguous same order keeps 30m duration'; NowUtc = [datetime]::new(2026, 10, 25, 1, 20, 0, [DateTimeKind]::Utc); Description = '25/10/2026 03:10 - 25/10/2026 03:40'; ExpectedState = 'Active'; ExpectedOpensIn = '20 λεπτά'; ExpectedClosedFor = '30 λεπτά' }
+        @{ Case = 'fold-crossing 03:30 to 03:15 keeps 45m duration'; NowUtc = [datetime]::new(2026, 10, 25, 0, 45, 0, [DateTimeKind]::Utc); Description = 'Από 25/10/2026 03:30 έως 25/10/2026 03:15'; ExpectedState = 'Active'; ExpectedOpensIn = '30 λεπτά'; ExpectedClosedFor = '45 λεπτά' }
+        @{ Case = 'fold-crossing 03:30 to 03:30 keeps 60m duration'; NowUtc = [datetime]::new(2026, 10, 25, 0, 45, 0, [DateTimeKind]::Utc); Description = 'Από 25/10/2026 03:30 έως 25/10/2026 03:30'; ExpectedState = 'Active'; ExpectedOpensIn = '45 λεπτά'; ExpectedClosedFor = '1 ώρα' }
         @{ Case = 'spring-forward invalid wall time'; NowUtc = [datetime]::new(2030, 3, 31, 1, 15, 0, [DateTimeKind]::Utc); Description = '31/03/2030 02:30 31/03/2030 03:30'; ExpectedState = 'Active'; ExpectedOpensIn = '15 λεπτά'; ExpectedClosedFor = '1 ώρα' }
         @{ Case = 'spring-forward positive interval after normalization'; NowUtc = [datetime]::new(2030, 3, 31, 1, 30, 0, [DateTimeKind]::Utc); Description = '31/03/2030 03:15 31/03/2030 05:00'; ExpectedState = 'Active'; ExpectedOpensIn = '30 λεπτά'; ExpectedClosedFor = '45 λεπτά' }
         @{ Case = 'spring-forward reversed UTC interval rejected'; NowUtc = [datetime]::new(2030, 3, 31, 1, 0, 0, [DateTimeKind]::Utc); Description = '31/03/2030 03:45 31/03/2030 04:15'; ExpectedState = $null; ExpectedOpensIn = $null; ExpectedClosedFor = $null }
@@ -434,6 +437,68 @@ Describe -Name 'ConvertFrom-BridgeOCRResult - Καταγραφή σφάλματ�
         $exactRes.ScheduleState | Should -BeExactly -ExpectedValue 'Active'
     }
 
+    It -Name 'Ceils non-zero seconds on serialized To to keep parity with Test-BridgeTimestampPassed' -Test {
+        Mock -CommandName Write-BridgeLog -MockWith {}
+        $config = New-BridgeConfiguration
+        $config.Defaults.TimezoneIds = @('UTC')
+        Mock -CommandName Get-Date -MockWith { [datetime]::new(2030, 1, 15, 11, 59, 30, [DateTimeKind]::Utc) }
+        $apiResponse = [pscustomobject]@{
+            responses = @([pscustomobject]@{
+                textAnnotations = @([pscustomobject]@{ description = '15/01/2030 11:30:00 - 15/01/2030 11:59:59' })
+            })
+        }
+        $parsed = ConvertFrom-BridgeOCRResult -Configuration $config -ApiResponse $apiResponse
+        $parsed.ScheduleState | Should -BeExactly -ExpectedValue 'Active'
+        $parsed.To | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
+
+        $check = Test-BridgeTimestampPassed -TimestampText $parsed.To -Configuration $config -ReferenceTimestamp '2030-01-15T11:59:30+00:00'
+        $check.Valid | Should -BeTrue
+        $check.Passed | Should -BeFalse
+    }
+
+    It -Name 'Falls back to fullTextAnnotation.text and handles empty responses safely' -Test {
+        Mock -CommandName Write-BridgeLog -MockWith {}
+        $fullTextResp = [pscustomobject]@{
+            responses = @([pscustomobject]@{
+                fullTextAnnotation = [pscustomobject]@{ text = '15/01/2030 10:00 - 15/01/2030 12:00' }
+            })
+        }
+        $parsed = ConvertFrom-BridgeOCRResult -Configuration $script:Config -ApiResponse $fullTextResp
+        $parsed | Should -Not -BeNullOrEmpty
+        $parsed.To | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
+
+        $emptyResp = [pscustomobject]@{ responses = @() }
+        ConvertFrom-BridgeOCRResult -Configuration $script:Config -ApiResponse $emptyResp | Should -BeNullOrEmpty
+    }
+
+    It -Name 'Returns Valid false from Test-BridgeTimestampPassed when all configured timezones fail to resolve' -Test {
+        $badTzCfg = New-BridgeConfiguration
+        $badTzCfg.Defaults.TimezoneIds = @('NoSuch/Zone')
+        $check = Test-BridgeTimestampPassed -TimestampText '01/01/2020 11:00' -Configuration $badTzCfg
+        $check.Valid | Should -BeFalse
+        $check.Passed | Should -BeFalse
+    }
+
+    It -Name 'Clamps far-future OCR schedule durations to Int32.MaxValue and shifts spring-forward gaps in Test-BridgeTimestampPassed' -Test {
+        Mock -CommandName Write-BridgeLog -MockWith {}
+        $farFutureResp = [pscustomobject]@{
+            responses = @([pscustomobject]@{
+                textAnnotations = @([pscustomobject]@{ description = '01/01/2020 10:00 - 01/01/7026 11:00' })
+            })
+        }
+        $farResult = ConvertFrom-BridgeOCRResult -Configuration $script:Config -ApiResponse $farFutureResp
+        $farResult | Should -Not -BeNullOrEmpty
+        $farResult.ScheduleState | Should -BeExactly -ExpectedValue 'Active'
+        $farResult.OpensIn | Should -BeExactly -ExpectedValue "$([int]::MaxValue) λεπτά"
+
+        $beforeNormalized = Test-BridgeTimestampPassed -TimestampText '29/03/2026 03:30' -Configuration $script:Config -ReferenceTimestamp '2026-03-29T01:15:00Z'
+        $beforeNormalized.Valid | Should -BeTrue
+        $beforeNormalized.Passed | Should -BeFalse
+
+        $afterNormalized = Test-BridgeTimestampPassed -TimestampText '29/03/2026 03:30' -Configuration $script:Config -ReferenceTimestamp '2030-01-01T00:00:00Z'
+        $afterNormalized.Valid | Should -BeTrue
+        $afterNormalized.Passed | Should -BeTrue
+    }
 }
 }
 

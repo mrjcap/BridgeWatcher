@@ -940,7 +940,7 @@ Describe -Name 'TLA+ Execution-Path Trace Replay' -Fixture {
             }
             $dstChecks.SpringFromHour | Should -Be -ExpectedValue 4
             $dstChecks.SpringMinutes | Should -Be -ExpectedValue 45
-            $dstChecks.AutumnMinutes | Should -Be -ExpectedValue 90
+            $dstChecks.AutumnMinutes | Should -Be -ExpectedValue 30
             $dstChecks.CollapsedNull | Should -BeTrue
 
             $ocrPayload = [pscustomobject]@{

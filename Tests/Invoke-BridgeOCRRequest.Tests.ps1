@@ -81,6 +81,9 @@ Describe -Name 'Invoke-BridgeOCRRequest' -Fixture {
     }
 
     It -Name 'Aborts immediately without retries when the API returns <StatusCode> <Message>' -ForEach @(
+        @{ StatusCode = 301; Message = 'Moved Permanently' }
+        @{ StatusCode = 302; Message = 'Found' }
+        @{ StatusCode = 307; Message = 'Temporary Redirect' }
         @{ StatusCode = 403; Message = 'Forbidden' }
         @{ StatusCode = 404; Message = 'Not Found' }
     ) -Test {
@@ -296,6 +299,79 @@ Describe -Name 'Invoke-BridgeOCRRequest' -Fixture {
         (Resolve-BridgeOCRRequestContext -Configuration $cfg -ApiKey 'k' -RequestBody '{"a":1}').TimeoutSec | Should -Be -ExpectedValue 60
     }
 
+    It -Name 'Retries when OCR API returns a null body and throws after exhausting attempts' -Test {
+        $script:OcrNullAttempts = 0
+        Mock -CommandName Invoke-RestMethod -MockWith {
+            $script:OcrNullAttempts++
+            return $null
+        }
+        Mock -CommandName Start-Sleep -MockWith {}
+        Mock -CommandName Write-BridgeLog -MockWith {}
+
+        { Invoke-BridgeOCRRequest -Configuration $script:Config -ApiKey 'abc' -RequestBody '{}' } | Should -Throw -ErrorId '*GoogleVisionRequestFailure*'
+        $script:OcrNullAttempts | Should -Be -ExpectedValue 3
+        Should -Invoke -CommandName Start-Sleep -Times 2 -Exactly -Scope It
+    }
+
+    It -Name 'Falls back to default 60s timeout under StrictMode when Defaults.HttpRequestTimeout is omitted' -Test {
+        Set-StrictMode -Version Latest
+        try {
+            $minimalCfg = [pscustomobject]@{
+                Urls          = [pscustomobject]@{ OCRApi = 'https://vision.googleapis.com/v1/images:annotate' }
+                Defaults      = [pscustomobject]@{ LogDirectory = 'logs' }
+                OCRMessages   = [pscustomobject]@{ StartOCR = 'start'; OCRFailed = 'fail' }
+                ExportMessages = [pscustomobject]@{ Success = 'ok' }
+                LoggingConfig = [pscustomobject]@{ InfoStage = 'Ανάλυση'; ErrorStage = 'Σφάλμα' }
+            }
+            $ctx = Resolve-BridgeOCRRequestContext -RequestBody '{"requests":[]}' -Configuration $minimalCfg
+            $ctx.TimeoutSec | Should -Be -ExpectedValue 60
+        } finally {
+            Set-StrictMode -Off
+        }
+    }
+
+    It -Name 'Disposes IDisposable error responses and enforces ErrorAction Stop under Continue preference' -Test {
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            Mock -CommandName ConvertFrom-Json -MockWith {
+                Write-Error -Message 'json non-terminating' -ErrorAction ([string]$PesterBoundParameters['ErrorAction'])
+                return [pscustomobject]@{ ok = $true }
+            }
+            { ConvertFrom-BridgeOCRRequestBody -RequestBody '{"ok":true}' } | Should -Throw
+
+            Mock -CommandName ConvertFrom-Json -MockWith { return [pscustomobject]@{ requests = @() } }
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            Mock -CommandName Write-Warning -MockWith {}
+            Mock -CommandName Start-Sleep -MockWith {}
+
+            Mock -CommandName Invoke-RestMethod -MockWith {
+                Write-Error -Message 'rest non-terminating' -ErrorAction ([string]$PesterBoundParameters['ErrorAction'])
+                return @{ responses = @(@{}) }
+            }
+            { Invoke-BridgeOCRRequest -Configuration $script:Config -ApiKey 'abc' -RequestBody '{"requests":[]}' } | Should -Throw
+
+            $script:OcrErrResponse = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::BadRequest)
+            $script:OcrErrResponse.Content = [System.Net.Http.StringContent]::new('bad')
+            Mock -CommandName Invoke-RestMethod -MockWith {
+                $ex = [System.Exception]::new('fatal 400')
+                $ex.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new('Response', $script:OcrErrResponse))
+                throw $ex
+            }
+            { Invoke-BridgeOCRRequest -Configuration $script:Config -ApiKey 'abc' -RequestBody '{"requests":[]}' } | Should -Throw
+            { $null = $script:OcrErrResponse.Content.ReadAsStringAsync() } | Should -Throw
+
+            Mock -CommandName Invoke-RestMethod -MockWith { return @{ responses = @(@{}) } }
+            Mock -CommandName Write-BridgeLog -ParameterFilter { $Message -like '*Αίτημα OCR*' } -MockWith {
+                Write-Error -Message 'success log non-terminating' -ErrorAction ([string]$PesterBoundParameters['ErrorAction'])
+            }
+            $ok = Invoke-BridgeOCRRequest -Configuration $script:Config -ApiKey 'abc' -RequestBody '{"requests":[]}'
+            $ok.responses.Count | Should -Be -ExpectedValue 1
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*writing its success log failed*' }
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+    }
 }
 }
 

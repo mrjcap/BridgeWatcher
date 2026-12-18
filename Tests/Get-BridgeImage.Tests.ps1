@@ -137,7 +137,6 @@ a decoy div has data-class panel-primary before the real panel-primary|image-bri
             $scoped | Should -Match -RegularExpression 'image-bridge-open-no-schedule\.php\?99'
             $scoped | Should -Not -Match -RegularExpression 'image-bridge-always-close'
         }
-
         It -Name 'Preserves sticky panel-body tracking across nested divs and avoids returning null when panel cache is uninitialized' -Test {
             $nestedPanel = '<div class="panel-heading"><h4>Ισθμία</h4></div><div class="panel-body"><div class="inner"><img src="image-bridge-open-no-schedule.php?7"></div></div></div><div class="panel-body"><img src="image-bridge-always-close.php?9"></div>'
             $scoped = Select-BridgePanelScopeHtml -BlockHtml $nestedPanel -SkipCommentStrip
@@ -150,6 +149,67 @@ a decoy div has data-class panel-primary before the real panel-primary|image-bri
             $blocks = Get-BridgePanelBlockList -HtmlContent $html
             $blocks | Should -Not -BeNullOrEmpty
             $blocks.Count | Should -Be -ExpectedValue 1
+        }
+
+        It -Name 'Handles Bootstrap panel-collapse, heading attributes, notice panels, HTML5 comments, and PNG query strings' -Test {
+            $collapseHtml = '<div class="panel panel-primary"><div class="panel-heading"><h4>Ποσειδωνία</h4></div><div class="panel-collapse collapse in"><div class="card-footer" data-class="panel-footer"><div class="panel-body"><img src="image-bridge-open-no-schedule.php?fallback=placeholder.png"></div></div></div></div>'
+            $collapseRes = @(Get-BridgeImage -Configuration $script:Config -HtmlContent $collapseHtml -Location 'poseidonia')
+            $collapseRes.Count | Should -Be -ExpectedValue 1
+            $collapseRes[0].src | Should -BeExactly -ExpectedValue 'image-bridge-open-no-schedule.php?fallback=placeholder.png'
+
+            $headingAttrHtml = '<div class="panel panel-primary"><h4><span data-other="Ποσειδωνία">Ισθμία</span></h4><img src="image-bridge-always-close.php?999"></div><div class="panel panel-primary"><h4>Ποσειδωνία</h4><img src="image-bridge-open-no-schedule.php?111"></div>'
+            $headingAttrRes = @(Get-BridgeImage -Configuration $script:Config -HtmlContent $headingAttrHtml -Location 'poseidonia')
+            $headingAttrRes.Count | Should -Be -ExpectedValue 1
+            $headingAttrRes[0].src | Should -BeExactly -ExpectedValue 'image-bridge-open-no-schedule.php?111'
+
+            $noticeThenReal = '<div class="panel panel-primary"><h4>Ενημέρωση Ποσειδωνία</h4><p>Ανακοίνωση</p></div><div class="panel panel-primary"><h4>Ποσειδωνία</h4><img src="image-bridge-open-no-schedule.php?222"></div>'
+            $noticeRes = @(Get-BridgeImage -Configuration $script:Config -HtmlContent $noticeThenReal -Location 'poseidonia')
+            $noticeRes.Count | Should -Be -ExpectedValue 1
+            $noticeRes[0].src | Should -BeExactly -ExpectedValue 'image-bridge-open-no-schedule.php?222'
+
+            $emptyMatchHtml = '<div class="panel panel-primary"><h4>Ποσειδωνία</h4><p>Χωρίς εικόνες</p></div>'
+            @(Get-BridgeImage -Configuration $script:Config -HtmlContent $emptyMatchHtml -Location 'poseidonia').Count | Should -Be -ExpectedValue 0
+
+            $abruptHtml = '<!--><!---><div class="panel panel-primary"><h4>Ποσειδωνία</h4><img src="image-bridge-open-no-schedule.php?333"></div><!-- footer --!>'
+            $abruptRes = @(Get-BridgeImage -Configuration $script:Config -HtmlContent $abruptHtml -Location 'poseidonia')
+            $abruptRes.Count | Should -Be -ExpectedValue 1
+            $abruptRes[0].src | Should -BeExactly -ExpectedValue 'image-bridge-open-no-schedule.php?333'
+
+            $apostropheHtml = '<div title="a < b"></div><p>x <y''s note</p><!-- <div class="panel panel-primary"><h4>Ποσειδωνία</h4><img src="image-bridge-always-close.php?99"></div> --><p>bridge''s ok</p><div class="panel panel-primary"><h4>Ποσειδωνία</h4><img src="image-bridge-open-no-schedule.php?444"></div>'
+            $apostropheRes = @(Get-BridgeImage -Configuration $script:Config -HtmlContent $apostropheHtml -Location 'poseidonia')
+            $apostropheRes.Count | Should -Be -ExpectedValue 1
+            $apostropheRes[0].src | Should -BeExactly -ExpectedValue 'image-bridge-open-no-schedule.php?444'
+
+            $trailingPngHtml = '<div class="panel panel-primary"><h4>Ποσειδωνία</h4><img src="image-bridge-open-no-schedule.php/decoy.png "></div>'
+            @(Get-BridgeImage -Configuration $script:Config -HtmlContent $trailingPngHtml -Location 'poseidonia').Count | Should -Be -ExpectedValue 0
+        }
+
+        It -Name 'Handles unquoted self-closing src, HTML entities, initial-accented Ίσθμια, unquoted panel-primary, and template or noscript blocks' -Test {
+            $unquotedHtml = '<div class=panel-primary><h3>Ίσθμια</h3><img src=image-bridge-open-no-schedule.php/></div>'
+            $unquotedRes = @(Get-BridgeImage -Configuration $script:Config -HtmlContent $unquotedHtml -Location 'isthmia')
+            $unquotedRes.Count | Should -Be -ExpectedValue 1
+            $unquotedRes[0].src | Should -BeExactly -ExpectedValue 'image-bridge-open-no-schedule.php'
+
+            $entityHtml = '<div class="panel panel-primary"><h4>Ποσειδωνία</h4><img src="image-bridge-open-with-schedule-posidonia.php?t=1&amp;v=2"></div>'
+            $entityRes = @(Get-BridgeImage -Configuration $script:Config -HtmlContent $entityHtml -Location 'poseidonia')
+            $entityRes.Count | Should -Be -ExpectedValue 1
+            $entityRes[0].src | Should -BeExactly -ExpectedValue 'image-bridge-open-with-schedule-posidonia.php?t=1&v=2'
+
+            $templateHtml = '<template><div class="panel panel-primary"><h3>Ισθμία</h3><img src="image-bridge-always-close.php"></div></template><noscript><div class="panel panel-primary"><h3>Ισθμία</h3><img src="image-bridge-always-close.php?2"></div></noscript><div class="panel panel-primary"><h3>Ισθμία</h3><img src="image-bridge-open-no-schedule.php?ok"></div>'
+            $templateRes = @(Get-BridgeImage -Configuration $script:Config -HtmlContent $templateHtml -Location 'isthmia')
+            $templateRes.Count | Should -Be -ExpectedValue 1
+            $templateRes[0].src | Should -BeExactly -ExpectedValue 'image-bridge-open-no-schedule.php?ok'
+
+            $cmdInfo = Get-Command -Name Get-BridgeImage
+            $cmdInfo.OutputType[0].Type | Should -Be -ExpectedValue ([PSCustomObject[]])
+
+            $singlePanelHtml = '<div class="panel panel-primary"><h3>Ισθμία</h3><img src="image-bridge-open-no-schedule.php?single"></div>'
+            $firstPanels = Get-BridgePanelBlockList -HtmlContent $singlePanelHtml
+            $firstPanels -is [string[]] | Should -BeTrue
+            $firstPanels.Count | Should -Be -ExpectedValue 1
+            $cachedPanels = Get-BridgePanelBlockList -HtmlContent $singlePanelHtml
+            $cachedPanels -is [string[]] | Should -BeTrue
+            $cachedPanels.Count | Should -Be -ExpectedValue 1
         }
     }
 }

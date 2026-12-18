@@ -496,6 +496,15 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         $script:BridgeLogBatchDirByPath.Clear()
         $script:BridgeLogBatchByPath['c:\temp\mixedcase.log'] = [System.Collections.Generic.List[string]]::new()
         $null = Get-BridgeLogBatchPendingItem -LogPath 'c:\temp\mixedcase.log'
+        if ($script:BridgeLogIsWindows) {
+            $script:BridgeLogBatchActivePath | Should -BeNullOrEmpty
+        } else {
+            $script:BridgeLogBatchActivePath | Should -BeExactly -ExpectedValue 'C:\Temp\MixedCase.log'
+        }
+        $script:BridgeLogBatchActivePath = 'C:\Temp\MixedCase.log'
+        $script:BridgeLogBatchActiveList = [System.Collections.Generic.List[string]]::new()
+        $script:BridgeLogBatchByPath['C:\Temp\Other.log'] = [System.Collections.Generic.List[string]]::new()
+        $null = Get-BridgeLogBatchPendingItem -LogPath 'C:\Temp\Other.log'
         $script:BridgeLogBatchActivePath | Should -BeExactly -ExpectedValue 'C:\Temp\MixedCase.log'
         $script:BridgeLogBatchActivePath = $null
         $script:BridgeLogBatchActiveList = $null
@@ -556,11 +565,19 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
             $createdDriveC = $true
         }
         try {
-            foreach ($rooted in @('C:\', 'C:/logs', '/')) {
+            foreach ($rooted in @('C:\', 'C:/logs')) {
                 $script:BridgeLogLastRawDir = $null
                 $script:BridgeLogLastResolvedDir = $null
                 $null = Resolve-BridgeLogDirectory -RawLogDirectory $rooted
                 $script:BridgeLogLastRawDir | Should -BeExactly -ExpectedValue $rooted
+            }
+            $script:BridgeLogLastRawDir = $null
+            $script:BridgeLogLastResolvedDir = $null
+            $null = Resolve-BridgeLogDirectory -RawLogDirectory '/'
+            if ($script:BridgeLogIsWindows) {
+                $script:BridgeLogLastRawDir | Should -BeNullOrEmpty
+            } else {
+                $script:BridgeLogLastRawDir | Should -BeExactly -ExpectedValue '/'
             }
             foreach ($relative in @('ab', 'C:rel', 'ab/sub', 'sub\dir')) {
                 $script:BridgeLogLastRawDir = $null
@@ -630,11 +647,219 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
             $script:BridgeLogBatchActivePath = (Join-Path -Path $caseSubUpper -ChildPath "BRIDGEWATCHER-$([DateTime]::Now.ToString('yyyy-MM-dd')).LOG")
             $script:BridgeLogBatchActiveList = [System.Collections.Generic.List[string]]::new()
             Write-BridgeLog -Configuration $cfgLower -Stage 'Ανάλυση' -Message 'case-batch' -Level 'Verbose'
-            Should -Invoke -CommandName Add-BridgeLogBatchEntry -Times 1 -Exactly -Scope It
+            if ($script:BridgeLogIsWindows) {
+                $script:BridgeLogBatchActiveList.Count | Should -Be -ExpectedValue 1
+                Should -Invoke -CommandName Add-BridgeLogBatchEntry -Times 0 -Exactly -Scope It
+            } else {
+                Should -Invoke -CommandName Add-BridgeLogBatchEntry -Times 1 -Exactly -Scope It
+            }
         } finally {
             $script:BridgeLogBatchActivePath = $null
             $script:BridgeLogBatchActiveList = $null
             Exit-BridgeLogBatch
+        }
+    }
+
+    It -Name 'Uses InvariantCulture for log dates and times, skips caching drive-relative paths on Windows, and resolves relative lock paths against PWD' -Test {
+        $origCulture = [System.Globalization.CultureInfo]::CurrentCulture
+        try {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('fi-FI')
+            $script:BridgeLogLastDateTicks = -1
+            $script:BridgeLogLastSecondTicks = -1
+            Resolve-BridgeLogPathCache -Now ([datetime]::new(2026, 1, 25, 14, 30, 5)) -SecondTicks 1 -LogDirectory 'C:\logs'
+            $script:BridgeLogLastTimeStr | Should -BeExactly -ExpectedValue '14:30:05'
+
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('th-TH')
+            $script:BridgeLogLastDateTicks = -1
+            $script:BridgeLogLastSecondTicks = -1
+            Resolve-BridgeLogPathCache -Now ([datetime]::new(2026, 1, 25, 14, 30, 5)) -SecondTicks 2 -LogDirectory 'C:\logs'
+            $script:BridgeLogLastDateStr | Should -BeExactly -ExpectedValue '2026-01-25'
+        } finally {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = $origCulture
+        }
+
+        if ($PSVersionTable.PSEdition -eq 'Desktop' -or [bool]$IsWindows) {
+            $script:BridgeLogLastRawDir = $null
+            $null = Resolve-BridgeLogDirectory -RawLogDirectory '/logs'
+            $script:BridgeLogLastRawDir | Should -BeNullOrEmpty
+        }
+
+        $relDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $relDir -Force
+        Push-Location -LiteralPath $relDir
+        try {
+            $relLock = Wait-BridgePathLock -Prefix 'BridgeWatcherPwdLock' -PathKey '.\status.json' -TimeoutSeconds 5
+            try {
+                [System.IO.Path]::GetDirectoryName($relLock.Name) | Should -Be -ExpectedValue ([System.IO.Path]::GetFullPath($relDir))
+            } finally {
+                $relLock.Dispose()
+            }
+        } finally {
+            Pop-Location
+        }
+    }
+
+    It -Name 'Enforces LiteralPath cleanup, no-BOM append, lock disposal, case-sensitive lock keys, and ErrorAction Stop' -Test {
+        $bracketDir = Join-Path -Path $TestDrive -ChildPath 'logdir[1]'
+        $null = New-Item -ItemType Directory -Path $bracketDir -Force
+        $staleLock = Join-Path -Path $bracketDir -ChildPath '.BridgeWatcherLog_stale.lock'
+        [System.IO.File]::WriteAllText($staleLock, '')
+        [System.IO.File]::SetLastWriteTime($staleLock, (Get-Date).AddDays(-10))
+        Remove-BridgeExpiredLogFile -LogDirectory $bracketDir
+        [System.IO.File]::Exists($staleLock) | Should -BeFalse
+
+        $noBomPath = Join-Path -Path $bracketDir -ChildPath 'append-nobom.log'
+        Add-BridgeLogLine -Path $noBomPath -Line 'plain-line' -IsNewFile $false
+        $rawBytes = [System.IO.File]::ReadAllBytes($noBomPath)
+        $rawBytes[0] | Should -Be -ExpectedValue 0x70
+
+        $lockTarget = Join-Path -Path $bracketDir -ChildPath 'case.log'
+        $s1 = Wait-BridgePathLock -Prefix 'CaseLock' -PathKey $lockTarget -TimeoutSeconds 5
+        try {
+            $s1.Name | Should -BeLikeExactly -ExpectedValue '*.CaseLock_*'
+        } finally {
+            $s1.Dispose()
+        }
+        $s2 = Wait-BridgePathLock -Prefix 'caselock' -PathKey $lockTarget -TimeoutSeconds 5
+        try {
+            $s2.Name | Should -BeLikeExactly -ExpectedValue '*.caselock_*'
+        } finally {
+            $s2.Dispose()
+        }
+
+        if ($PSVersionTable.PSEdition -eq 'Desktop' -or [bool]$IsWindows) {
+            $cfgUpper = New-BridgeConfiguration -LogDirectory (Join-Path -Path $bracketDir -ChildPath 'SubCase')
+            $cfgLower = New-BridgeConfiguration -LogDirectory (Join-Path -Path $bracketDir -ChildPath 'subcase')
+            Enter-BridgeLogBatch
+            try {
+                Write-BridgeLog -Stage 'Ανάλυση' -Message 'line-1' -Configuration $cfgUpper
+                Write-BridgeLog -Stage 'Ανάλυση' -Message 'line-2' -Configuration $cfgLower
+                $script:BridgeLogBatchByPath.Count | Should -Be -ExpectedValue 1
+            } finally {
+                Exit-BridgeLogBatch
+            }
+        }
+
+        $script:BatchMockLock = [System.IO.MemoryStream]::new()
+        Mock -CommandName Wait-BridgePathLock -MockWith { return $script:BatchMockLock }
+        $cfgBatch = New-BridgeConfiguration -LogDirectory (Join-Path -Path $bracketDir -ChildPath 'batchdisp')
+        Enter-BridgeLogBatch
+        Write-BridgeLog -Stage 'Ανάλυση' -Message 'dispose-check' -Configuration $cfgBatch
+        Exit-BridgeLogBatch
+        $script:BatchMockLock.CanRead | Should -BeFalse
+    }
+
+    It -Name 'Enforces ErrorAction Stop across batch flush, disk write, and Write-BridgeLogSafe under Continue preference' -Test {
+        $prevEap = $ErrorActionPreference
+        $eapDir = Join-Path -Path $TestDrive -ChildPath 'log-eap'
+        $cfgEap = New-BridgeConfiguration -LogDirectory $eapDir
+        try {
+            $ErrorActionPreference = 'Continue'
+            Mock -CommandName Write-Warning -MockWith {}
+
+            Mock -CommandName Initialize-BridgeLogDirectory -MockWith { Write-Error -Message 'batch init non-term' -ErrorAction ([string]$PesterBoundParameters['ErrorAction']) }
+            Enter-BridgeLogBatch
+            Write-BridgeLog -Stage 'Ανάλυση' -Message 'b1' -Configuration $cfgEap
+            Exit-BridgeLogBatch
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*batch init non-term*' }
+
+            Mock -CommandName Initialize-BridgeLogDirectory -MockWith {}
+            Mock -CommandName Add-BridgeLogLine -MockWith { Write-Error -Message 'batch add non-term' -ErrorAction ([string]$PesterBoundParameters['ErrorAction']) }
+            Enter-BridgeLogBatch
+            Write-BridgeLog -Stage 'Ανάλυση' -Message 'b2' -Configuration $cfgEap
+            Exit-BridgeLogBatch
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*batch add non-term*' }
+
+            { Write-BridgeLog -Stage 'Ανάλυση' -Message 'direct-add' -Configuration $cfgEap } | Should -Throw
+
+            Mock -CommandName Write-BridgeLog -MockWith { Write-Error -Message 'safe non-term' -ErrorAction ([string]$PesterBoundParameters['ErrorAction']) }
+            Write-BridgeLogSafe -Stage 'Ανάλυση' -Message 'safe' -Configuration $cfgEap -WarningPrefix 'SafePrefix'
+            Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like 'SafePrefix:*safe non-term*' }
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+    }
+
+    It -Name 'Detects POSIX unlinked lock inodes and converges TEMP fallback locks onto newly created parent directories' -Test {
+        $convDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $convDir -Force
+        $targetFile = Join-Path -Path $convDir -ChildPath 'status.json'
+        $script:ConvTempFallbackLock = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("bw-conv-temp-$([guid]::NewGuid().ToString('N')).lock")
+        $script:ConvCanonicalLock = Join-Path -Path $convDir -ChildPath '.BridgeWatcherConv.lock'
+
+        $script:ConvResolveCalls = 0
+        Mock -CommandName Resolve-BridgeLockFilePath -MockWith {
+            param($Prefix, $FullKey, $LockCacheKey)
+            $null = $Prefix, $FullKey, $LockCacheKey
+            $script:ConvResolveCalls++
+            if ($script:ConvResolveCalls -eq 1) {
+                return $script:ConvTempFallbackLock
+            }
+            return $script:ConvCanonicalLock
+        }
+
+        $convStream = Wait-BridgePathLock -Prefix 'BridgeWatcherConv' -PathKey $targetFile -TimeoutSeconds 2
+        try {
+            $script:ConvResolveCalls | Should -Be -ExpectedValue 2
+            $convStream.Name | Should -BeExactly -ExpectedValue $script:ConvCanonicalLock
+            $reopenTemp = [System.IO.File]::Open($script:ConvTempFallbackLock, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            $reopenTemp.Dispose()
+        } finally {
+            $convStream.Dispose()
+            Remove-Item -LiteralPath $script:ConvTempFallbackLock -Force -ErrorAction SilentlyContinue
+        }
+
+        $posixDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $posixDir -Force
+        $posixLockFile = Join-Path -Path $posixDir -ChildPath 'posix.lock'
+        Read-BridgeLockToken -LockPath $posixLockFile | Should -BeExactly -ExpectedValue ''
+
+        [System.IO.File]::WriteAllText($posixLockFile, 'tok-ok', [System.Text.Encoding]::ASCII)
+        Read-BridgeLockToken -LockPath $posixLockFile | Should -BeExactly -ExpectedValue 'tok-ok'
+
+        $exclusiveHolder = [System.IO.File]::Open($posixLockFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try {
+            if ($script:BridgeLogIsWindows) {
+                Read-BridgeLockToken -LockPath $posixLockFile | Should -BeExactly -ExpectedValue ''
+            } else {
+                Read-BridgeLockToken -LockPath $posixLockFile | Should -BeExactly -ExpectedValue 'tok-ok'
+                Mock -CommandName Initialize-BridgePosixLockReader -MockWith { throw [System.DllNotFoundException]::new('Simulated missing libc') }
+                Read-BridgeLockToken -LockPath $posixLockFile | Should -BeExactly -ExpectedValue ''
+            }
+        } finally {
+            $exclusiveHolder.Dispose()
+        }
+
+        $savedIsWin = $script:BridgeLogIsWindows
+        try {
+            $script:BridgeLogIsWindows = $false
+            Mock -CommandName Read-BridgeLockToken -MockWith {
+                param($LockPath)
+                $null = $LockPath
+                return ''
+            }
+            $script:PosixCheckStream = [System.IO.File]::Open($posixLockFile, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            try {
+                Test-BridgeLockHandleCurrent -LockStream $script:PosixCheckStream -LockPath $posixLockFile -ExpectedParentDir $posixDir | Should -BeFalse
+                $null = $script:PosixCheckStream.Seek(0, [System.IO.SeekOrigin]::Begin)
+                $buf = [byte[]]::new([int]$script:PosixCheckStream.Length)
+                $null = $script:PosixCheckStream.Read($buf, 0, $buf.Length)
+                [System.Text.Encoding]::ASCII.GetString($buf).Length | Should -Be -ExpectedValue 32
+
+                Mock -CommandName Read-BridgeLockToken -MockWith {
+                    param($LockPath)
+                    $null = $LockPath
+                    $null = $script:PosixCheckStream.Seek(0, [System.IO.SeekOrigin]::Begin)
+                    $b = [byte[]]::new([int]$script:PosixCheckStream.Length)
+                    $null = $script:PosixCheckStream.Read($b, 0, $b.Length)
+                    return [System.Text.Encoding]::ASCII.GetString($b)
+                }
+                Test-BridgeLockHandleCurrent -LockStream $script:PosixCheckStream -LockPath $posixLockFile -ExpectedParentDir $posixDir | Should -BeTrue
+            } finally {
+                $script:PosixCheckStream.Dispose()
+            }
+        } finally {
+            $script:BridgeLogIsWindows = $savedIsWin
         }
     }
 }

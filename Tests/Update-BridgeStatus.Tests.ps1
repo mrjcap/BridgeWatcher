@@ -690,5 +690,78 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
                 $errors.Count | Should -Be -ExpectedValue 0 -Because "concurrent pollers threw: $($errors -join '; ')"
             }
         }
+
+        Context -Name 'Deep Audit Medium Regressions (WhatIf, Suppressed Fallback, Partial Poll, Envelope & IDictionary)' -Fixture {
+            It -Name 'Honors non-global caller WhatIfPreference without creating directories or sending notifications' -Test {
+                $subDir = Join-Path -Path $TestDrive -ChildPath "whatif-local-$([guid]::NewGuid().ToString('N'))"
+                $outFile = Join-Path -Path $subDir -ChildPath 'status.json'
+                Mock -CommandName Get-BridgeStatus -MockWith { return @([pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή' }) }
+                Mock -CommandName Export-BridgeStatusJson -MockWith { throw 'Should not export under WhatIfPreference' }
+
+                $dirCreated = & {
+                    $WhatIfPreference = $true
+                    $null = Update-BridgeStatus -OutputFile $outFile -ApiKey 'a' -PoUserKey 'u' -PoApiKey 'k' -Configuration $script:Config
+                    [System.IO.Directory]::Exists($subDir)
+                }
+                $dirCreated | Should -BeFalse
+                Should -Invoke -CommandName Export-BridgeStatusJson -Times 0 -Exactly -Scope It
+            }
+
+            It -Name 'Skips blocking per-bridge checkpoint when OCR fallback is suppressed and preserves missing bridges on non-notifying polls' -Test {
+                $caseDir = Join-Path -Path $TestDrive -ChildPath "bug21-$([guid]::NewGuid().ToString('N'))"
+                $null = New-Item -ItemType Directory -Path $caseDir -Force
+                $outFile = Join-Path -Path $caseDir -ChildPath 'status.json'
+                $prevRecords = @(
+                    [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Κλειστή με πρόγραμμα'; ImageUrl = 'https://www.topvision.gr/dioriga/schedule.php?1'; ImageHash = $null; FallbackNotifiedImageHash = 'HASH1' },
+                    [pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή'; ImageUrl = 'https://www.topvision.gr/dioriga/open.php?1' }
+                )
+                ConvertTo-Json -InputObject $prevRecords | Set-Content -LiteralPath $outFile -Encoding utf8
+
+                $b1Curr = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Κλειστή με πρόγραμμα'; ImageUrl = 'https://www.topvision.gr/dioriga/schedule.php?1'; ImageHash = 'HASH1'; FallbackNotifiedImageHash = 'HASH1' }
+                $b2Curr = [pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Κλειστή για συντήρηση'; ImageUrl = 'https://www.topvision.gr/dioriga/maint.php?1' }
+                Mock -CommandName Get-BridgeStatus -MockWith { return @($b1Curr, $b2Curr) }.GetNewClosure()
+                Mock -CommandName Invoke-BridgeOCRGoogleCloud -MockWith { throw 'OCR still down' }
+                Mock -CommandName Send-BridgeNotification -MockWith {}
+                Mock -CommandName Write-Warning -MockWith {}
+                $script:b21Exports = 0
+                Mock -CommandName Export-BridgeStatusJson -MockWith {
+                    $script:b21Exports++
+                    return New-BridgeResult -Success $true
+                }
+
+                $null = Update-BridgeStatus -OutputFile $outFile -ApiKey 'a' -PoUserKey 'u' -PoApiKey 'k' -Configuration $script:Config
+                $script:b21Exports | Should -Be -ExpectedValue 1
+                Should -Invoke -CommandName Send-BridgeNotification -Times 1 -Exactly -Scope It
+
+                $outFile2 = Join-Path -Path $caseDir -ChildPath 'status-partial.json'
+                ConvertTo-Json -InputObject $prevRecords | Set-Content -LiteralPath $outFile2 -Encoding utf8
+                $script:capturedPartial = $null
+                Mock -CommandName Get-BridgeStatus -MockWith { return @([pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή'; ImageUrl = 'https://www.topvision.gr/dioriga/open.php?2' }) }
+                Mock -CommandName Invoke-BridgeStatusComparison -MockWith { return @() }
+                Mock -CommandName Export-BridgeStatusJson -MockWith {
+                    param($Data)
+                    $script:capturedPartial = @($Data)
+                    return New-BridgeResult -Success $true
+                }
+
+                $null = Update-BridgeStatus -OutputFile $outFile2 -ApiKey 'a' -PoUserKey 'u' -PoApiKey 'k' -Configuration $script:Config
+                $script:capturedPartial.Count | Should -Be -ExpectedValue 2
+            }
+
+            It -Name 'Rejects empty Data array in Test-BridgePendingCheckpointEnvelope and handles IDictionary and malformed observation counts' -Test {
+                Test-BridgePendingCheckpointEnvelope -Parsed ([pscustomobject]@{ Stamp = 'S1'; Data = @() }) -CurrentStamp 'S1' | Should -BeFalse
+
+                $dictPrev = @{ GefyraName = 'Ισθμία'; GefyraStatus = 'Κλειστή με πρόγραμμα'; Observation = @{ Status = 'Ανοιχτή'; ConsecutiveOpenCount = 1 } }
+                $dictReset = Resolve-BridgePendingObservationReset -PreviousRecord $dictPrev -CurrentRecord @{ GefyraName = 'Ισθμία'; GefyraStatus = 'Κλειστή για συντήρηση' }
+                $dictReset.Contains('Observation') | Should -BeFalse
+                $dictPrev.ContainsKey('Observation') | Should -BeTrue
+
+                $deferred = @(Resolve-BridgeDeferredSnapshot -CurrentState @(@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή'; Timestamp = '2026-12-17T10:00:00+02:00' }) -DeferredOpenings @{ 'Ισθμία' = @{ GefyraName = 'Ισθμία'; GefyraStatus = 'Κλειστή με πρόγραμμα'; ImageUrl = 'https://www.topvision.gr/dioriga/s.php' } } -Configuration $script:Config)
+                $deferred[0]['Observation'].ReopeningConfirmed | Should -BeFalse
+
+                $malformedObs = @([pscustomobject]@{ GefyraName = 'Ισθμία'; Observation = [pscustomobject]@{ ConsecutiveOpenCount = 'bad' } })
+                Test-BridgeObservationStateChanged -PreviousState $malformedObs -CandidateState $malformedObs | Should -BeFalse
+            }
+        }
     }
 }

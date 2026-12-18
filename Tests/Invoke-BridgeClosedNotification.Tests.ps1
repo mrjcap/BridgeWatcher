@@ -129,8 +129,49 @@ Describe -Name 'Invoke-BridgeClosedNotification' -Fixture {
             { Invoke-BridgeClosedNotification @parameters } | Should -Throw -ExpectedMessage '*Notification transport failed*'
             $attempts.Count | Should -Be -ExpectedValue 1
             $attempts[0] | Should -Match -RegularExpression 'θα κλείσει'
-            $entry.ScheduleState | Should -Be -ExpectedValue 'Future'
+            $entry.PSObject.Properties['ScheduleState'] | Should -BeNullOrEmpty
             Should -Invoke -CommandName Invoke-BridgeOCRGoogleCloud -Times 1 -Exactly
+        }
+
+        It -Name 'Leaves entry completely unmutated when scheduled or fallback Pushover delivery throws' -Test {
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            Mock -CommandName Write-Warning -MockWith {}
+            Mock -CommandName Invoke-BridgeOCRGoogleCloud -MockWith {
+                [pscustomobject]@{
+                    ScheduleState = 'Active'
+                    From          = '17/12/2026 11:00'
+                    To            = '17/12/2026 12:30'
+                    ClosedFor     = '1 ώρα, 30 λεπτά'
+                    OpensIn       = '30 λεπτά'
+                    Note1         = 'n1'
+                    Note2         = 'n2'
+                    ImageHash     = 'H2'
+                }
+            }
+            Mock -CommandName Send-BridgePushover -MockWith { throw 'Pushover 503' }
+            $entrySuccessOcr = [pscustomobject]@{
+                GefyraName                = 'Ισθμία'
+                GefyraStatus              = $script:Config.Statuses.ClosedWithSchedule
+                ImageUrl                  = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+                ImageHash                 = 'H2'
+                MinimumTo                 = '17/12/2026 11:00'
+                FallbackNotifiedImageHash = 'H2'
+            }
+            { Invoke-BridgeClosedNotification -Configuration $script:Config -CurrentState @($entrySuccessOcr) -ApiKey 'k' -PoUserKey 'u' -PoApiKey 'p' } | Should -Throw -ExpectedMessage '*Pushover 503*'
+            $entrySuccessOcr.PSObject.Properties['To'] | Should -BeNullOrEmpty
+            $entrySuccessOcr.MinimumTo | Should -BeExactly -ExpectedValue '17/12/2026 11:00'
+            $entrySuccessOcr.FallbackNotifiedImageHash | Should -BeExactly -ExpectedValue 'H2'
+
+            Mock -CommandName Invoke-BridgeOCRGoogleCloud -MockWith { throw 'OCR failed' }
+            $entryFailedOcr = [pscustomobject]@{
+                GefyraName   = 'Ισθμία'
+                GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+                ImageUrl     = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php?1'
+                ImageHash    = 'H3'
+            }
+            { Invoke-BridgeClosedNotification -Configuration $script:Config -CurrentState @($entryFailedOcr) -ApiKey 'k' -PoUserKey 'u' -PoApiKey 'p' } | Should -Throw -ExpectedMessage '*Pushover 503*'
+            $entryFailedOcr.ImageHash | Should -BeExactly -ExpectedValue 'H3'
+            $entryFailedOcr.PSObject.Properties['FallbackNotifiedImageHash'] | Should -BeNullOrEmpty
         }
 
         It -Name 'Γράφει warning όταν αποτυγχάνει η OCR' -Test {
@@ -570,6 +611,46 @@ Describe -Name 'Invoke-BridgeClosedNotification' -Fixture {
             $c4.Message | Should -Not -Match -RegularExpression 'Σημείωση:'
         }
 
+        It -Name 'Enforces ErrorAction Stop on OCR and Pushover dispatch under Continue ErrorActionPreference' -Test {
+            $prevEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                Mock -CommandName Invoke-BridgeOCRGoogleCloud -MockWith {
+                    Write-Error -Message 'ocr non-terminating' -ErrorAction ([string]$PesterBoundParameters['ErrorAction'])
+                    return [pscustomobject]@{ From = '10:00'; To = '11:00'; ClosedFor = '1h'; OpensIn = '30m'; Note1 = ''; Note2 = '' }
+                }
+                Mock -CommandName Send-BridgeNotification -MockWith {}
+                Mock -CommandName Write-BridgeLog -MockWith {}
+                Mock -CommandName Write-Warning -MockWith {}
+
+                $entry = [pscustomobject]@{
+                    GefyraName   = 'Ισθμία'
+                    GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+                    ImageUrl     = 'https://example.com/schedule.jpg'
+                    ImageHash    = 'H-EAP'
+                }
+                $ocrFailed = $false
+                $delivered = $false
+                $notif = @{ Configuration = $script:Config; PoUser = 'u'; PoApi = 'p'; Type = 'Closed' }
+                Invoke-BridgeScheduledClosureNotification -Entry $entry -EntryImageUrl $entry.ImageUrl -ApiKey 'k' -Notification $notif -OcrFailed ([ref]$ocrFailed) -Delivered ([ref]$delivered)
+                $ocrFailed | Should -BeTrue
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+        }
+
+        It -Name 'Enforces ErrorAction Stop on Send-BridgePushover inside Send-BridgeNotification under Continue preference' -Test {
+            $prevEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                Mock -CommandName Send-BridgePushover -MockWith { Write-Error -Message 'pushover non-terminating' -ErrorAction ([string]$PesterBoundParameters['ErrorAction']) }
+                {
+                    Send-BridgeNotification -Configuration $script:Config -Title 'T' -Message 'M' -Type 'Closed' -PoUser 'u' -PoApi 'p'
+                } | Should -Throw
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+        }
     }
 
 }

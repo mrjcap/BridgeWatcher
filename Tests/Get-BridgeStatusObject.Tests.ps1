@@ -392,6 +392,7 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
 
         It -Name 'Redacts rejected image URLs in exceptions (<Case>)' -ForEach @(
             @{ Case = 'resolved untrusted URL'; ImageSrc = 'https://user:pass@evil.example/img.php?secret=hidden#frag'; ExpectedDisplay = 'https://evil.example/img.php' }
+            @{ Case = 'https without slash and at-sign in query'; ImageSrc = 'https://evil.example?token=prefix@SECRET'; ExpectedDisplay = 'https://evil.example/' }
             @{ Case = 'non-hierarchical URI scheme with credentials'; ImageSrc = 'mailto:user:pass@evil.example?secret=hidden#frag'; ExpectedDisplay = 'mailto:evil.example' }
             @{ Case = 'non-hierarchical URI with at-sign in query'; ImageSrc = 'mailto:foo?token=a@SECRET#frag'; ExpectedDisplay = 'mailto:foo' }
             @{ Case = 'opaque scheme without host'; ImageSrc = 'custom:user:pass@evil.example/img.php?secret=hidden'; ExpectedDisplay = 'custom:<redacted>' }
@@ -435,6 +436,50 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             }
             { Get-BridgeImageBuffer -Url 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-posidonia.php?404' -TimeoutSec 5 } | Should -Throw -ExpectedMessage '*404*'
             $script:FatalAttempt | Should -Be -ExpectedValue 1
+        }
+
+        It -Name 'Retries empty 200 image responses and succeeds when a later attempt returns bytes' -Test {
+            $script:EmptyImgAttempt = 0
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Invoke-WebRequest -MockWith {
+                $script:EmptyImgAttempt++
+                if ($script:EmptyImgAttempt -eq 1) {
+                    return [pscustomobject]@{ Content = [byte[]]@() }
+                }
+                return [pscustomobject]@{ Content = 'PNGDATA' }
+            }
+
+            $bytes = Get-BridgeImageBuffer -Url 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-posidonia.php?empty-retry' -TimeoutSec 5
+            $bytes.Length | Should -Be -ExpectedValue 7
+            $script:EmptyImgAttempt | Should -Be -ExpectedValue 2
+
+            Mock -CommandName Invoke-WebRequest -MockWith { return [pscustomobject]@{ Content = [byte[]]@() } }
+            { Get-BridgeImageBuffer -Url 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-posidonia.php?always-empty' -TimeoutSec 5 } | Should -Throw -ExpectedMessage '*empty response body*'
+        }
+
+        It -Name 'Disposes RawContentStream and BaseResponse on non-IDisposable responses and percent-escapes bracketed query strings' -Test {
+            $imgStream = [System.IO.MemoryStream]::new([byte[]]@(1, 2, 3, 4))
+            $imgBase = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::OK)
+            $imgBase.Content = [System.Net.Http.ByteArrayContent]::new([byte[]]@(1, 2, 3, 4))
+            Mock -CommandName Invoke-WebRequest -MockWith {
+                return [pscustomobject]@{
+                    Content          = [byte[]]@(1, 2, 3, 4)
+                    RawContentStream = $imgStream
+                    BaseResponse     = $imgBase
+                }
+            }.GetNewClosure()
+
+            $downloaded = Get-BridgeImageBuffer -Url 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-posidonia.php?dispose' -TimeoutSec 5
+            $downloaded.Length | Should -Be -ExpectedValue 4
+            $imgStream.CanRead | Should -BeFalse
+            $imgBaseDisposed = $false
+            try { $null = $imgBase.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult() } catch [System.ObjectDisposedException] { $imgBaseDisposed = $true }
+            $imgBaseDisposed | Should -BeTrue
+
+            $bracketObj = Get-BridgeStatusObject -Configuration $script:Config -Location 'poseidonia' -Status 'Ανοιχτή' `
+                -Timestamp '2026-12-17T10:00:00+02:00' -ImageSrc 'image-bridge-open-no-schedule.php?a[0]=1'
+            $bracketObj.ImageUrl | Should -BeExactly -ExpectedValue 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?a%5B0%5D=1'
+            Test-BridgeHttpsUrl -Url $bracketObj.ImageUrl | Should -BeTrue
         }
     }
 }

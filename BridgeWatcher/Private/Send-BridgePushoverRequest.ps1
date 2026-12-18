@@ -1,4 +1,77 @@
-﻿<#
+﻿$script:PushoverFatalStatusCodes = @(300, 301, 302, 303, 307, 308, 400, 401, 403, 404, 405, 408, 413, 422, 429, 504)
+
+<#
+.SYNOPSIS
+Determines whether an HTTP exception represents an ambiguous client-side timeout or cancellation.
+
+.DESCRIPTION
+Walks Exception and its InnerException chain to detect TimeoutException, OperationCanceledException (including TaskCanceledException), or WebExceptionStatus.Timeout so non-idempotent Pushover POST requests fail fast instead of risking duplicate alerts.
+
+.PARAMETER Exception
+The exception thrown by Invoke-RestMethod.
+#>
+function Test-BridgeTimeoutException {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter()][AllowNull()][System.Exception]$Exception
+    )
+
+    $current = $Exception
+    $depth = 0
+    while ($null -ne $current -and $depth -lt 6) {
+        if ($current -is [System.TimeoutException] -or $current -is [System.OperationCanceledException] -or $current -is [System.Net.Http.HttpIOException]) {
+            return $true
+        }
+        if ($current -is [System.Net.Sockets.SocketException] -and $current.SocketErrorCode -eq [System.Net.Sockets.SocketError]::TimedOut) {
+            return $true
+        }
+        if ($current -is [System.Net.WebException] -and $current.Status -eq [System.Net.WebExceptionStatus]::Timeout) {
+            return $true
+        }
+        $current = $current.InnerException
+        $depth++
+    }
+    return $false
+}
+
+<#
+.SYNOPSIS
+Validates that a Pushover API HTTP 200 response confirms delivery with status == 1.
+
+.DESCRIPTION
+Inspects dictionary or PSObject responses under StrictMode Latest and throws InvalidOperationException when the response is null or lacks status equal to 1.
+
+.PARAMETER Response
+The deserialized object returned by Invoke-RestMethod from the Pushover API.
+#>
+function Assert-BridgePushoverAcceptedResponse {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter()][AllowNull()][object]$Response
+    )
+    if ($null -eq $Response) {
+        throw [System.InvalidOperationException]::new('Pushover API returned an empty response.')
+    }
+    $statusValue = $null
+    if ($Response -is [System.Collections.IDictionary]) {
+        if (([System.Collections.IDictionary]$Response).Contains('status')) {
+            $statusValue = ([System.Collections.IDictionary]$Response).get_Item('status')
+        }
+    } else {
+        $statusProp = $Response.PSObject.Properties['status']
+        if ($null -ne $statusProp) {
+            $statusValue = $statusProp.Value
+        }
+    }
+    $isAccepted = ($statusValue -is [int] -or $statusValue -is [long]) -and ($statusValue -eq 1)
+    if (-not $isAccepted) {
+        throw [System.InvalidOperationException]::new("Pushover API did not confirm delivery (status='$statusValue').")
+    }
+}
+
+<#
 .SYNOPSIS
 Αποστέλλει αίτημα ειδοποίησης στο API του Pushover.
 
@@ -59,10 +132,10 @@ function Send-BridgePushoverRequest {
                 $result = Invoke-RestMethod @invokeRestMethodSplat
                 break
             } catch {
-                $errInfo = Get-BridgeHttpExceptionInfo -Exception $_.Exception -FatalStatusCodes @(400, 401, 403, 404)
+                $errInfo = Get-BridgeHttpExceptionInfo -Exception $_.Exception -FatalStatusCodes $script:PushoverFatalStatusCodes
                 $response = $errInfo.Response
                 try {
-                    if ($errInfo.IsFatal -or $i -eq $maxRetries) { throw }
+                    if ($errInfo.IsFatal -or (Test-BridgeTimeoutException -Exception $_.Exception) -or $i -eq $maxRetries) { throw }
                     $baseSleep = [Math]::Pow(2, $i)
                     $jitter = Get-Random -Minimum 0 -Maximum 3
                     Start-Sleep -Seconds ($baseSleep + $jitter)
@@ -71,6 +144,7 @@ function Send-BridgePushoverRequest {
                 }
             }
         }
+        Assert-BridgePushoverAcceptedResponse -Response $result
     } catch {
         $writeBridgeLogSplat = @{
             Stage         = $errorStage

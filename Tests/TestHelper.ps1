@@ -591,6 +591,9 @@ function global:Start-BridgeLoopbackHttpServer {
                     }
                 }
 
+                if ($cassette.ContainsKey('DelayMs') -and [int]$cassette.DelayMs -gt 0) {
+                    Start-Sleep -Milliseconds ([int]$cassette.DelayMs)
+                }
                 $resp = $ctx.Response
                 $resp.StatusCode = [int]$cassette.StatusCode
                 if ($cassette.ContainsKey('ContentType') -and -not [string]::IsNullOrWhiteSpace([string]$cassette.ContentType)) {

@@ -162,7 +162,7 @@ Describe -Name 'Get-BridgeStatusFromHtml' -Fixture {
         It -Name 'Redacts credentials, whitespace userinfo, and query secrets in diagnostic logs (<Case>)' -ForEach @(
             @{ Case = 'scheme-relative credentials'; Src = '//reader:secret@www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?token=q1#frag'; ExpectedPattern = 'https://www\.topvision\.gr/dioriga/image-bridge-open-no-schedule\.php'; ForbiddenPattern = 'reader:secret|token=q1|#frag' }
             @{ Case = 'whitespace in malformed userinfo'; Src = '//user:secret word@evil.example/image-bridge-open-no-schedule.php?token=q2'; ExpectedPattern = 'https://evil\.example/image-bridge-open-no-schedule\.php'; ForbiddenPattern = 'user:secret|secret word|token=q2' }
-            @{ Case = 'at-sign inside query string'; Src = 'https://evil.example?token=prefix@SECRET-image-bridge-open-no-schedule.php'; ExpectedPattern = 'https://evil\.example/'; ForbiddenPattern = 'prefix@SECRET|SECRET-image-bridge' }
+            @{ Case = 'at-sign inside query string'; Src = 'https://evil.example/image-bridge-open-no-schedule.php?token=prefix@SECRET-query'; ExpectedPattern = 'https://evil\.example/image-bridge-open-no-schedule\.php'; ForbiddenPattern = 'prefix@SECRET|SECRET-query' }
         ) -Test {
             $loggedMessages = [System.Collections.Generic.List[string]]::new()
             Mock -CommandName Write-BridgeLog -MockWith {
@@ -216,6 +216,42 @@ Describe -Name 'Get-BridgeStatusFromHtml' -Fixture {
                 (Find-BridgeStatusPatternMatch -BridgeImages $images -StatusPatterns $patterns) | Should -BeNullOrEmpty
             } finally {
                 Set-StrictMode -Off
+            }
+        }
+
+        It -Name 'Rejects trailing-space PNG decoys and prevents query-string status poisoning' -Test {
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            $htmlPng = '<div class="panel panel-primary"><h4>Ποσειδωνία</h4><img src="image-bridge-open-no-schedule.php/decoy.png "><img src="info.php?1"></div><div class="panel panel-primary"><h4>Ισθμία</h4><img src="image-bridge-open-no-schedule.php?1"><img src="info.php?1"></div>'
+            $errs = @()
+            $resPng = @(Get-BridgeStatusFromHtml -Html $htmlPng -Timestamp '2026-12-17T10:00:00+02:00' -Configuration $script:Config -ErrorVariable errs -ErrorAction SilentlyContinue)
+            $resPng.Count | Should -Be -ExpectedValue 1
+            $resPng[0].GefyraName | Should -BeExactly -ExpectedValue $script:Config.BridgeNames.isthmia
+            ($errs.FullyQualifiedErrorId -join ',') | Should -Match -RegularExpression 'BridgeStatusPatternNotFound'
+
+            $htmlQueryPoison = '<div class="panel panel-primary"><h4>Ποσειδωνία</h4><img src="info.php?123&ref=/image-bridge-always-close.php"><img src="image-bridge-open-no-schedule.php?fallback=placeholder.png"></div><div class="panel panel-primary"><h4>Ισθμία</h4><img src="image-bridge-open-no-schedule.php?1"><img src="info.php?1"></div>'
+            $resPoison = @(Get-BridgeStatusFromHtml -Html $htmlQueryPoison -Timestamp '2026-12-17T10:00:00+02:00' -Configuration $script:Config -ErrorAction Stop)
+            $resPoison.Count | Should -Be -ExpectedValue 2
+            ($resPoison | Where-Object -Property GefyraName -EQ -Value $script:Config.BridgeNames.poseidonia).GefyraStatus | Should -BeExactly -ExpectedValue $script:Config.Statuses.Open
+        }
+
+        It -Name 'Formats Bridge.Status Timestamp consistently across el-GR, th-TH, ISO offsets, and fallback strings' -Test {
+            $origCulture = [System.Globalization.CultureInfo]::CurrentCulture
+            try {
+                [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('el-GR')
+                $day25 = [pscustomobject]@{ PSTypeName = 'Bridge.Status'; GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή'; Timestamp = [datetime]::new(2026, 1, 25, 14, 30, 0) }
+                $day05 = [pscustomobject]@{ PSTypeName = 'Bridge.Status'; GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή'; Timestamp = [datetime]::new(2026, 1, 5, 14, 30, 0) }
+                $isoOffset = [pscustomobject]@{ PSTypeName = 'Bridge.Status'; GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή'; Timestamp = '2026-01-25T14:30:00+02:00' }
+                $badTs = [pscustomobject]@{ PSTypeName = 'Bridge.Status'; GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή'; Timestamp = 'not-a-timestamp' }
+
+                ($day25 | Format-Table | Out-String) | Should -Match -RegularExpression '2026-01-25 14:30'
+                ($day05 | Format-Table | Out-String) | Should -Match -RegularExpression '2026-01-05 14:30'
+                ($isoOffset | Format-Table | Out-String) | Should -Match -RegularExpression '2026-01-25 14:30'
+                ($badTs | Format-Table | Out-String) | Should -Match -RegularExpression 'not-a-timestamp'
+
+                [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('th-TH')
+                ($day25 | Format-Table | Out-String) | Should -Match -RegularExpression '2026-01-25 14:30'
+            } finally {
+                [System.Threading.Thread]::CurrentThread.CurrentCulture = $origCulture
             }
         }
 

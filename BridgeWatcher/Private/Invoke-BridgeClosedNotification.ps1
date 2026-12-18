@@ -18,7 +18,9 @@ function Set-BridgeEntryProperty {
         [object]$Value
     )
     if ($Entry -is [System.Collections.IDictionary]) {
-        $Entry[$PropertyName] = $Value
+        ([System.Collections.IDictionary]$Entry).set_Item($PropertyName, $Value)
+    } elseif ($Entry -is [System.Collections.Generic.IDictionary[string, object]]) {
+        ([System.Collections.Generic.IDictionary[string, object]]$Entry).set_Item($PropertyName, $Value)
     } else {
         $Entry.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new($PropertyName, $Value))
     }
@@ -31,7 +33,7 @@ $script:BridgeOcrMetadataProps = @('ScheduleState', 'From', 'To', 'ClosedFor', '
 Extracts the standard OCR schedule properties from a dictionary or PSObject into a hashtable.
 
 .DESCRIPTION
-Reads all seven schedule metadata keys in a single pass without StrictMode errors or repeated per-property helper calls.
+Reads all seven schedule metadata keys in a single pass across IDictionary, generic IDictionary[string, object], and PSObject inputs without StrictMode errors.
 
 .PARAMETER InputObject
 The OCR result dictionary or PSObject to inspect.
@@ -50,9 +52,9 @@ function Get-BridgeOcrFieldMap {
         Note1         = $null
         Note2         = $null
     }
-    if ($InputObject -is [System.Collections.IDictionary]) {
+    if ($InputObject -is [System.Collections.IDictionary] -or $InputObject -is [System.Collections.Generic.IDictionary[string, object]]) {
         foreach ($k in $script:BridgeOcrMetadataProps) {
-            $map[$k] = $InputObject[$k]
+            $map[$k] = Get-BridgeOptionalProperty -InputObject $InputObject -PropertyName $k
         }
         return $map
     }
@@ -68,7 +70,7 @@ function Get-BridgeOcrFieldMap {
 .SYNOPSIS
 Copies schedule fields from the OCR result into the bridge state.
 .DESCRIPTION
-Updates either a dictionary or a status object in memory.
+Updates a dictionary, generic dictionary, or status object in memory.
 .PARAMETER Entry
 The bridge state to update.
 .PARAMETER OcrResult
@@ -82,13 +84,8 @@ function Set-BridgeEntryOcrMetadata {
         [Parameter(Mandatory)][ValidateNotNull()][object]$OcrResult
     )
     $fields = Get-BridgeOcrFieldMap -InputObject $OcrResult
-    $entryIsDict = $Entry -is [System.Collections.IDictionary]
     foreach ($prop in $script:BridgeOcrMetadataProps) {
-        if ($entryIsDict) {
-            $Entry[$prop] = $fields[$prop]
-        } else {
-            $Entry.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new($prop, $fields[$prop]))
-        }
+        Set-BridgeEntryProperty -Entry $Entry -PropertyName $prop -Value $fields[$prop]
     }
     $entryHash = Get-BridgeOptionalProperty -InputObject $Entry -PropertyName 'ImageHash'
     $ocrHash = Get-BridgeOptionalProperty -InputObject $OcrResult -PropertyName 'ImageHash'
@@ -147,6 +144,83 @@ function Get-BridgeScheduledNotificationContent {
 
 <#
 .SYNOPSIS
+Delivers a fallback scheduled-closure notification after OCR fails without mutating Entry before delivery succeeds.
+
+.DESCRIPTION
+Logs and warns about the OCR failure, suppresses duplicate fallback notifications for the same image hash, and updates Entry.ImageHash and FallbackNotifiedImageHash only after delivery succeeds or is suppressed.
+
+.PARAMETER Entry
+The bridge state entry being notified.
+
+.PARAMETER EntryImageUrl
+The schedule image URL that failed OCR.
+
+.PARAMETER Notification
+Delivery parameters shared by scheduled and fallback notifications.
+
+.PARAMETER OcrError
+The error record captured from the failed OCR attempt.
+
+.PARAMETER OcrDownloadedHash
+Optional image hash downloaded during the failed OCR attempt.
+
+.PARAMETER NotifiedHash
+Previously recorded FallbackNotifiedImageHash on Entry, if any.
+
+.PARAMETER Delivered
+Optional ref boolean set to true when a fallback Pushover notification is actually dispatched.
+#>
+function Invoke-BridgeScheduledFallbackNotification {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][object]$Entry,
+        [Parameter()][AllowNull()][string]$EntryImageUrl,
+        [Parameter(Mandatory)][hashtable]$Notification,
+        [Parameter(Mandatory)][object]$OcrError,
+        [Parameter()][AllowNull()][string]$OcrDownloadedHash,
+        [Parameter()][AllowNull()][string]$NotifiedHash,
+        [Parameter()][ref]$Delivered
+    )
+    $entryHash = Get-BridgeOptionalProperty -InputObject $Entry -PropertyName 'ImageHash'
+    $failedHash = if ($entryHash) { $entryHash } else { $OcrDownloadedHash }
+    $writeBridgeLogSplat = @{
+        Stage         = 'Σφάλμα'
+        Message       = "❌ Απέτυχε η OCR για $($EntryImageUrl): $($OcrError.Exception.Message)"
+        Level         = 'Warning'
+        WarningPrefix = 'OCR failure log write failed'
+    }
+    Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Notification.Configuration
+    Write-Warning -Message "OCR failed for $($EntryImageUrl): $($OcrError.Exception.Message)" -WarningAction Continue
+    if ($failedHash -and $failedHash -eq $NotifiedHash) {
+        if ($entryHash) {
+            Set-BridgeEntryProperty -Entry $Entry -PropertyName 'ImageHash' -Value $null
+        }
+        return
+    }
+    $fallbackMessage = if ($failedHash) {
+        "Δεν κατέστη δυνατή η αυτόματη ανάγνωση του προγράμματος κλεισίματος. Δείτε την εικόνα εδώ: $EntryImageUrl"
+    } else {
+        "Η εικόνα του προγράμματος κλεισίματος δεν ήταν προσωρινά διαθέσιμη για λήψη. Θα γίνει νέα προσπάθεια αυτόματης ανάγνωσης: $EntryImageUrl"
+    }
+    $fallback = @{
+        Title   = "🚧 Η γέφυρα $($Entry.GefyraName) έκλεισε με πρόγραμμα"
+        Message = $fallbackMessage
+    }
+    Send-BridgeNotification @Notification @fallback
+    if ($PSBoundParameters.ContainsKey('Delivered')) {
+        $Delivered.Value = $true
+    }
+    if ($entryHash) {
+        Set-BridgeEntryProperty -Entry $Entry -PropertyName 'ImageHash' -Value $null
+    }
+    if ($failedHash) {
+        Set-BridgeEntryProperty -Entry $Entry -PropertyName 'FallbackNotifiedImageHash' -Value $failedHash
+    }
+}
+
+<#
+.SYNOPSIS
 Reads a closure schedule and delivers its notification.
 .DESCRIPTION
 Retries failed OCR on the next poll. Records a fallback only after successful delivery.
@@ -160,6 +234,8 @@ The credential for the OCR request.
 Delivery parameters shared by scheduled and fallback notifications.
 .PARAMETER OcrFailed
 Batch failure flag used to warn once after processing all entries.
+.PARAMETER Delivered
+Optional ref boolean set to true when a scheduled or fallback Pushover notification is dispatched.
 #>
 function Invoke-BridgeScheduledClosureNotification {
     [CmdletBinding()]
@@ -168,7 +244,8 @@ function Invoke-BridgeScheduledClosureNotification {
         [AllowNull()][string]$EntryImageUrl,
         [Parameter(Mandatory)][string]$ApiKey,
         [Parameter(Mandatory)][hashtable]$Notification,
-        [Parameter(Mandatory)][ref]$OcrFailed
+        [Parameter(Mandatory)][ref]$OcrFailed,
+        [Parameter()][ref]$Delivered
     )
 
     $ocrDownloadedHash = $null
@@ -191,9 +268,12 @@ function Invoke-BridgeScheduledClosureNotification {
         $ocrError = $_
     }
     if ($null -eq $ocrError) {
-        Set-BridgeEntryOcrMetadata -Entry $entry -OcrResult $ocrResult
         $content = Get-BridgeScheduledNotificationContent -Entry $entry -OcrResult $ocrResult
         Send-BridgeNotification @Notification @content
+        if ($PSBoundParameters.ContainsKey('Delivered')) {
+            $Delivered.Value = $true
+        }
+        Set-BridgeEntryOcrMetadata -Entry $entry -OcrResult $ocrResult
         if ($notifiedHash) { Set-BridgeEntryProperty -Entry $entry -PropertyName 'FallbackNotifiedImageHash' -Value $null }
         if (Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'MinimumTo') {
             Set-BridgeEntryProperty -Entry $entry -PropertyName 'MinimumTo' -Value $null
@@ -201,35 +281,18 @@ function Invoke-BridgeScheduledClosureNotification {
         return
     }
     $OcrFailed.Value = $true
-    $entryHash = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'ImageHash'
-    if ($entryHash) {
-        $entry.ImageHash = $null
+    $fallbackSplat = @{
+        Entry             = $entry
+        EntryImageUrl     = $entryImageUrl
+        Notification      = $Notification
+        OcrError          = $ocrError
+        OcrDownloadedHash = $ocrDownloadedHash
+        NotifiedHash      = $notifiedHash
     }
-    $failedHash = if ($entryHash) { $entryHash } else { $ocrDownloadedHash }
-    $writeBridgeLogSplat = @{
-        Stage         = 'Σφάλμα'
-        Message       = "❌ Απέτυχε η OCR για $($entryImageUrl): $($ocrError.Exception.Message)"
-        Level         = 'Warning'
-        WarningPrefix = 'OCR failure log write failed'
+    if ($PSBoundParameters.ContainsKey('Delivered')) {
+        $fallbackSplat.Delivered = $Delivered
     }
-    Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Notification.Configuration
-    Write-Warning -Message "OCR failed for $($entryImageUrl): $($ocrError.Exception.Message)"
-    if ($failedHash -and $failedHash -eq $notifiedHash) {
-        return
-    }
-    $fallbackMessage = if ($failedHash) {
-        "Δεν κατέστη δυνατή η αυτόματη ανάγνωση του προγράμματος κλεισίματος. Δείτε την εικόνα εδώ: $entryImageUrl"
-    } else {
-        "Η εικόνα του προγράμματος κλεισίματος δεν ήταν προσωρινά διαθέσιμη για λήψη. Θα γίνει νέα προσπάθεια αυτόματης ανάγνωσης: $entryImageUrl"
-    }
-    $fallback = @{
-        Title   = "🚧 Η γέφυρα $($entry.GefyraName) έκλεισε με πρόγραμμα"
-        Message = $fallbackMessage
-    }
-    Send-BridgeNotification @Notification @fallback
-    if ($failedHash) {
-        Set-BridgeEntryProperty -Entry $entry -PropertyName 'FallbackNotifiedImageHash' -Value $failedHash
-    }
+    Invoke-BridgeScheduledFallbackNotification @fallbackSplat
 }
 
 <#
@@ -257,6 +320,9 @@ function Invoke-BridgeScheduledClosureNotification {
 
 .PARAMETER NotificationProvider
 Προαιρετικό script block που λειτουργεί ως εναλλακτικός πάροχος ειδοποιήσεων.
+
+.PARAMETER NotificationSuppressed
+Προαιρετική αναφορά που τίθεται σε true όταν όλες οι ειδοποιήσεις καταστάλθηκαν (π.χ. διπλότυπο OCR fallback) χωρίς αποστολή Pushover.
 
 .OUTPUTS
 Κανένα (void).
@@ -289,11 +355,15 @@ function Invoke-BridgeClosedNotification {
 
         [Parameter(Mandatory)]
         [ValidateNotNull()]
-        [PSCustomObject]$Configuration
+        [PSCustomObject]$Configuration,
+
+        [Parameter()]
+        [ref]$NotificationSuppressed
     )
 
     begin {
         $ocrFailed = $false
+        $sentCount = 0
 
         $notification = @{
             Type = 'Closed'; Configuration = $Configuration; Provider = $NotificationProvider
@@ -328,6 +398,7 @@ function Invoke-BridgeClosedNotification {
                     $title   = "🚧 Η γέφυρα $($entry.GefyraName) είναι $statusText"
                     $message = "Η γέφυρα $($entry.GefyraName) είναι $statusText. Επιλέξτε άλλη διαδρομή."
                     Send-BridgeNotification @notification -Title $title -Message $message
+                    $sentCount++
                 }
                 ($Configuration.Statuses.ClosedWithSchedule) {
                     $logDetails = @"
@@ -342,7 +413,11 @@ function Invoke-BridgeClosedNotification {
                         Level   = 'Debug'
                     }
                     Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Scheduled closure log write failed'
-                    Invoke-BridgeScheduledClosureNotification -Entry $entry -EntryImageUrl $entryImageUrl -ApiKey $ApiKey -Notification $notification -OcrFailed ([ref]$ocrFailed)
+                    $scheduledDelivered = $false
+                    Invoke-BridgeScheduledClosureNotification -Entry $entry -EntryImageUrl $entryImageUrl -ApiKey $ApiKey -Notification $notification -OcrFailed ([ref]$ocrFailed) -Delivered ([ref]$scheduledDelivered)
+                    if ($scheduledDelivered) {
+                        $sentCount++
+                    }
                 }
                 default {
                     $writeBridgeLogSplat = @{
@@ -357,8 +432,11 @@ function Invoke-BridgeClosedNotification {
     }
 
     end {
+        if ($PSBoundParameters.ContainsKey('NotificationSuppressed')) {
+            $NotificationSuppressed.Value = ($sentCount -eq 0)
+        }
         if ($ocrFailed) {
-            Write-Warning -Message 'One or more bridge notifications failed during OCR.'
+            Write-Warning -Message 'One or more bridge notifications failed during OCR.' -WarningAction Continue
         }
     }
 }

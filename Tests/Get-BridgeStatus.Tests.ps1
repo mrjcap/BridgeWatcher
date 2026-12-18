@@ -97,6 +97,8 @@ Describe -Name 'Test Get-BridgeStatus function' -Fixture {
         }
 
         It -Name 'Fails fast without retrying on fatal HTTP <StatusCode> and disposes the error response' -ForEach @(
+            @{ StatusCode = [System.Net.HttpStatusCode]::MovedPermanently; Message = '301 Moved Permanently' }
+            @{ StatusCode = [System.Net.HttpStatusCode]::Found; Message = '302 Found' }
             @{ StatusCode = [System.Net.HttpStatusCode]::BadRequest; Message = '400 Bad Request' }
             @{ StatusCode = [System.Net.HttpStatusCode]::Forbidden; Message = '403 Forbidden' }
             @{ StatusCode = [System.Net.HttpStatusCode]::NotFound; Message = '404 Not Found' }
@@ -139,6 +141,56 @@ Describe -Name 'Test Get-BridgeStatus function' -Fixture {
 
             { Get-BridgeStatus -Configuration $script:Config } | Should -Throw -ErrorId "*$ExpectedErrorId*"
             Should -Invoke -CommandName Write-Warning -Times 1 -Scope It -ParameterFilter { $Message -like '*Log disk full*' }
+        }
+
+        It -Name 'Fails fast without retrying on .NET HttpRequestException.StatusCode when Response is absent' -Test {
+            Mock -CommandName Invoke-WebRequest -MockWith {
+                throw [System.Net.Http.HttpRequestException]::new('Proxy 403', $null, [System.Net.HttpStatusCode]::Forbidden)
+            }
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Write-BridgeLog -MockWith {}
+
+            { Get-BridgeStatus -Configuration $script:Config } | Should -Throw -ErrorId '*HTTP_ERROR*'
+            Should -Invoke -CommandName Invoke-WebRequest -Times 1 -Exactly -Scope It
+            Should -Invoke -CommandName Start-Sleep -Times 0 -Exactly -Scope It
+        }
+
+        It -Name 'Decodes byte array HTML responses as UTF-8 when Content-Type is missing or octet-stream' -Test {
+            $htmlBytes = [System.Text.Encoding]::UTF8.GetBytes('<div class="panel panel-primary"><h4>Ποσειδωνία</h4></div>')
+            $script:CapturedHtml = $null
+            Mock -CommandName Invoke-WebRequest -MockWith { return [pscustomobject]@{ Content = $htmlBytes } }
+            Mock -CommandName Get-BridgeStatusFromHtml -MockWith {
+                param($Html)
+                $script:CapturedHtml = $Html
+                return @([pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Ανοιχτή' })
+            }
+
+            $result = Get-BridgeStatus -Configuration $script:Config
+            $result.Count | Should -Be -ExpectedValue 1
+            $script:CapturedHtml | Should -BeLike -ExpectedValue '*Ποσειδωνία*'
+            $script:CapturedHtml | Should -Not -Match -RegularExpression '^60 100 105'
+        }
+
+        It -Name 'Disposes RawContentStream and BaseResponse on PowerShell 7 WebResponse objects in Get-BridgeStatus' -Test {
+            $rawStream = [System.IO.MemoryStream]::new([System.Text.Encoding]::UTF8.GetBytes('<html></html>'))
+            $baseMsg = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::OK)
+            $baseMsg.Content = [System.Net.Http.StringContent]::new('ok')
+            Mock -CommandName Invoke-WebRequest -MockWith {
+                return [pscustomobject]@{
+                    Content          = '<html></html>'
+                    RawContentStream = $rawStream
+                    BaseResponse     = $baseMsg
+                }
+            }.GetNewClosure()
+            Mock -CommandName Get-BridgeStatusFromHtml -MockWith {
+                return @([pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = 'Ανοιχτή' })
+            }
+
+            $null = Get-BridgeStatus -Configuration $script:Config
+            $rawStream.CanRead | Should -BeFalse
+            $baseDisposed = $false
+            try { $null = $baseMsg.Content.ReadAsStringAsync().GetAwaiter().GetResult() } catch [System.ObjectDisposedException] { $baseDisposed = $true }
+            $baseDisposed | Should -BeTrue
         }
     }
 
@@ -279,7 +331,6 @@ Describe -Name 'Get-BridgeStatus Configuration Fallbacks' -Fixture {
         Should -Invoke -CommandName Invoke-WebRequest -Times 1 -Exactly
         Should -Invoke -CommandName Get-BridgeStatusFromHtml -Times 1 -Exactly
     }
-
     It -Name 'Adds jitter to baseSleep during transient web retries and rejects null HTML parse results under StrictMode' -Test {
         $script:StatusSleeps = [System.Collections.Generic.List[int]]::new()
         $script:WebAttempts = 0
@@ -305,5 +356,25 @@ Describe -Name 'Get-BridgeStatus Configuration Fallbacks' -Fixture {
         $script:StatusSleeps.Count | Should -Be -ExpectedValue 2
         $script:StatusSleeps[0] | Should -Be -ExpectedValue 4
         $script:StatusSleeps[1] | Should -Be -ExpectedValue 6
+    }
+
+    It -Name 'Enforces ErrorAction Stop on Invoke-WebRequest under Continue preference' -Test {
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            Mock -CommandName Get-BridgeStatusFromHtml -MockWith {
+                return @([pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = 'Ανοιχτή' })
+            }
+            Mock -CommandName Invoke-WebRequest -MockWith {
+                Write-Error -Message 'web non-terminating' -ErrorAction ([string]$PesterBoundParameters['ErrorAction'])
+                return [pscustomobject]@{ Content = '<html>ok</html>' }
+            }
+            $config = New-BridgeConfiguration
+            { Get-BridgeStatus -Configuration $config } | Should -Throw
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
     }
 }

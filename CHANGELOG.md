@@ -11,7 +11,30 @@
 
 ### 🐛 Διορθώσεις
 
+- Σκλήρυνση ανάλυσης HTML5 και URL (`Get-BridgeImage`, `Get-BridgeStatusFromHtml`, `Get-BridgeStatusObject`,
+  `Get-BridgeStatus`) με ατομικές κανονικές εκφράσεις ανθεκτικές σε ReDoS, σάρωση ετικετών που σέβεται quotes,
+  αφαίρεση `<template>`/`<noscript>`, αποκωδικοποίηση οντοτήτων HTML, έλεγχο BOM/charset, απόρριψη μεταμφιεσμένων
+  αποκρίσεων HTML/SVG ως εικόνων και φιλτράρισμα μοτίβων αυστηρά στο path του URI πριν από `?`/`#`.
+- Διόρθωση χρονικής αριθμητικής OCR, θερινής/χειμερινής ώρας (DST) και μορφοποίησης (`ConvertTo-BridgeTimeRange`,
+  `ConvertFrom-BridgeOCRResult`, `Invoke-BridgeStatusComparison`, `BridgeStatus.format.ps1xml`) με pass-aware επίλυση
+  διπλής ώρας φθινοπώρου, δυναμικό υπολογισμό κενού άνοιξης, υποστήριξη `24:00`, ελληνικών άρθρων/συνδέσμων,
+  `fullTextAnnotation` και `InvariantCulture` ISO-8601 μορφοποίησης.
+- Διόρθωση ανάκτησης checkpoint, κλειδωμάτων και καταγραφής (`Update-BridgeStatus`, `Export-BridgeStatusJson`,
+  `Write-BridgeLog`, `Get-BridgePreviousStatus`) με ατομική `File.Move`, διπλή υποδοχή ημερολογίου (`.pending.json`
+  και `.next`) με μονοτονικό `Sequence` και προστασία `KeepIntact`, έλεγχο ζωντανού inode σε POSIX μέσω libc,
+  απόρριψη φακέλων με τελική κάθετο και ασφαλή εκκαθάριση/καταγραφή υπό `$WarningPreference = 'Stop'`.
+- Ενίσχυση πελατών HTTP, σύγκρισης κατάστασης, ειδοποιήσεων και παρακολούθησης (`Get-BridgeStatus`,
+  `Invoke-BridgeOCRRequest`, `Send-BridgePushoverRequest`, `Invoke-BridgeClosedNotification`,
+  `Resolve-BridgeStateForChange`, `Get-BridgeStatusMonitor`, `New-BridgeConfiguration`) με fail-fast σε 3xx/429 και
+  timeouts, έλεγχο `status == 1` στο Pushover, μεταβολή εγγραφών μόνο μετά από επιτυχή αποστολή, ντετερμινιστική
+  αποδιπλοποίηση και αναβολή μη χαρτογραφημένων καταστάσεων, επαναφορά προτιμήσεων καλούντος και lazy προεπιλεγμένο
+  φάκελο καταγραφής.
+
 ### 🔒 Ασφάλεια
+
+- Αυστηρότερη επικύρωση ρυθμίσεων και εξαγωγών module (`New-BridgeConfiguration`, `BridgeWatcher.psm1`) με απόρριψη
+  `@` στο authority του URL, φιλτράρισμα σχολίων JSONC πριν τον έλεγχο ριζικού πίνακα, ρητό `Export-ModuleMember` για
+  τις 7 δημόσιες συναρτήσεις και έλεγχο ιδιωτικής ιδιοκτησίας πριν από κάθε διαγραφή ημερολογίου.
 
 ### 🔄 Αλλαγές
 

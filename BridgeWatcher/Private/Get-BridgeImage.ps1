@@ -1,37 +1,87 @@
-﻿$script:HtmlStrippableMarkerPattern = '(?i)<!--|<(?:script|style|textarea|title)'
-$script:HtmlQuotedLtPattern = '(?is)<(?:[a-z/]|!(?!--))(?>[^''">]+|"[^"<]*"|''[^''<]*'')*(?:"[^"]*<[^"]*"|''[^'']*<[^'']*'')'
-$script:HtmlSimpleStripPattern = '(?is)<(?<raw>script|style|textarea|title)(?=[\s/>])(?>"[^"]*"|''[^'']*''|[^''">])*>(?:(?!</\k<raw>\s*>).)*?(?:</\k<raw>\s*>|$)|<!--(?:.*?-->|.*$)'
+﻿$script:HtmlRegexTimeout = [timespan]::FromSeconds(2)
+$script:HtmlTagBodyAtom = '(?>(?:\s+|[^\s/>"''=<]+(?:\s*=\s*(?:"[^"]*"|''[^'']*''|[^\s"''<>`=][^\s<>`]*))?|"[^"]*"|''[^'']*''|[/=])+)?'
+$script:HtmlStrippableMarkerPattern = '(?i)<!--|<(?:script|style|textarea|title|template|noscript)'
 $script:HtmlFullStripRegex = [regex]::new(
-    '(?is)(?<strip><(?<raw>script|style|textarea|title)(?=[\s/>])(?>"[^"]*"|''[^'']*''|[^''">])*>(?:(?!</\k<raw>\s*>).)*?(?:</\k<raw>\s*>|$)|<!--(?:.*?-->|.*$))|<(?:[a-z/]|!(?!--))(?>"[^"]*"|''[^'']*''|[^''">])*>',
-    [System.Text.RegularExpressions.RegexOptions]::Compiled
+    "(?is)(?<comment><!--(?:>|->|.*?--!?>|.*`$))|(?<rawblock><(?<raw>script|style|textarea|title|noscript)(?=[\s/>])$($script:HtmlTagBodyAtom)>(?:(?!</\k<raw>(?:[\s/][^>]*)?>).)*?(?:</\k<raw>(?:[\s/][^>]*)?>|`$))|<(?:[a-z/]|!(?!--))[^\s/>""'=<]*$($script:HtmlTagBodyAtom)>",
+    [System.Text.RegularExpressions.RegexOptions]::Compiled,
+    $script:HtmlRegexTimeout
+)
+$script:TemplateTagRegex = [regex]::new(
+    "(?is)(?<tmpl><(?<close>/?)template(?=[\s/>])$($script:HtmlTagBodyAtom)>)|<(?:[a-z/]|!(?!--))[^\s/>""'=<]*$($script:HtmlTagBodyAtom)>",
+    [System.Text.RegularExpressions.RegexOptions]::Compiled,
+    $script:HtmlRegexTimeout
 )
 $script:HtmlStripEvaluator = [System.Text.RegularExpressions.MatchEvaluator]{
     param($match)
-    if ($match.Groups['strip'].Success) {
+    if ($match.Groups['comment'].Success) {
+        return ''
+    }
+    if ($match.Groups['rawblock'].Success) {
         return ' '
     }
     return $match.Value
 }
-$script:PanelPrimarySplitPattern = '(?is)<div(?=\s)(?>"[^"]*"|''[^'']*''|\s+|[^''">\s]+)*?(?<=[\s"''])class\s*=\s*(?:"[^"]*\bpanel-primary\b[^"]*"|''[^'']*\bpanel-primary\b[^'']*'')(?>"[^"]*"|''[^'']*''|[^''">]+)*>'
-$script:TrailingDivRegex = [regex]::new('(?i)class=["''][^"'']*(?:\bpanel-(?!heading\b|body\b|title\b)[a-z0-9_-]+|\bfooter\b)[^"'']*["'']', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:PanelBodyRegex = [regex]::new('(?i)class=["''][^"'']*panel-body[^"'']*["'']', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:HeadingOnlyRegex = [regex]::new('(?is)^\s*<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?</h\1\s*>\s*$', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:NextPanelBodyRegex = [regex]::new('(?is)^\s*<div(?=\s)(?>"[^"]*"|''[^'']*''|\s+|[^''">\s]+)*?(?<=[\s"''])class\s*=\s*(?:"[^"]*\bpanel-body\b[^"]*"|''[^'']*\bpanel-body\b[^'']*'')', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:DivTagRegex = [regex]::new('(?is)(?<divtag><(?<close>/?)div(?=[\s/>])(?>"[^"]*"|''[^'']*''|[^''">]+)*>)|<[a-z/!][^\s/>]*(?>"[^"]*"|''[^'']*''|[^''">]+)*>', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:FallbackLandmarkRegex = [regex]::new('(?i)<(?:footer|nav|aside|section)\b', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:AnyHeadingTagPattern = '(?i)<h[1-6]\b'
-$script:ImgTagRegex = [regex]::new('(?is)<img\b(?=\s)(?<attrs>(?>"[^"]*"|''[^'']*''|[^''">])*)>', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:AttrRegex = [regex]::new('(?is)(?:(?<=\s)|(?<=["'']))(?<name>[^\s"''=<>`/]+)(?:\s*=\s*(?:"(?<val>[^"]*)"|''(?<val>[^'']*)''|(?<val>[^\s"''=<>`]+)))?', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:PngExtPattern = '(?i)\.png([?#].*)?$'
+$script:PanelPrimaryScanRegex = [regex]::new(
+    "(?is)(?<divopen><div(?=[\s/>])(?<attrs>$($script:HtmlTagBodyAtom))>)|<(?:[a-z/]|!(?!--))[^\s/>""'=<]*$($script:HtmlTagBodyAtom)>",
+    [System.Text.RegularExpressions.RegexOptions]::Compiled,
+    $script:HtmlRegexTimeout
+)
+$script:TrailingClassTokenPattern = '(?i)^(?:panel-(?:default|info|success|warning|danger|footer|primary)|footer)$'
+$script:PanelBodyClassTokenPattern = '(?i)^panel-body$'
+$script:PanelPrimaryClassTokenPattern = '(?i)^panel-primary$'
+$script:ClassSplitChars = [char[]]@(' ', "`t", "`r", "`n", "`f")
+$script:HeadingOnlyRegex = [regex]::new(
+    "(?is)^\s*<h([1-6])(?=[\s/>])$($script:HtmlTagBodyAtom)>(?:(?!</?h[1-6]\b).)*?</h\1\s*>\s*`$",
+    [System.Text.RegularExpressions.RegexOptions]::Compiled,
+    $script:HtmlRegexTimeout
+)
+$script:NextDivStartRegex = [regex]::new(
+    "(?is)^\s*<div(?=[\s/>])(?<attrs>$($script:HtmlTagBodyAtom))>",
+    [System.Text.RegularExpressions.RegexOptions]::Compiled,
+    $script:HtmlRegexTimeout
+)
+$script:DivTagRegex = [regex]::new(
+    "(?is)(?<divtag><(?<close>/?)div(?=[\s/>])(?<attrs>$($script:HtmlTagBodyAtom))>)|<(?:[a-z/]|!(?!--))[^\s/>""'=<]*$($script:HtmlTagBodyAtom)>",
+    [System.Text.RegularExpressions.RegexOptions]::Compiled,
+    $script:HtmlRegexTimeout
+)
+$script:FallbackLandmarkRegex = [regex]::new(
+    "(?is)(?<landmark><(?:footer|nav|aside|section)(?=[\s/>])$($script:HtmlTagBodyAtom)>)|<(?:[a-z/]|!(?!--))[^\s/>""'=<]*$($script:HtmlTagBodyAtom)>",
+    [System.Text.RegularExpressions.RegexOptions]::Compiled,
+    $script:HtmlRegexTimeout
+)
+$script:ImgTagRegex = [regex]::new(
+    "(?is)(?<imgtag><img(?=[\s/>])(?<attrs>$($script:HtmlTagBodyAtom))>)|<(?:[a-z/]|!(?!--))[^\s/>""'=<]*$($script:HtmlTagBodyAtom)>",
+    [System.Text.RegularExpressions.RegexOptions]::Compiled,
+    $script:HtmlRegexTimeout
+)
+$script:AttrRegex = [regex]::new(
+    '(?is)(?:^|(?<=[\s"''/]))(?<name>[^\s"''=<>`/]+)(?:\s*=\s*(?:"(?<val>[^"]*)"|''(?<val>[^'']*)''|(?<val>[^\s"''<>`=](?:[^\s<>`/]|/(?!\s*$))*)))?',
+    [System.Text.RegularExpressions.RegexOptions]::Compiled,
+    $script:HtmlRegexTimeout
+)
+$script:PngExtPattern = '(?i)\.png$'
 $script:BridgeSrcPattern = '(?i)image-bridge|info\.php'
+$script:BridgeStatusImagePattern = '(?i)(?:^|/)image-bridge-(?:close-for-maintenance|open-with-schedule-(?:posidonia|isthmia)|always-close|open-no-schedule)\.php$'
+$script:HeadingTagScanRegex = [regex]::new(
+    "(?is)(?<htag><(?<close>/?)h(?<lvl>[1-6])(?=[\s/>])$($script:HtmlTagBodyAtom)>)|<(?:[a-z/]|!(?!--))[^\s/>""'=<]*$($script:HtmlTagBodyAtom)>",
+    [System.Text.RegularExpressions.RegexOptions]::Compiled,
+    $script:HtmlRegexTimeout
+)
+$script:HtmlTagStripRegex = [regex]::new(
+    "<(?:[a-z/]|!(?!--))[^\s/>""'=<]*$($script:HtmlTagBodyAtom)>",
+    [System.Text.RegularExpressions.RegexOptions]::Compiled,
+    $script:HtmlRegexTimeout
+)
+$script:UriPathSplitChars = [char[]]@('?', '#')
 $script:LocationPatternMap = @{
     'poseidonia' = @{
         Heading = '(?is)<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?Ποσειδων[ιίΙΊ]α(?:(?!</?h[1-6]\b).)*?</h\1\s*>'
         Name    = '(?i)Ποσειδων[ιίΙΊ]α'
     }
     'isthmia'    = @{
-        Heading = '(?is)<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?Ισθμ[ιίΙΊ]α(?:(?!</?h[1-6]\b).)*?</h\1\s*>'
-        Name    = '(?i)Ισθμ[ιίΙΊ]α'
+        Heading = '(?is)<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?[ΙΊιί]σθμ[ιίΙΊ]α(?:(?!</?h[1-6]\b).)*?</h\1\s*>'
+        Name    = '(?i)[ΙΊιί]σθμ[ιίΙΊ]α'
     }
 }
 $script:LastParsedHtml = $null
@@ -39,10 +89,57 @@ $script:LastParsedPanelBlocks = $null
 
 <#
 .SYNOPSIS
+Removes balanced nested HTML5 template blocks from HTML markup.
+
+.DESCRIPTION
+Tracks nesting depth across opening and closing template tags while ignoring template-like strings inside quoted attributes of other elements so nested template decoys never leak into live panel extraction.
+
+.PARAMETER HtmlContent
+The HTML string after comment and raw-text stripping.
+#>
+function Get-BridgeHtmlWithoutTemplate {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyString()][string]$HtmlContent
+    )
+
+    if ($HtmlContent -notmatch '(?i)<template(?=[\s/>])') {
+        return $HtmlContent
+    }
+    $sb = [System.Text.StringBuilder]::new($HtmlContent.Length)
+    $depth = 0
+    $cursor = 0
+    foreach ($m in $script:TemplateTagRegex.Matches($HtmlContent)) {
+        if (-not $m.Groups['tmpl'].Success) {
+            continue
+        }
+        $isClose = $m.Groups['close'].Value -eq '/'
+        if (-not $isClose) {
+            if ($depth -eq 0) {
+                $null = $sb.Append($HtmlContent, $cursor, $m.Index - $cursor)
+                $null = $sb.Append(' ')
+            }
+            $depth++
+        } elseif ($depth -gt 0) {
+            $depth--
+            if ($depth -eq 0) {
+                $cursor = $m.Index + $m.Length
+            }
+        }
+    }
+    if ($depth -eq 0) {
+        $null = $sb.Append($HtmlContent, $cursor, $HtmlContent.Length - $cursor)
+    }
+    return $sb.ToString()
+}
+
+<#
+.SYNOPSIS
 Removes HTML comments and raw script or style blocks while preserving comment-like text inside quoted tag attributes.
 
 .DESCRIPTION
-Scans HTML left-to-right so script and style blocks and real HTML comments are replaced with spaces while quoted attribute values in HTML tags remain intact.
+Scans HTML left-to-right so script, style, textarea, title, noscript, and nested template blocks and real HTML comments are replaced with spaces while quoted attribute values in HTML tags remain intact.
 
 .PARAMETER HtmlContent
 The raw HTML string to sanitize for panel and image extraction.
@@ -57,10 +154,67 @@ function Get-BridgeHtmlWithoutComment {
     if ($HtmlContent -notmatch $script:HtmlStrippableMarkerPattern) {
         return $HtmlContent
     }
-    if ($HtmlContent -notmatch $script:HtmlQuotedLtPattern) {
-        return ($HtmlContent -replace $script:HtmlSimpleStripPattern, ' ')
+    $stripped = $script:HtmlFullStripRegex.Replace($HtmlContent, $script:HtmlStripEvaluator)
+    return (Get-BridgeHtmlWithoutTemplate -HtmlContent $stripped)
+}
+
+<#
+.SYNOPSIS
+Tests whether an HTML element attribute string contains a class token matching ClassTokenPattern.
+
+.DESCRIPTION
+Parses attributes with AttrRegex, decodes the actual class attribute value, and tests each whitespace-separated class token against ClassTokenPattern so quoted non-class attributes cannot spoof element classes.
+
+.PARAMETER Attributes
+The raw attribute substring captured from an HTML opening tag.
+
+.PARAMETER ClassTokenPattern
+The regex pattern to match against individual CSS class tokens.
+#>
+function Test-BridgeElementHasClass {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter()][AllowEmptyString()][string]$Attributes = '',
+        [Parameter(Mandatory)][string]$ClassTokenPattern
+    )
+
+    foreach ($attrMatch in $script:AttrRegex.Matches($Attributes)) {
+        if ([string]::Equals($attrMatch.Groups['name'].Value, 'class', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $decoded = [System.Net.WebUtility]::HtmlDecode($attrMatch.Groups['val'].Value)
+            foreach ($token in $decoded.Split($script:ClassSplitChars, [System.StringSplitOptions]::RemoveEmptyEntries)) {
+                if ($token -match $ClassTokenPattern) {
+                    return $true
+                }
+            }
+        }
     }
-    return $script:HtmlFullStripRegex.Replace($HtmlContent, $script:HtmlStripEvaluator)
+    return $false
+}
+
+<#
+.SYNOPSIS
+Tests whether a panel HTML fragment contains at least one real heading opening tag outside quoted attributes.
+
+.DESCRIPTION
+Scans Candidate left-to-right with HeadingTagScanRegex while skipping non-heading tags and their quoted attributes.
+
+.PARAMETER Candidate
+The scoped panel-primary HTML fragment to inspect.
+#>
+function Test-BridgePanelHasHeading {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Candidate
+    )
+
+    foreach ($m in $script:HeadingTagScanRegex.Matches($Candidate)) {
+        if ($m.Groups['htag'].Success -and $m.Groups['close'].Value -ne '/') {
+            return $true
+        }
+    }
+    return $false
 }
 
 <#
@@ -89,8 +243,36 @@ function Test-BridgeMalformedHeadingClose {
     if ($SeenPanelBody) {
         return $false
     }
-    return $script:HeadingOnlyRegex.IsMatch($ScanHtml.Substring(0, $Tag.Index)) -and
-        $script:NextPanelBodyRegex.IsMatch($ScanHtml.Substring($Tag.Index + $Tag.Length))
+    if (-not $script:HeadingOnlyRegex.IsMatch($ScanHtml.Substring(0, $Tag.Index))) {
+        return $false
+    }
+    $nextDiv = $script:NextDivStartRegex.Match($ScanHtml.Substring($Tag.Index + $Tag.Length))
+    return ($nextDiv.Success -and (Test-BridgeElementHasClass -Attributes $nextDiv.Groups['attrs'].Value -ClassTokenPattern $script:PanelBodyClassTokenPattern))
+}
+
+<#
+.SYNOPSIS
+Finds the index of the first real HTML landmark tag (footer, nav, aside, or section) outside quoted attributes.
+
+.DESCRIPTION
+Scans ScanHtml using FallbackLandmarkRegex so landmark markup inside quoted attributes is ignored, returning the character index or -1 when absent.
+
+.PARAMETER ScanHtml
+The comment-stripped unclosed panel fragment to scan.
+#>
+function Find-BridgeFallbackLandmarkIndex {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyString()][string]$ScanHtml
+    )
+
+    foreach ($lm in $script:FallbackLandmarkRegex.Matches($ScanHtml)) {
+        if ($lm.Groups['landmark'].Success) {
+            return $lm.Index
+        }
+    }
+    return -1
 }
 
 <#
@@ -98,7 +280,7 @@ function Test-BridgeMalformedHeadingClose {
 Trims a panel-primary HTML fragment at the end of the bridge panel.
 
 .DESCRIPTION
-Removes trailing non-bridge sections, landmarks, and markup following the balanced closing div of the bridge panel while tolerating malformed panel-heading closes that immediately precede a panel-body div.
+Removes trailing non-bridge sections, landmarks, and markup following the balanced closing div of the bridge panel while allowing nested Bootstrap sub-panels inside panel-body and tolerating malformed panel-heading closes before panel-body.
 
 .PARAMETER BlockHtml
 The raw HTML substring following an opening panel-primary div tag.
@@ -123,10 +305,11 @@ function Select-BridgePanelScopeHtml {
             continue
         }
         $isOpen = $tag.Groups['close'].Value -ne '/'
-        if ($isOpen -and $script:TrailingDivRegex.IsMatch($tag.Value)) {
+        $attrs = $tag.Groups['attrs'].Value
+        if ($isOpen -and $depth -eq 1 -and (Test-BridgeElementHasClass -Attributes $attrs -ClassTokenPattern $script:TrailingClassTokenPattern)) {
             return $scanHtml.Substring(0, $tag.Index)
         } elseif ($isOpen) {
-            $seenPanelBody = $seenPanelBody -or $script:PanelBodyRegex.IsMatch($tag.Value)
+            $seenPanelBody = $seenPanelBody -or (Test-BridgeElementHasClass -Attributes $attrs -ClassTokenPattern $script:PanelBodyClassTokenPattern)
             $depth++
             continue
         }
@@ -139,9 +322,9 @@ function Select-BridgePanelScopeHtml {
         }
         return $scanHtml.Substring(0, $tag.Index)
     }
-    $fallbackMatch = $script:FallbackLandmarkRegex.Match($scanHtml)
-    if ($fallbackMatch.Success) {
-        return $scanHtml.Substring(0, $fallbackMatch.Index)
+    $landmarkIndex = Find-BridgeFallbackLandmarkIndex -ScanHtml $scanHtml
+    if ($landmarkIndex -ge 0) {
+        return $scanHtml.Substring(0, $landmarkIndex)
     }
     return $scanHtml
 }
@@ -151,7 +334,7 @@ function Select-BridgePanelScopeHtml {
 Extracts and caches scoped panel-primary HTML blocks for an HTML document.
 
 .DESCRIPTION
-Reuses the most recently parsed panel block list when called repeatedly with the identical HTML string across bridge locations within the same poll.
+Uses a tag-aware left-to-right scan so panel-primary markup inside quoted attributes is ignored, and reuses the most recently parsed panel block list when called repeatedly with the identical HTML string across bridge locations within the same poll.
 
 .PARAMETER HtmlContent
 The raw HTML document to split into scoped bridge panels.
@@ -165,10 +348,18 @@ function Get-BridgePanelBlockList {
         return ,$script:LastParsedPanelBlocks
     }
     $commentFreeHtml = Get-BridgeHtmlWithoutComment -HtmlContent $HtmlContent
-    $blocks = $commentFreeHtml -split $script:PanelPrimarySplitPattern
-    $panelList = [System.Collections.Generic.List[string]]::new([Math]::Max(0, $blocks.Length - 1))
-    for ($i = 1; $i -lt $blocks.Length; $i++) {
-        $panelList.Add((Select-BridgePanelScopeHtml -BlockHtml $blocks[$i] -SkipCommentStrip))
+    $panelStarts = [System.Collections.Generic.List[hashtable]]::new()
+    foreach ($m in $script:PanelPrimaryScanRegex.Matches($commentFreeHtml)) {
+        if ($m.Groups['divopen'].Success -and (Test-BridgeElementHasClass -Attributes $m.Groups['attrs'].Value -ClassTokenPattern $script:PanelPrimaryClassTokenPattern)) {
+            $panelStarts.Add(@{ Start = $m.Index; ContentStart = $m.Index + $m.Length })
+        }
+    }
+    $panelList = [System.Collections.Generic.List[string]]::new($panelStarts.Count)
+    for ($i = 0; $i -lt $panelStarts.Count; $i++) {
+        $sliceStart = $panelStarts[$i].ContentStart
+        $sliceEnd = if (($i + 1) -lt $panelStarts.Count) { $panelStarts[$i + 1].Start } else { $commentFreeHtml.Length }
+        $slice = $commentFreeHtml.Substring($sliceStart, $sliceEnd - $sliceStart)
+        $panelList.Add((Select-BridgePanelScopeHtml -BlockHtml $slice -SkipCommentStrip))
     }
     $result = $panelList.ToArray()
     $script:LastParsedHtml = $HtmlContent
@@ -178,10 +369,165 @@ function Get-BridgePanelBlockList {
 
 <#
 .SYNOPSIS
+Checks whether any heading element inside a panel contains the bridge location name in its visible text.
+
+.DESCRIPTION
+Scans Candidate left-to-right for real h1-h6 elements outside quoted attributes, strips inner HTML tags, decodes HTML character entities, and tests the visible heading text against LocationNamePattern.
+
+.PARAMETER Candidate
+The scoped panel-primary HTML fragment to inspect.
+
+.PARAMETER LocationNamePattern
+The regex pattern matching the target bridge location name.
+#>
+function Test-BridgePanelHeadingMatch {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Candidate,
+        [Parameter(Mandatory)][string]$LocationNamePattern
+    )
+
+    $openLevel = ''
+    $openContentStart = 0
+    foreach ($m in $script:HeadingTagScanRegex.Matches($Candidate)) {
+        if (-not $m.Groups['htag'].Success) {
+            continue
+        }
+        $isClose = $m.Groups['close'].Value -eq '/'
+        $lvl = $m.Groups['lvl'].Value
+        if (-not $isClose -and $openLevel -eq '') {
+            $openLevel = $lvl
+            $openContentStart = $m.Index + $m.Length
+        } elseif ($isClose -and $openLevel -eq $lvl) {
+            $inner = $Candidate.Substring($openContentStart, $m.Index - $openContentStart)
+            $openLevel = ''
+            $visibleText = [System.Net.WebUtility]::HtmlDecode($script:HtmlTagStripRegex.Replace($inner, ''))
+            if ($visibleText -match $LocationNamePattern) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+<#
+.SYNOPSIS
+Extracts qualifying non-PNG bridge image records from a scoped HTML panel block.
+
+.DESCRIPTION
+Scans real img elements outside quoted attributes, HtmlDecodes and trims src values, rejects .png paths before query or fragment delimiters, and retains only bridge status or info.php image sources.
+
+.PARAMETER BlockHtml
+The scoped panel HTML fragment to scan for bridge images.
+#>
+function Get-BridgeQualifiedImageList {
+    [CmdletBinding()]
+    [OutputType([object[]])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyString()][string]$BlockHtml
+    )
+
+    $imgMatches = $script:ImgTagRegex.Matches($BlockHtml)
+    $imageList = [System.Collections.Generic.List[PSCustomObject]]::new()
+    foreach ($imgMatch in $imgMatches) {
+        if (-not $imgMatch.Groups['imgtag'].Success) {
+            continue
+        }
+        $src = ''
+        foreach ($attrMatch in $script:AttrRegex.Matches($imgMatch.Groups['attrs'].Value)) {
+            if ([string]::Equals($attrMatch.Groups['name'].Value, 'src', [System.StringComparison]::OrdinalIgnoreCase)) {
+                $src = [System.Net.WebUtility]::HtmlDecode($attrMatch.Groups['val'].Value).Trim()
+                break
+            }
+        }
+        $srcPath = if ($src.Length -gt 0) { $src.Split($script:UriPathSplitChars, 2)[0] } else { '' }
+        if ($src.Length -gt 0 -and $srcPath -notmatch $script:PngExtPattern -and $srcPath -match $script:BridgeSrcPattern) {
+            $imageList.Add([pscustomobject]@{ src = $src })
+        }
+    }
+    return ,$imageList.ToArray()
+}
+
+<#
+.SYNOPSIS
+Checks whether a scoped panel HTML fragment contains at least one canonical bridge status image tag.
+
+.DESCRIPTION
+Inspects qualifying img elements returned by Get-BridgeQualifiedImageList and requires an actual bridge status image filename pattern before query or fragment delimiters so notice panels containing info.php icons or banners never shadow real bridge status panels.
+
+.PARAMETER Candidate
+The scoped panel-primary HTML fragment to inspect.
+#>
+function Test-BridgePanelHasImage {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Candidate
+    )
+
+    $qualified = Get-BridgeQualifiedImageList -BlockHtml $Candidate
+    foreach ($item in $qualified) {
+        $pathOnly = $item.src.Split($script:UriPathSplitChars, 2)[0]
+        if ($pathOnly -match $script:BridgeStatusImagePattern) {
+            return $true
+        }
+    }
+    return $false
+}
+
+<#
+.SYNOPSIS
+Selects the preferred panel from candidate blocks matching a bridge location predicate.
+
+.DESCRIPTION
+Returns the first matching panel that also contains a canonical bridge status image, or falls back to the first matching panel when none contain bridge status images.
+
+.PARAMETER PanelBlocks
+Scoped panel-primary HTML fragments from the bridge webpage.
+
+.PARAMETER LocationNamePattern
+The regex pattern matching the target bridge location name.
+
+.PARAMETER RequireHeading
+When set, matches visible heading text; otherwise matches headingless panels by visible text.
+#>
+function Select-BridgeMatchingPanel {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter()][AllowEmptyCollection()][string[]]$PanelBlocks = @(),
+        [Parameter(Mandatory)][string]$LocationNamePattern,
+        [Parameter()][switch]$RequireHeading
+    )
+
+    $fallbackMatch = $null
+    foreach ($candidate in $PanelBlocks) {
+        $isMatch = if ($RequireHeading) {
+            Test-BridgePanelHeadingMatch -Candidate $candidate -LocationNamePattern $LocationNamePattern
+        } else {
+            (-not (Test-BridgePanelHasHeading -Candidate $candidate)) -and
+            ([System.Net.WebUtility]::HtmlDecode($script:HtmlTagStripRegex.Replace($candidate, '')) -match $LocationNamePattern)
+        }
+        if (-not $isMatch) {
+            continue
+        }
+        if (Test-BridgePanelHasImage -Candidate $candidate) {
+            return $candidate
+        }
+        if ($null -eq $fallbackMatch) {
+            $fallbackMatch = $candidate
+        }
+    }
+    return $fallbackMatch
+}
+
+<#
+.SYNOPSIS
 Selects the panel HTML block corresponding to a bridge location.
 
 .DESCRIPTION
-Prefers a panel whose heading element contains the location name and falls back to a headingless panel matching the location name.
+Prefers a panel whose visible heading text contains the location name (favoring image-bearing panels over text-only notices) and falls back to a headingless panel matching the location name.
 
 .PARAMETER PanelBlocks
 Scoped panel-primary HTML fragments from the bridge webpage.
@@ -196,17 +542,11 @@ function Select-BridgeLocationBlock {
     )
 
     $locPattern = $script:LocationPatternMap[$Location]
-    foreach ($candidate in $PanelBlocks) {
-        if ($candidate -match $locPattern.Heading) {
-            return $candidate
-        }
+    $headingMatch = Select-BridgeMatchingPanel -PanelBlocks $PanelBlocks -LocationNamePattern $locPattern.Name -RequireHeading
+    if ($null -ne $headingMatch) {
+        return $headingMatch
     }
-    foreach ($candidate in $PanelBlocks) {
-        if ($candidate -notmatch $script:AnyHeadingTagPattern -and $candidate -match $locPattern.Name) {
-            return $candidate
-        }
-    }
-    return $null
+    return (Select-BridgeMatchingPanel -PanelBlocks $PanelBlocks -LocationNamePattern $locPattern.Name)
 }
 
 <#
@@ -224,7 +564,7 @@ function Select-BridgeLocationBlock {
 Η τοποθεσία της γέφυρας ('poseidonia' ή 'isthmia').
 
 .OUTPUTS
-[System.Collections.ArrayList] - Λίστα από αντικείμενα εικόνων με την ιδιότητα 'src'.
+[PSCustomObject[]] - Λίστα από αντικείμενα εικόνων με την ιδιότητα 'src'.
 
 .NOTES
 Η ανάλυση βασίζεται σε κανονικές εκφράσεις (regex) για την εύρεση εικόνων.
@@ -234,7 +574,7 @@ function Select-BridgeLocationBlock {
 #>
 function Get-BridgeImage {
     [CmdletBinding()]
-    [OutputType([System.Collections.ArrayList])]
+    [OutputType([PSCustomObject[]])]
     param (
         [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration,
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$HtmlContent,
@@ -260,19 +600,5 @@ function Get-BridgeImage {
         $PSCmdlet.ThrowTerminatingError($errorRecord)
     }
 
-    $imgMatches = $script:ImgTagRegex.Matches($block)
-    $imageList = [System.Collections.ArrayList]::new()
-    foreach ($imgMatch in $imgMatches) {
-        $src = ''
-        foreach ($attrMatch in $script:AttrRegex.Matches($imgMatch.Groups['attrs'].Value)) {
-            if ([string]::Equals($attrMatch.Groups['name'].Value, 'src', [System.StringComparison]::OrdinalIgnoreCase)) {
-                $src = $attrMatch.Groups['val'].Value
-                break
-            }
-        }
-        if ($src.Length -gt 0 -and $src -notmatch $script:PngExtPattern -and $src -match $script:BridgeSrcPattern) {
-            $null = $imageList.Add([pscustomobject]@{ src = $src })
-        }
-    }
-    return $imageList
+    return (Get-BridgeQualifiedImageList -BlockHtml $block)
 }

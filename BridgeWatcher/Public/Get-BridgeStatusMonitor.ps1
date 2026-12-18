@@ -59,6 +59,9 @@ function Resolve-BridgeMonitorOption {
 
     .PARAMETER BoundParameters
     Το λεξικό PSBoundParameters της κλήσης Get-BridgeStatusMonitor.
+
+    .PARAMETER Cmdlet
+    Το ενεργό αντικείμενο PSCmdlet για ανάγνωση της caller τιμής WhatIfPreference.
     #>
 function Get-BridgeMonitorActionSplat {
     [CmdletBinding()]
@@ -66,7 +69,8 @@ function Get-BridgeMonitorActionSplat {
     param (
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$OutputFile,
         [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration,
-        [Parameter(Mandatory)][ValidateNotNull()][System.Collections.IDictionary]$BoundParameters
+        [Parameter(Mandatory)][ValidateNotNull()][System.Collections.IDictionary]$BoundParameters,
+        [Parameter()][AllowNull()][System.Management.Automation.PSCmdlet]$Cmdlet = $null
     )
     $splat = @{
         OutputFile    = $OutputFile
@@ -76,6 +80,9 @@ function Get-BridgeMonitorActionSplat {
         if ($BoundParameters.ContainsKey($keyName)) {
             $splat[$keyName] = $BoundParameters[$keyName]
         }
+    }
+    if ($null -ne $Cmdlet -and [bool]$Cmdlet.GetVariableValue('WhatIfPreference')) {
+        $splat['WhatIf'] = $true
     }
     return $splat
 }
@@ -179,24 +186,171 @@ function Wait-BridgeMonitorNextIteration {
 
 <#
 .SYNOPSIS
+Tests whether a monitor action scriptblock references or overrides PSNativeCommandUseErrorActionPreference.
+
+.DESCRIPTION
+Inspects the scriptblock AST for variable or string references to PSNativeCommandUseErrorActionPreference so Assert-BridgeMonitorActionOutput does not discard NativeCommandError records when the action disables native exit-code error promotion.
+
+.PARAMETER Action
+The monitor action scriptblock to inspect.
+#>
+function Test-BridgeActionOverridesNativeErrorPref {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][scriptblock]$Action
+    )
+
+    $astMatches = $Action.Ast.FindAll({
+        param($node)
+        ($node -is [System.Management.Automation.Language.VariableExpressionAst] -and
+            [string]::Equals(($node.VariablePath.UserPath -replace '^(?:local|script|global|private):', ''), 'PSNativeCommandUseErrorActionPreference', [System.StringComparison]::OrdinalIgnoreCase)) -or
+        ($node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+            [string]::Equals($node.Value, 'PSNativeCommandUseErrorActionPreference', [System.StringComparison]::OrdinalIgnoreCase))
+    }, $true)
+    return ($astMatches.Count -gt 0)
+}
+
+<#
+.SYNOPSIS
 Promotes any captured ErrorRecord in monitoring action output into a terminating error.
 
 .DESCRIPTION
-Scans ActionOutput directly without pipeline overhead and calls Write-Error -ErrorAction Stop on the first ErrorRecord found.
+Scans ActionOutput directly without pipeline overhead, ignores benign exit-0 native command stderr records only when PSNativeCommandUseErrorActionPreference remained active, and calls Write-Error -ErrorAction Stop on the first real ErrorRecord found.
 
 .PARAMETER ActionOutput
 The merged output and error stream array captured from the monitoring action scriptblock.
+
+.PARAMETER NativeExitCode
+Optional native process exit code captured immediately after running the monitoring action.
+
+.PARAMETER AllowBenignNativeStderr
+Indicates whether PSNativeCommandUseErrorActionPreference remained enabled throughout the action so exit-0 NativeCommandError records are guaranteed benign.
 #>
 function Assert-BridgeMonitorActionOutput {
     param (
-        [object[]]$ActionOutput = @()
+        [object[]]$ActionOutput = @(),
+        [Nullable[int]]$NativeExitCode = $null,
+        [bool]$AllowBenignNativeStderr = $true
     )
 
     foreach ($item in $ActionOutput) {
         if ($item -is [System.Management.Automation.ErrorRecord]) {
+            $isBenignNativeStderr = $AllowBenignNativeStderr -and
+                ($item.Exception -is [System.Management.Automation.RemoteException]) -and
+                ($item.FullyQualifiedErrorId -in @('NativeCommandError', 'NativeCommandErrorMessage')) -and
+                ($null -ne $NativeExitCode -and $NativeExitCode -eq 0)
+            if ($isBenignNativeStderr) {
+                continue
+            }
             Write-Error -ErrorRecord $item -ErrorAction Stop
         }
     }
+}
+
+<#
+.SYNOPSIS
+Restores or removes a temporarily elevated caller SessionState preference variable without leaking local shadows.
+
+.DESCRIPTION
+Writes back OriginalValue only when HadLocalVariable was true and removes the temporary local variable otherwise so inherited global or parent preferences remain live in the caller's scope.
+
+.PARAMETER Cmdlet
+The calling PSCmdlet whose SessionState was temporarily modified.
+
+.PARAMETER Name
+The preference variable name.
+
+.PARAMETER HadLocalVariable
+Indicates whether the variable existed in the caller's local scope before elevation.
+
+.PARAMETER OriginalValue
+The value stored in the caller's local variable before elevation.
+#>
+function Restore-BridgeCallerPreference {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][System.Management.Automation.PSCmdlet]$Cmdlet,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][bool]$HadLocalVariable,
+        [Parameter()][AllowNull()][object]$OriginalValue = $null
+    )
+
+    if ($HadLocalVariable) {
+        $Cmdlet.SessionState.PSVariable.Set($Name, $OriginalValue)
+    } else {
+        $Cmdlet.SessionState.PSVariable.Remove($Name)
+    }
+}
+
+<#
+.SYNOPSIS
+Invokes a monitor action scriptblock with reliable error-stream capture and benign exit-0 native stderr filtering.
+
+.DESCRIPTION
+Temporarily elevates caller SilentlyContinue or Ignore ErrorActionPreference and disabled PSNativeCommandUseErrorActionPreference only when needed, cleans up temporary local overrides in finally without shadowing inherited preferences or touching ReadOnly variables, clears LASTEXITCODE before execution, and promotes real ErrorRecords via Assert-BridgeMonitorActionOutput.
+
+.PARAMETER Action
+The monitoring action scriptblock to run.
+
+.PARAMETER ActionParams
+The parameter hashtable passed to Action.
+
+.PARAMETER Cmdlet
+The calling PSCmdlet whose SessionState holds the caller's ErrorActionPreference.
+#>
+function Invoke-BridgeMonitorAction {
+    [CmdletBinding()]
+    [OutputType([object[]])]
+    param (
+        [Parameter(Mandatory)][scriptblock]$Action,
+        [Parameter(Mandatory)][hashtable]$ActionParams,
+        [Parameter(Mandatory)][System.Management.Automation.PSCmdlet]$Cmdlet
+    )
+
+    $localEapVar = $Cmdlet.SessionState.PSVariable.Get('local:ErrorActionPreference')
+    $origEap = $Cmdlet.GetVariableValue('ErrorActionPreference')
+    $localNativeVar = $Cmdlet.SessionState.PSVariable.Get('local:PSNativeCommandUseErrorActionPreference')
+    $origNativePref = $Cmdlet.GetVariableValue('PSNativeCommandUseErrorActionPreference', $false)
+    $origLastExit = Get-Variable -Name 'LASTEXITCODE' -Scope Global -ErrorAction SilentlyContinue
+    $hadGlobalLastExit = $null -ne $origLastExit
+    $prevLastExitVal = if ($hadGlobalLastExit) { $origLastExit.Value } else { $null }
+    $elevatedEap = $false
+    $elevatedNative = $false
+    $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $true
+    $allowBenignNativeStderr = -not (Test-BridgeActionOverridesNativeErrorPref -Action $Action)
+    try {
+        if ($origEap -in @('SilentlyContinue', 'Ignore')) {
+            $Cmdlet.SessionState.PSVariable.Set('ErrorActionPreference', 'Continue')
+            $elevatedEap = $true
+        }
+        if ($origNativePref -ne $true) {
+            $Cmdlet.SessionState.PSVariable.Set('PSNativeCommandUseErrorActionPreference', $true)
+            $elevatedNative = $true
+        }
+        $global:LASTEXITCODE = $null
+        $actionOutput = @(& $Action $ActionParams 2>&1)
+        $afterNativePref = [bool]$Cmdlet.GetVariableValue('PSNativeCommandUseErrorActionPreference', $false)
+        $allowBenignNativeStderr = $allowBenignNativeStderr -and $afterNativePref
+        $nativeExitCode = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } else { $null }
+    } finally {
+        if ($elevatedEap) {
+            Restore-BridgeCallerPreference -Cmdlet $Cmdlet -Name 'ErrorActionPreference' -HadLocalVariable ($null -ne $localEapVar) -OriginalValue $origEap
+        }
+        if ($elevatedNative) {
+            Restore-BridgeCallerPreference -Cmdlet $Cmdlet -Name 'PSNativeCommandUseErrorActionPreference' -HadLocalVariable ($null -ne $localNativeVar) -OriginalValue $origNativePref
+        }
+        if ($hadGlobalLastExit) {
+            $global:LASTEXITCODE = $prevLastExitVal
+        } else {
+            Remove-Variable -Name 'LASTEXITCODE' -Scope Global -ErrorAction SilentlyContinue
+        }
+    }
+    Assert-BridgeMonitorActionOutput -ActionOutput $actionOutput -NativeExitCode $nativeExitCode -AllowBenignNativeStderr $allowBenignNativeStderr
+    $cleanOutput = @($actionOutput | Where-Object -FilterScript { $_ -isnot [System.Management.Automation.ErrorRecord] })
+    return ,$cleanOutput
 }
 
 <#
@@ -306,14 +460,14 @@ function Get-BridgeStatusMonitor {
         while (Test-BridgeMonitorIterationPending -InfiniteLoop $infiniteLoop -Iteration $iteration -MaxIterations $MaxIterations) {
             try {
                 $iteration++
-                $updateBridgeStatusSplat = Get-BridgeMonitorActionSplat -OutputFile $OutputFile -Configuration $Configuration -BoundParameters $PSBoundParameters
+                $updateBridgeStatusSplat = Get-BridgeMonitorActionSplat -OutputFile $OutputFile -Configuration $Configuration -BoundParameters $PSBoundParameters -Cmdlet $PSCmdlet
 
-                $actionOutput = @(& $Action $updateBridgeStatusSplat 2>&1)
-                Assert-BridgeMonitorActionOutput -ActionOutput $actionOutput
+                $actionOutput = Invoke-BridgeMonitorAction -Action $Action -ActionParams $updateBridgeStatusSplat -Cmdlet $PSCmdlet
                 $actionOutput
                 $consecutiveFailures = 0
             } catch {
                 if ($_.Exception -is [System.Management.Automation.ParameterBindingException]) {
+                    Write-BridgeMonitorErrorLog -Configuration $Configuration -PollError $_ -Iteration $iteration
                     $PSCmdlet.ThrowTerminatingError($_)
                 }
                 $pollError = $_

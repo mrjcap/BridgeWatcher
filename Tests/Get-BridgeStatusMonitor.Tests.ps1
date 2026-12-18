@@ -367,12 +367,79 @@ Describe -Name 'Get-BridgeStatusMonitor' -Fixture {
             $err.Exception.InnerException.Message | Should -Match -RegularExpression 'Simulated non-terminating failure 2'
             $script:nonTermCount | Should -Be -ExpectedValue 2
         }
-
         It -Name 'Does not raise MONITOR_LOOP_ALL_FAILED when zero iterations execute' -Test {
             Mock -CommandName Test-BridgeMonitorIterationPending -MockWith { return $false }
             Mock -CommandName Write-BridgeLog -MockWith {}
 
             { Get-BridgeStatusMonitor -Configuration $script:Config -MaxIterations 1 -IntervalSeconds 1 -OutputFile "$TestDrive\zero-iter.json" -Action { 'noop' } } | Should -Not -Throw
+        }
+
+        It -Name 'Allows exit-0 native stderr without failing and still fails on non-zero native stderr' -Test {
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            $cfg = New-BridgeConfiguration -MaxConsecutiveFailures 1 -DefaultIntervalSeconds 1
+
+            $okOut = Get-BridgeStatusMonitor -Configuration $cfg -OutputFile 'test.json' -MaxIterations 1 -IntervalSeconds 1 -Action {
+                param($ActionParams)
+                $null = $ActionParams
+                & pwsh -NoProfile -Command "[Console]::Error.WriteLine('benign stderr'); exit 0"
+                'clean-output'
+            }
+            @($okOut) | Should -Be -ExpectedValue @('clean-output')
+
+            {
+                Get-BridgeStatusMonitor -Configuration $cfg -OutputFile 'test.json' -MaxIterations 1 -IntervalSeconds 1 -Action {
+                    param($ActionParams)
+                    $null = $ActionParams
+                    & pwsh -NoProfile -Command "[Console]::Error.WriteLine('fatal stderr'); exit 1"
+                }
+            } | Should -Throw -ErrorId '*MONITOR_LOOP_*'
+        }
+
+        It -Name 'Detects Write-Error failures even when caller sets ErrorActionPreference to SilentlyContinue' -Test {
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            $cfg = New-BridgeConfiguration -MaxConsecutiveFailures 1 -DefaultIntervalSeconds 1
+
+            $prevEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'SilentlyContinue'
+                {
+                    Get-BridgeStatusMonitor -Configuration $cfg -OutputFile 'test.json' -MaxIterations 1 -IntervalSeconds 1 -Action {
+                        param($ActionParams)
+                        $null = $ActionParams
+                        Write-Error -Message 'silently-masked failure'
+                    }
+                } | Should -Throw -ErrorId '*MONITOR_LOOP_*'
+                $ErrorActionPreference | Should -Be -ExpectedValue 'SilentlyContinue'
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+        }
+
+        It -Name 'Logs ParameterBindingException before halting immediately' -Test {
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Write-BridgeLog -MockWith {}
+            $cfg = New-BridgeConfiguration -MaxConsecutiveFailures 3 -DefaultIntervalSeconds 1
+
+            {
+                Get-BridgeStatusMonitor -Configuration $cfg -OutputFile 'test.json' -MaxIterations 3 -IntervalSeconds 1 -Action {
+                    param($ActionParams)
+                    $null = $ActionParams
+                    Update-BridgeStatus -Configuration $cfg -OutputFile '' -ApiKey 'a' -PoUserKey 'u' -PoApiKey 'p'
+                }
+            } | Should -Throw
+            Should -Invoke -CommandName Write-BridgeLog -Times 1 -Exactly -Scope It -ParameterFilter {
+                $Stage -eq $cfg.LoggingConfig.ErrorStage -and $Level -eq $cfg.LoggingConfig.WarningLevel
+            }
+
+            & {
+                [CmdletBinding()]
+                param()
+                $res = Invoke-BridgeMonitorAction -Action { param($p) $null = $p; 'single-monitor-output' } -ActionParams @{} -Cmdlet $PSCmdlet
+                $res -is [object[]] | Should -BeTrue
+                $res.Count | Should -Be -ExpectedValue 1
+            }
         }
     }
 }
