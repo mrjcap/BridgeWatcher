@@ -7,7 +7,14 @@ on:
     branches: [main]
   merge_group:
   schedule:
-    - cron: '0 4 */5 * *'
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      no_cache:
+        description: 'Rebuild Docker layers without BuildKit cache to pull latest OS packages'
+        required: false
+        type: boolean
+        default: true
   workflow_call:
     inputs:
       version:
@@ -203,15 +210,16 @@ jobs:
           sbom: false
           tags: ${{ steps.meta.outputs.tags || format('{0}/{1}/{2}:pr-test', env.REGISTRY, secrets.DOCKERHUB_USERNAME || github.repository_owner, env.IMAGE_NAME) }}
           labels: ${{ steps.meta.outputs.labels || 'org.opencontainers.image.title=BridgeWatcher' }}
-          cache-from: type=gha
-          cache-to: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'type=gha,mode=max' || '' }}
+          cache-from: ${{ !(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.no_cache)) && 'type=gha' || '' }}
+          cache-to: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && 'type=gha,mode=max' || '' }}
+          no-cache: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.no_cache) }}
 
       - name: Write BuildKit main cache marker
-        if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && steps.buildkit_cache.outputs.cache-hit != 'true' && steps.build.outcome == 'success' }}
+        if: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && steps.buildkit_cache.outputs.cache-hit != 'true' && steps.build.outcome == 'success' }}
         run: echo "seeded" > /tmp/docker-buildkit-seeded.flag
 
       - name: Save BuildKit main cache marker
-        if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && steps.buildkit_cache.outputs.cache-hit != 'true' && steps.build.outcome == 'success' }}
+        if: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && steps.buildkit_cache.outputs.cache-hit != 'true' && steps.build.outcome == 'success' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/docker-buildkit-seeded.flag
@@ -229,7 +237,7 @@ jobs:
           push: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
+          no-cache: true
           cache-to: type=gha,mode=max
           outputs: type=docker,dest=/tmp/bridgewatcher.tar
 
@@ -274,6 +282,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Scan Docker image for vulnerabilities
+        id: trivy_scan
         if: always() && (steps.build.outcome == 'success' || steps.build_release.outcome == 'success')
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -288,6 +297,8 @@ jobs:
       - name: Convert Trivy report to SARIF and CycloneDX SBOM
         id: trivy_convert
         if: always() && (steps.build.outcome == 'success' || steps.build_release.outcome == 'success')
+        env:
+          TRIVY_SCAN_OUTCOME: ${{ steps.trivy_scan.outcome }}
         run: |
           set -euo pipefail
           if [ ! -s trivy-results.json ]; then
@@ -298,6 +309,19 @@ jobs:
           fi
           trivy convert --format sarif --output trivy-results.sarif trivy-results.json
           trivy convert --format cyclonedx --output sbom.json trivy-results.json
+          trivy convert --format table --scanners vuln,secret --severity HIGH,CRITICAL --exit-code 0 --output trivy-summary.txt trivy-results.json
+          if [ -s trivy-summary.txt ]; then
+            cat trivy-summary.txt
+            if [ "$TRIVY_SCAN_OUTCOME" = "failure" ]; then
+              {
+                echo "## Trivy Vulnerability Scan Failures"
+                echo '````text'
+                cat trivy-summary.txt
+                echo '````'
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          rm -f trivy-summary.txt
           if [ -s trivy-results.sarif ]; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
