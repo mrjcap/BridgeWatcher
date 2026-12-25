@@ -7,7 +7,7 @@ Describe -Name 'URL Redaction Choke-Point Guardrail (M4)' -Fixture {
         Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath '../../BridgeWatcher/BridgeWatcher.psd1') -Force
         $script:RepoRoot = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../..')).ProviderPath
         $script:SinkCommands = @('Write-BridgeLog', 'Write-BridgeLogSafe', 'Write-Warning', 'Write-Error')
-        $script:RawUrlVariableNames = @('ImageSrc', 'ApiUrl', 'Uri', 'ImageUrl', 'currUrl', 'prevUrl')
+        $script:RawUrlVariableNames = @('ImageSrc', 'ApiUrl', 'Uri', 'ImageUrl', 'entryImageUrl', 'currUrl', 'prevUrl')
 
         <#
         .SYNOPSIS

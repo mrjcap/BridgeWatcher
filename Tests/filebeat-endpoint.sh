@@ -34,11 +34,11 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cat > "$tmp/filebeat" <<'EOF'
 #!/usr/bin/env bash
-if [[ $* == 'export config' ]]; then
+if [[ $* == 'export config --strict.perms=false' ]]; then
   [[ ${EXPORT_FAIL-} != 1 ]] || exit 1
   cat "$EXPORTED_CONFIG"
 else
-  [[ $* == '--environment container' ]] || exit 1
+  [[ $* == '--environment container --strict.perms=false' ]] || exit 1
   printf started
 fi
 EOF
@@ -65,7 +65,27 @@ if output=$(ELASTICSEARCH_PROTOCOL=http bash "$start"); then exit 1; fi
 cat > "$EXPORTED_CONFIG" <<'EOF'
 output:
   elasticsearch:
+    hosts:
+    - http://plain.example.test:9200
+EOF
+if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
+[[ $output == 'Elasticsearch requires HTTPS.' ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
+    protocol: http
+    hosts: [elasticsearch:9200]
+EOF
+if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
+[[ $output == 'Elasticsearch requires HTTPS.' ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
     enabled: false
+    hosts:
+    - http://disabled.example.test:9200
   logstash:
     hosts: [logstash:5044]
 EOF

@@ -436,5 +436,18 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             { Get-BridgeImageBuffer -Url 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-posidonia.php?404' -TimeoutSec 5 } | Should -Throw -ExpectedMessage '*404*'
             $script:FatalAttempt | Should -Be -ExpectedValue 1
         }
+
+        It -Name 'Retries and throws InvalidDataException when Get-BridgeImageBuffer receives a zero-byte HTTP 200 body' -Test {
+            $script:EmptyAttempt = 0
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Invoke-WebRequest -MockWith {
+                $script:EmptyAttempt++
+                return [pscustomobject]@{ Content = [byte[]]@() }
+            }
+
+            { Get-BridgeImageBuffer -Url 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-posidonia.php?empty' -TimeoutSec 5 } |
+                Should -Throw -ExceptionType ([System.IO.InvalidDataException]) -ExpectedMessage '*empty*'
+            $script:EmptyAttempt | Should -Be -ExpectedValue 3
+        }
     }
 }

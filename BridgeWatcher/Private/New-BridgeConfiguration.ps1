@@ -172,6 +172,31 @@ function Assert-BridgeConfigurationUrl {
 
 <#
 .SYNOPSIS
+Validates that an external configuration JSON object contains only supported top-level sections.
+
+.DESCRIPTION
+Rejects misspelled or unsupported top-level configuration keys outside Urls and Defaults so configuration typos fail fast instead of falling back to production defaults.
+
+.PARAMETER FileConfig
+The parsed PSCustomObject loaded from ConfigurationPath.
+#>
+function Assert-BridgeConfigurationOverrideTopLevel {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateNotNull()]
+        [PSCustomObject]$FileConfig
+    )
+
+    foreach ($topProp in $FileConfig.PSObject.Properties) {
+        if ($topProp.Name -notin @('Urls', 'Defaults')) {
+            throw [System.ArgumentException]::new("Unsupported top-level configuration section '$($topProp.Name)'. Expected only 'Urls' or 'Defaults'.", 'ConfigurationPath')
+        }
+    }
+}
+
+<#
+.SYNOPSIS
 Imports external JSON configuration overrides into a configuration object.
 
 .DESCRIPTION
@@ -211,6 +236,7 @@ function Import-BridgeConfigurationOverride {
     if ($null -eq $fileConfig -or $fileConfig.PSObject.BaseObject -isnot [System.Management.Automation.PSCustomObject]) {
         throw [System.ArgumentException]::new("Configuration file must contain a JSON object: $ConfigurationPath", 'ConfigurationPath')
     }
+    Assert-BridgeConfigurationOverrideTopLevel -FileConfig $fileConfig
     foreach ($section in @('Urls', 'Defaults')) {
         $sectionProp = $fileConfig.PSObject.Properties[$section]
         if ($null -eq $sectionProp -or $null -eq $sectionProp.Value) {

@@ -55,11 +55,12 @@ function Invoke-BridgeOpenedNotification {
             if ($null -ne $entry -and $Configuration.Statuses.Open -eq $entry.GefyraStatus) {
                 $entryTimestamp = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'Timestamp'
                 $entryImageUrl = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'ImageUrl'
+                $safeEntryImageUrl = Get-BridgeSanitizedDisplayUrl -Url $entryImageUrl -BaseUrl $Configuration.Urls.BaseImage
                 $logDetails = @"
 Γέφυρα        : $($entry.GefyraName)
 Κατάσταση     : $($entry.GefyraStatus)
 Χρονική στιγμή: $entryTimestamp
-Εικόνα        : $entryImageUrl
+Εικόνα        : $safeEntryImageUrl
 "@
                 $writeBridgeLogSplat = @{
                     Stage         = 'Ανάλυση'

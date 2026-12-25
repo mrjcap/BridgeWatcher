@@ -206,14 +206,20 @@ function Invoke-BridgeScheduledClosureNotification {
         $entry.ImageHash = $null
     }
     $failedHash = if ($entryHash) { $entryHash } else { $ocrDownloadedHash }
+    $baseImageUrl = $Notification.Configuration.Urls.BaseImage
+    $safeDisplayUrl = Get-BridgeSanitizedDisplayUrl -Url $EntryImageUrl -BaseUrl $baseImageUrl
+    $safeOcrMessage = $script:ErrorUrlSanitizeRegex.Replace(
+        [string]$ocrError.Exception.Message,
+        { param($match) Get-BridgeSanitizedDisplayUrl -Url $match.Value -BaseUrl $baseImageUrl }
+    )
     $writeBridgeLogSplat = @{
         Stage         = 'Σφάλμα'
-        Message       = "❌ Απέτυχε η OCR για $($entryImageUrl): $($ocrError.Exception.Message)"
+        Message       = "❌ Απέτυχε η OCR για $($safeDisplayUrl): $safeOcrMessage"
         Level         = 'Warning'
         WarningPrefix = 'OCR failure log write failed'
     }
     Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Notification.Configuration
-    Write-Warning -Message "OCR failed for $($entryImageUrl): $($ocrError.Exception.Message)"
+    Write-Warning -Message "OCR failed for $($safeDisplayUrl): $safeOcrMessage"
     if ($failedHash -and $failedHash -eq $notifiedHash) {
         return
     }
@@ -307,6 +313,7 @@ function Invoke-BridgeClosedNotification {
 
             $entryTimestamp = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'Timestamp'
             $entryImageUrl = Get-BridgeOptionalProperty -InputObject $entry -PropertyName 'ImageUrl'
+            $safeEntryImageUrl = Get-BridgeSanitizedDisplayUrl -Url $entryImageUrl -BaseUrl $Configuration.Urls.BaseImage
 
             switch ($entry.GefyraStatus) {
                 { $_ -in @($Configuration.Statuses.ClosedForMaintenance, $Configuration.Statuses.PermanentlyClosed) } {
@@ -316,7 +323,7 @@ function Invoke-BridgeClosedNotification {
                     $logDetails = @"
 🛑 $($statusText): $($entry.GefyraName)
 Χρονική στιγμή: $entryTimestamp
-Εικόνα: $entryImageUrl
+Εικόνα: $safeEntryImageUrl
 Μέθοδος: Άμεση ειδοποίηση (χωρίς OCR)
 "@
                     $writeBridgeLogSplat = @{
@@ -333,7 +340,7 @@ function Invoke-BridgeClosedNotification {
                     $logDetails = @"
 📸 Κλειστή με πρόγραμμα: $($entry.GefyraName)
 Χρονική στιγμή: $entryTimestamp
-📷 Εικόνα προς OCR: $entryImageUrl
+📷 Εικόνα προς OCR: $safeEntryImageUrl
 Μέθοδος: OCR + Ειδοποίηση
 "@
                     $writeBridgeLogSplat = @{
