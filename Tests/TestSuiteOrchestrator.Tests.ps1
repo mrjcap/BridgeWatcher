@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 
 Describe -Name 'Invoke-TestSuite Orchestrator' -Fixture {
     BeforeAll -Scriptblock {
@@ -60,6 +60,14 @@ Describe -Name 'Assigned' -Fixture {
 
             $unitNames = @($inventory.UnitFiles | ForEach-Object -Process { Split-Path -Path $_ -Leaf })
             $unitNames | Should -Not -Contain -ExpectedValue 'Integration.Tests.ps1'
+
+            $inventory.CoverageUnitFiles.Count | Should -BeGreaterThan -ExpectedValue 0
+            $inventory.StaticUnitFiles.Count | Should -BeGreaterThan -ExpectedValue 0
+            ($inventory.CoverageUnitFiles.Count + $inventory.StaticUnitFiles.Count) | Should -Be -ExpectedValue $inventory.UnitFiles.Count
+            Test-IsStaticNonCoverageTestFile -RelativePath 'Tests/Review/CognitiveComplexity.Tests.ps1' | Should -BeTrue
+            Test-IsStaticNonCoverageTestFile -RelativePath 'Tests/LinterCompliance.Tests.ps1' | Should -BeTrue
+            Test-IsStaticNonCoverageTestFile -RelativePath 'Tests/Review/UrlRedaction.Tests.ps1' | Should -BeFalse
+            Test-IsStaticNonCoverageTestFile -RelativePath 'Tests/BrandNewBehavioralFeature.Tests.ps1' | Should -BeFalse
         }
     }
 
@@ -69,6 +77,11 @@ Describe -Name 'Assigned' -Fixture {
             $workflow = Get-Content -LiteralPath $workflowPath -Raw
             $unitJob = [regex]::Match($workflow, '(?ms)^  unit-tests:\s*\n.*?(?=^  [\w-]+:|\z)').Value
             $unitJob | Should -Match -RegularExpression "(?m)^\s+TimingsPath\s*=\s*'\./Tests/test-timings\.seed\.json'\s*$"
+            $unitJob | Should -Match -RegularExpression "(?m)^\s+TestPartition\s*=\s*'Coverage'\s*$"
+            $staticJob = [regex]::Match($workflow, '(?ms)^  static-tests:\s*\n.*?(?=^  [\w-]+:|\z)').Value
+            $staticJob | Should -Match -RegularExpression "(?m)^\s+TimingsPath\s*=\s*'\./Tests/test-timings\.seed\.json'\s*$"
+            $staticJob | Should -Match -RegularExpression "(?m)^\s+TestPartition\s*=\s*'Static'\s*$"
+            $staticJob | Should -Match -RegularExpression '(?m)^\s+SkipCoverage\s*=\s*\$true\s*$'
             $workflow | Should -Match -RegularExpression "(?m)^\s+BRIDGEWATCHER_VERIFY_INVARIANTS:\s*'1'\s*$"
             $seedPath = Join-Path -Path $script:repoRoot -ChildPath 'Tests/test-timings.seed.json'
             (Get-HistoricalTestTiming -Path $seedPath).Count | Should -BeGreaterThan -ExpectedValue 0
@@ -277,6 +290,61 @@ Describe -Name 'Assigned' -Fixture {
                     -TestResultOutputPath $outJunit `
                     -CoverageThreshold 100
             } | Should -Throw -ExpectedMessage '*Shard inventory verification failed*'
+        }
+
+        It -Name 'Merges coverage-enabled shards alongside non-coverage static shards and rejects bundles with zero coverage shards' -Test {
+            $fakeRoot = Join-Path -Path $TestDrive -ChildPath 'mixed-proj'
+            $srcFile = Join-Path -Path $fakeRoot -ChildPath 'BridgeWatcher/Public/Test-Demo.ps1'
+            $tCov = Join-Path -Path $fakeRoot -ChildPath 'Tests/Behavioral.Tests.ps1'
+            $tStatic = Join-Path -Path $fakeRoot -ChildPath 'Tests/Review/Static.Tests.ps1'
+            $artifactsRoot = Join-Path -Path $TestDrive -ChildPath 'mixed-artifacts'
+            $src0 = Join-Path -Path $TestDrive -ChildPath 'mixed-raw-0'
+            $src1 = Join-Path -Path $TestDrive -ChildPath 'mixed-raw-1'
+            $null = New-Item -Path $src0, $src1 -ItemType Directory -Force
+
+            @{ Result = 'Passed'; PassedCount = 4; FailedCount = 0; SkippedCount = 0; NotRunCount = 0; TotalCount = 4; DurationMs = 900; FilesExecuted = 1 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path -Path $src0 -ChildPath 'summary.json') -Encoding utf8
+            @{ Result = 'Passed'; PassedCount = 6; FailedCount = 0; SkippedCount = 0; NotRunCount = 0; TotalCount = 6; DurationMs = 400; FilesExecuted = 1 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path -Path $src1 -ChildPath 'summary.json') -Encoding utf8
+            '<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="Cov0" tests="4" errors="0" failures="0" disabled="0" time="0.900"><testcase name="c" /></testsuite></testsuites>' | Set-Content -LiteralPath (Join-Path -Path $src0 -ChildPath 'junit.xml') -Encoding utf8
+            '<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="Static0" tests="6" errors="0" failures="0" disabled="0" time="0.400"><testcase name="s" /></testsuite></testsuites>' | Set-Content -LiteralPath (Join-Path -Path $src1 -ChildPath 'junit.xml') -Encoding utf8
+            '{"Tests/Behavioral.Tests.ps1": 0.9}' | Set-Content -LiteralPath (Join-Path -Path $src0 -ChildPath 'timings.json') -Encoding utf8
+            '{"Tests/Review/Static.Tests.ps1": 0.4}' | Set-Content -LiteralPath (Join-Path -Path $src1 -ChildPath 'timings.json') -Encoding utf8
+            @{ CommandsAnalyzed = 2; Commands = @(
+                @{ File = $srcFile; StartLine = 1; EndLine = 1; StartColumn = 1; EndColumn = 5; Function = 'Test-Demo'; Command = 'c1'; HitCount = 1 },
+                @{ File = $srcFile; StartLine = 2; EndLine = 2; StartColumn = 1; EndColumn = 5; Function = 'Test-Demo'; Command = 'c2'; HitCount = 1 }
+            ) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path -Path $src0 -ChildPath 'coverage-commands.json') -Encoding utf8
+
+            Write-ShardArtifactBundle -SourceDir $src0 -DestinationDir (Join-Path -Path $artifactsRoot -ChildPath 'shard-0') -ShardIndex 0 -ShardCount 2 -AssignedFiles @($tCov) -Root $fakeRoot
+            Write-ShardArtifactBundle -SourceDir $src1 -DestinationDir (Join-Path -Path $artifactsRoot -ChildPath 'shard-1') -ShardIndex 1 -ShardCount 2 -AssignedFiles @($tStatic) -Root $fakeRoot
+
+            $outCov = Join-Path -Path $TestDrive -ChildPath 'mixed-cov.xml'
+            $outJunit = Join-Path -Path $TestDrive -ChildPath 'mixed-junit.xml'
+            $outTimings = Join-Path -Path $TestDrive -ChildPath 'mixed-timings.json'
+            $res = Invoke-ShardArtifactMerge `
+                -ArtifactsRoot $artifactsRoot `
+                -ExpectedShardCount 2 `
+                -ExpectedFiles @($tCov, $tStatic) `
+                -Root $fakeRoot `
+                -CoverageOutputPath $outCov `
+                -TestResultOutputPath $outJunit `
+                -RecordTimingsPath $outTimings `
+                -CoverageThreshold 100
+
+            $res.PassedCount | Should -Be -ExpectedValue 10
+            $res.CoveragePercent | Should -Be -ExpectedValue 100
+            (Get-Content -LiteralPath $outTimings -Raw | ConvertFrom-Json).'Tests/Review/Static.Tests.ps1' | Should -Be -ExpectedValue 0.4
+
+            $noCovRoot = Join-Path -Path $TestDrive -ChildPath 'nocov-artifacts'
+            Write-ShardArtifactBundle -SourceDir $src1 -DestinationDir (Join-Path -Path $noCovRoot -ChildPath 'shard-0') -ShardIndex 0 -ShardCount 1 -AssignedFiles @($tStatic) -Root $fakeRoot
+            {
+                Invoke-ShardArtifactMerge `
+                    -ArtifactsRoot $noCovRoot `
+                    -ExpectedShardCount 1 `
+                    -ExpectedFiles @($tStatic) `
+                    -Root $fakeRoot `
+                    -CoverageOutputPath $outCov `
+                    -TestResultOutputPath $outJunit `
+                    -CoverageThreshold 100
+            } | Should -Throw -ExpectedMessage '*No coverage-enabled shard bundles*'
         }
     }
 }

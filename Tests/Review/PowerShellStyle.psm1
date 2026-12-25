@@ -74,20 +74,22 @@ Checks adjacent block comment placement, required SYNOPSIS and DESCRIPTION headi
 Function definition AST to inspect.
 .PARAMETER Block
 Token immediately preceding the function definition.
+.PARAMETER Path
+Display path associated with the parsed source.
 #>
 function Get-SingleFunctionHelpFinding {
-    param([FunctionDefinitionAst]$Function, $Block)
+    param([FunctionDefinitionAst]$Function, $Block, [string]$Path)
 
     $line = $Function.Extent.StartLineNumber
     if (-not (Test-AdjacentHelpBlock -Block $Block -StartLine $line)) {
-        [pscustomobject]@{ Line = $line; Rule = 'HelpPlacement'; Message = "$($Function.Name) needs a block comment immediately above its definition." }
+        [pscustomobject]@{ Path = $Path; Line = $line; Rule = 'HelpPlacement'; Message = "$($Function.Name) needs a block comment immediately above its definition." }
         return
     }
 
     $sections = Get-HelpCommentSectionMap -BlockText $Block.Text
     foreach ($heading in 'SYNOPSIS', 'DESCRIPTION') {
         if ($true -notin $sections[$heading]) {
-            [pscustomobject]@{ Line = $line; Rule = 'HelpSection'; Message = "$($Function.Name) needs nonblank .$heading text in its help block." }
+            [pscustomobject]@{ Path = $Path; Line = $line; Rule = 'HelpSection'; Message = "$($Function.Name) needs nonblank .$heading text in its help block." }
         }
     }
     foreach ($parameter in @($Function.Parameters) + @($Function.Body.ParamBlock.Parameters)) {
@@ -95,7 +97,7 @@ function Get-SingleFunctionHelpFinding {
         $name = $parameter.Name.VariablePath.UserPath
         $entries = $sections["PARAMETER $name"]
         if ($entries.Count -ne 1 -or -not $entries[0]) {
-            [pscustomobject]@{ Line = $line; Rule = 'HelpParameter'; Message = "$($Function.Name) needs exactly one nonblank .PARAMETER $name entry." }
+            [pscustomobject]@{ Path = $Path; Line = $line; Rule = 'HelpParameter'; Message = "$($Function.Name) needs exactly one nonblank .PARAMETER $name entry." }
         }
     }
 }
@@ -109,15 +111,43 @@ Checks placement before reading headings and parameter entries from the block. A
 Function definitions, including those in nested script blocks.
 .PARAMETER Tokens
 Tokens from the same parsed source.
+.PARAMETER Path
+Display path associated with the parsed source.
 #>
 function Get-FunctionHelpFinding {
-    param([array]$Functions, [Token[]]$Tokens)
+    param([array]$Functions, [Token[]]$Tokens, [string]$Path)
 
     $previousByOffset = Get-PreviousTokenByFunctionOffset -Tokens $Tokens
     foreach ($function in $Functions) {
         $block = $previousByOffset[$function.Extent.StartOffset]
-        Get-SingleFunctionHelpFinding -Function $function -Block $block
+        Get-SingleFunctionHelpFinding -Function $function -Block $block -Path $Path
     }
+}
+
+<#
+.SYNOPSIS
+Selects scoped function definitions matching an exact enclosing ScriptBlockAst or top-level scope.
+.DESCRIPTION
+Iterates candidate definitions directly without pipeline allocation and returns matching entries for the target scope.
+.PARAMETER Definitions
+Candidate function definition records registered under a command name.
+.PARAMETER Scope
+Enclosing ScriptBlockAst to match, or null to select top-level definitions.
+#>
+function Select-ScopedCommandDefinition {
+    param([object]$Definitions, [ScriptBlockAst]$Scope)
+
+    $matched = [System.Collections.Generic.List[object]]::new()
+    if ($null -eq $Scope) {
+        foreach ($def in $Definitions) {
+            if ($null -eq $def.Scope.Parent) { $matched.Add($def) }
+        }
+        return $matched.ToArray()
+    }
+    foreach ($def in $Definitions) {
+        if ($def.Scope -eq $Scope) { $matched.Add($def) }
+    }
+    return $matched.ToArray()
 }
 
 <#
@@ -135,16 +165,17 @@ Map from function names to scoped definition entries.
 function Resolve-LocalCommandDefinition {
     param([CommandAst]$Command, [string]$CommandName, [hashtable]$LocalDefinitions)
 
-    $key = $CommandName -replace '^(global|script|local|private):'
+    $colonIdx = $CommandName.IndexOf(':')
+    $key = if ($colonIdx -gt 0) { $CommandName -replace '^(global|script|local|private):' } else { $CommandName }
     $definitions = $LocalDefinitions[$key]
     if (-not $definitions) { return @() }
 
     for ($scope = $Command.Parent; $scope; $scope = $scope.Parent) {
         if ($scope -isnot [ScriptBlockAst]) { continue }
-        $visible = @($definitions | Where-Object -FilterScript { $_.Scope -eq $scope })
+        $visible = @(Select-ScopedCommandDefinition -Definitions $definitions -Scope $scope)
         if ($visible.Count -gt 0) { return $visible }
     }
-    return @($definitions | Where-Object -FilterScript { $null -eq $_.Scope.Parent })
+    return @(Select-ScopedCommandDefinition -Definitions $definitions -Scope $null)
 }
 
 <#
@@ -230,8 +261,14 @@ function Test-SwitchParameterName {
     if ($Parameters.ContainsKey($ParameterName)) {
         return [bool]$Parameters[$ParameterName]
     }
-    $candidates = @($Parameters.Keys | Where-Object -FilterScript { $_.StartsWith($ParameterName, [StringComparison]::OrdinalIgnoreCase) })
-    return ($candidates.Count -eq 1 -and [bool]$Parameters[$candidates[0]])
+    $matchedKey = $null
+    foreach ($key in $Parameters.Keys) {
+        if ($key.StartsWith($ParameterName, [StringComparison]::OrdinalIgnoreCase)) {
+            if ($null -ne $matchedKey) { return $false }
+            $matchedKey = $key
+        }
+    }
+    return ($null -ne $matchedKey -and [bool]$Parameters[$matchedKey])
 }
 
 <#
@@ -271,9 +308,11 @@ Command AST being checked.
 Resolved command name for error messages.
 .PARAMETER Parameters
 Parameter switch map for the command.
+.PARAMETER Path
+Display path associated with the parsed source.
 #>
 function Get-CommandPositionalArgumentFinding {
-    param([CommandAst]$Command, [string]$CommandName, [hashtable]$Parameters)
+    param([CommandAst]$Command, [string]$CommandName, [hashtable]$Parameters, [string]$Path)
 
     $elements = $Command.CommandElements
     for ($index = 1; $index -lt $elements.Count; $index++) {
@@ -286,6 +325,7 @@ function Get-CommandPositionalArgumentFinding {
         }
         if ($element -is [VariableExpressionAst] -and $element.Splatted) { continue }
         [pscustomobject]@{
+            Path     = $Path
             Line     = $element.Extent.StartLineNumber
             Rule     = 'PositionalArgument'
             Message  = "Use a named argument or splat for $CommandName (column $($element.Extent.StartColumnNumber))."
@@ -294,6 +334,8 @@ function Get-CommandPositionalArgumentFinding {
         }
     }
 }
+
+$script:DynamicCommandPathChars = [char[]]@('[', ']', '*', '?', '/')
 
 <#
 .SYNOPSIS
@@ -306,23 +348,25 @@ Command ASTs from the source being checked.
 Map from repository function names to definitions with their lexical scope and parameter flags.
 .PARAMETER RuntimeParameters
 Cache of command metadata and failed lookups for this scan.
+.PARAMETER Path
+Display path associated with the parsed source.
 #>
 function Get-PositionalCommandFinding {
-    param([array]$Commands, [hashtable]$LocalDefinitions, [hashtable]$RuntimeParameters)
+    param([array]$Commands, [hashtable]$LocalDefinitions, [hashtable]$RuntimeParameters, [string]$Path)
 
     foreach ($command in $Commands) {
         if ($command.CommandElements.Count -lt 2) { continue }
         $name = $command.GetCommandName()
-        if (-not $name -or $name -match '[\[\]*?/]') { continue }
+        if ([string]::IsNullOrEmpty($name) -or $name.IndexOfAny($script:DynamicCommandPathChars) -ge 0) { continue }
 
         $resolved = Resolve-CommandParameterMap -Command $command -CommandName $name -LocalDefinitions $LocalDefinitions -RuntimeParameters $RuntimeParameters
         if ($resolved.Ambiguous) {
-            [pscustomobject]@{ Line = $command.Extent.StartLineNumber; Rule = 'CommandAmbiguity'; Message = "Multiple definitions of $name are in scope; cannot check its arguments." }
+            [pscustomobject]@{ Path = $Path; Line = $command.Extent.StartLineNumber; Rule = 'CommandAmbiguity'; Message = "Multiple definitions of $name are in scope; cannot check its arguments." }
             continue
         }
         if ($null -eq $resolved.Parameters) { continue }
 
-        Get-CommandPositionalArgumentFinding -Command $command -CommandName $name -Parameters $resolved.Parameters
+        Get-CommandPositionalArgumentFinding -Command $command -CommandName $name -Parameters $resolved.Parameters -Path $Path
     }
 }
 
@@ -364,11 +408,19 @@ function Get-FunctionParameterMap {
     param([FunctionDefinitionAst]$Function)
 
     $map = @{ Verbose = $true; Debug = $true; WhatIf = $true; Confirm = $true; vb = $true; db = $true; wi = $true; cf = $true }
-    foreach ($parameter in @($Function.Parameters) + @($Function.Body.ParamBlock.Parameters)) {
-        if ($null -eq $parameter) { continue }
-        $isSwitch = $parameter.StaticType -eq [switch]
-        $map[$parameter.Name.VariablePath.UserPath] = $isSwitch
-        Add-ParameterAliasEntry -Map $map -Parameter $parameter -IsSwitch $isSwitch
+    if ($null -ne $Function.Parameters) {
+        foreach ($parameter in $Function.Parameters) {
+            $isSwitch = $parameter.StaticType -eq [switch]
+            $map[$parameter.Name.VariablePath.UserPath] = $isSwitch
+            Add-ParameterAliasEntry -Map $map -Parameter $parameter -IsSwitch $isSwitch
+        }
+    }
+    if ($null -ne $Function.Body.ParamBlock) {
+        foreach ($parameter in $Function.Body.ParamBlock.Parameters) {
+            $isSwitch = $parameter.StaticType -eq [switch]
+            $map[$parameter.Name.VariablePath.UserPath] = $isSwitch
+            Add-ParameterAliasEntry -Map $map -Parameter $parameter -IsSwitch $isSwitch
+        }
     }
     return $map
 }
@@ -389,15 +441,21 @@ function Register-FunctionDefinition {
     param([array]$Functions, [ScriptBlockAst]$Ast, [hashtable]$LocalDefinitions)
 
     foreach ($function in $Functions) {
-        $name = $function.Name -replace '^(global|script|local|private):'
+        $colonIdx = $function.Name.IndexOf(':')
+        $name = if ($colonIdx -gt 0) { $function.Name -replace '^(global|script|local|private):' } else { $function.Name }
         $scope = $function.Parent
-        if ($function.Name -match '^(global|script):') {
+        if ($colonIdx -gt 0 -and $function.Name -match '^(global|script):') {
             $scope = $Ast
         } else {
             while ($scope -isnot [ScriptBlockAst]) { $scope = $scope.Parent }
         }
         $map = Get-FunctionParameterMap -Function $function
-        $LocalDefinitions[$name] += @(@{ Scope = $scope; Parameters = $map })
+        $list = $LocalDefinitions[$name]
+        if ($null -eq $list) {
+            $list = [System.Collections.Generic.List[object]]::new()
+            $LocalDefinitions[$name] = $list
+        }
+        $list.Add(@{ Scope = $scope; Parameters = $map })
     }
 }
 
@@ -469,13 +527,8 @@ function Get-PowerShellStyleFinding {
 
     foreach ($parsed in $parsedFiles) {
         $commands = $parsed.Ast.FindAll({ $args[0] -is [CommandAst] }, $true)
-        $findings = @(
-            Get-FunctionHelpFinding -Functions $parsed.Functions -Tokens $parsed.Tokens
-            Get-PositionalCommandFinding -Commands $commands -LocalDefinitions $localDefinitions -RuntimeParameters $runtimeParameters
-        )
-        foreach ($finding in $findings) {
-            $finding | Add-Member -NotePropertyName Path -NotePropertyValue $parsed.Path -PassThru
-        }
+        Get-FunctionHelpFinding -Functions $parsed.Functions -Tokens $parsed.Tokens -Path $parsed.Path
+        Get-PositionalCommandFinding -Commands $commands -LocalDefinitions $localDefinitions -RuntimeParameters $runtimeParameters -Path $parsed.Path
     }
 }
 
@@ -568,7 +621,7 @@ function Get-TrackedPowerShellPath {
 .SYNOPSIS
 Runs PSScriptAnalyzer with BridgeWatcher's path and severity policy.
 .DESCRIPTION
-Uses the supplied path inventory. Reports Error, Warning, and Information except under scripts/, where only Error and Warning apply.
+Uses the supplied path inventory and pre-loads PSScriptAnalyzerSettings.psd1 once. Reports Error, Warning, and Information except under scripts/, where only Error and Warning apply.
 .PARAMETER RepositoryRoot
 Directory containing the files and PSScriptAnalyzer settings.
 .PARAMETER Paths
@@ -581,11 +634,23 @@ function Invoke-PowerShellPolicyLint {
         [Parameter(Mandatory)][string[]]$Paths
     )
 
-    $settings = Join-Path -Path $RepositoryRoot -ChildPath 'PSScriptAnalyzerSettings.psd1'
+    $settingsPath = Join-Path -Path $RepositoryRoot -ChildPath 'PSScriptAnalyzerSettings.psd1'
+    $settings = Import-PowerShellDataFile -LiteralPath $settingsPath
+    $scriptFiles = [System.Collections.Generic.List[string]]::new()
+    $defaultFiles = [System.Collections.Generic.List[string]]::new()
     foreach ($path in $Paths) {
-        $severity = if ($path -like 'scripts/*') { 'Error', 'Warning' } else { 'Error', 'Warning', 'Information' }
         $file = Join-Path -Path $RepositoryRoot -ChildPath $path
-        Invoke-ScriptAnalyzer -Path $file -Settings $settings -Severity $severity -ErrorAction Stop
+        if ($path -like 'scripts/*') {
+            $scriptFiles.Add($file)
+        } else {
+            $defaultFiles.Add($file)
+        }
+    }
+    if ($scriptFiles.Count -gt 0) {
+        $scriptFiles | Invoke-ScriptAnalyzer -Settings $settings -Severity @('Error', 'Warning') -ErrorAction Stop
+    }
+    if ($defaultFiles.Count -gt 0) {
+        $defaultFiles | Invoke-ScriptAnalyzer -Settings $settings -Severity @('Error', 'Warning', 'Information') -ErrorAction Stop
     }
 }
 

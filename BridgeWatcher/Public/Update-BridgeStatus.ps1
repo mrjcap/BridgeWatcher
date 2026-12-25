@@ -7,6 +7,10 @@ $script:PendingCheckpointBySnapshot = [System.Collections.Generic.Dictionary[str
 $script:PendingPathHashByKey = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
 $script:PendingJournalPathByKey = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
 $script:PendingClearedByLastExport = $null
+$script:UnixToolSourceCache = @{}
+$script:UnixCurrentUid = $null
+$script:UnixFileModeType = 'System.IO.UnixFileMode' -as [type]
+$script:UseNativeUnixFileMode = $null -ne $script:UnixFileModeType
 
 <#
 .SYNOPSIS
@@ -178,6 +182,61 @@ function Get-BridgePendingCheckpointDirectory {
 
 <#
 .SYNOPSIS
+Resolves and caches the executable path for a Unix system utility.
+
+.DESCRIPTION
+Queries Get-Command once per utility name and caches the resolved source (or $null when unavailable) to avoid repeated PATH lookups on every poll.
+
+.PARAMETER Name
+The Unix utility executable name to resolve (for example, stat, id, or chmod).
+#>
+function Get-BridgeUnixToolSource {
+    [CmdletBinding()]
+    [OutputType([object])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Name
+    )
+    if ($script:UnixToolSourceCache.ContainsKey($Name)) {
+        return $script:UnixToolSourceCache[$Name]
+    }
+    $cmd = Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $cmd) {
+        return $null
+    }
+    $script:UnixToolSourceCache[$Name] = $cmd.Source
+    return $cmd.Source
+}
+
+<#
+.SYNOPSIS
+Returns and caches the effective Unix user ID for the current process.
+
+.DESCRIPTION
+Invokes the resolved id utility once per process and caches the parsed numeric UID so repeated path ownership checks avoid spawning id on every call.
+
+.PARAMETER IdSource
+The resolved executable path or invocable source for the Unix id utility.
+#>
+function Get-BridgeCurrentUnixUid {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNull()][object]$IdSource
+    )
+    if ($null -ne $script:UnixCurrentUid) {
+        return $script:UnixCurrentUid
+    }
+    $uidOutput = (& $IdSource -u 2>$null) -join ''
+    $parsedUid = 0
+    if (-not [int]::TryParse($uidOutput.Trim(), [ref]$parsedUid)) {
+        return $null
+    }
+    $script:UnixCurrentUid = $parsedUid
+    return $parsedUid
+}
+
+<#
+.SYNOPSIS
 Reads Unix owner UID, current UID, and octal permission mode for a filesystem path when Unix utilities are available.
 
 .DESCRIPTION
@@ -195,36 +254,35 @@ function Get-BridgeUnixPathMeta {
     if ($script:IsWindowsPlatform) {
         return $null
     }
-    $statCmd = Get-Command -Name 'stat' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    $idCmd = Get-Command -Name 'id' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($null -eq $statCmd -or $null -eq $idCmd) {
+    $statSource = Get-BridgeUnixToolSource -Name 'stat'
+    $idSource = Get-BridgeUnixToolSource -Name 'id'
+    if ($null -eq $statSource -or $null -eq $idSource) {
         return $null
     }
     $fullPath = [System.IO.Path]::GetFullPath($Path)
-    $statOutput = (& $statCmd.Source -c '%u:%a' $fullPath 2>$null) -join ''
+    $statOutput = (& $statSource -c '%u:%a' $fullPath 2>$null) -join ''
     if ([string]::IsNullOrWhiteSpace($statOutput)) {
-        $statOutput = (& $statCmd.Source -f '%u:%Lp' $fullPath 2>$null) -join ''
+        $statOutput = (& $statSource -f '%u:%Lp' $fullPath 2>$null) -join ''
     }
-    $uidOutput = (& $idCmd.Source -u 2>$null) -join ''
+    $currentUid = Get-BridgeCurrentUnixUid -IdSource $idSource
     $parts = $statOutput.Trim() -split ':'
     $ownerUid = 0
-    $currentUid = 0
-    if ($parts.Count -ne 2 -or -not [int]::TryParse($parts[0], [ref]$ownerUid) -or -not [int]::TryParse($uidOutput.Trim(), [ref]$currentUid)) {
+    if ($parts.Count -ne 2 -or -not [int]::TryParse($parts[0], [ref]$ownerUid) -or $null -eq $currentUid) {
         return [PSCustomObject]@{ OwnerUid = -1; CurrentUid = 0; Mode = 0x1FF }
     }
     return [PSCustomObject]@{
         OwnerUid   = $ownerUid
-        CurrentUid = $currentUid
+        CurrentUid = [int]$currentUid
         Mode       = [System.Convert]::ToInt32($parts[1], 8)
     }
 }
 
 <#
 .SYNOPSIS
-Applies restrictive Unix file or directory permissions when chmod is available.
+Applies restrictive Unix file or directory permissions natively via .NET or via chmod when unavailable.
 
 .DESCRIPTION
-Restricts pending checkpoint directories and journal files to owner-only access on Unix platforms.
+Restricts pending checkpoint directories and journal files to owner-only access on Unix platforms using System.IO.File.SetUnixFileMode when supported, falling back to chmod.
 
 .PARAMETER Path
 The filesystem path to restrict.
@@ -243,10 +301,17 @@ function Set-BridgePrivatePathMode {
     if ($script:IsWindowsPlatform) {
         return
     }
-    $chmodCmd = Get-Command -Name 'chmod' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($null -ne $chmodCmd) {
-        $fullPath = [System.IO.Path]::GetFullPath($Path)
-        $null = & $chmodCmd.Source $Mode $fullPath 2>$null
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    if ($script:UseNativeUnixFileMode) {
+        if ([System.IO.File]::Exists($fullPath) -or [System.IO.Directory]::Exists($fullPath)) {
+            $unixMode = [System.Enum]::ToObject($script:UnixFileModeType, [System.Convert]::ToInt32($Mode, 8))
+            [System.IO.File]::SetUnixFileMode($fullPath, $unixMode)
+        }
+        return
+    }
+    $chmodSource = Get-BridgeUnixToolSource -Name 'chmod'
+    if ($null -ne $chmodSource) {
+        $null = & $chmodSource $Mode $fullPath 2>$null
     }
 }
 
