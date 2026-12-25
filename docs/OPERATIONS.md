@@ -2,7 +2,10 @@
 
 ## 1. Recovery and business continuity (F-11)
 
-BridgeWatcher is stateless. Recovery is a fresh container deploy from the published image.
+BridgeWatcher requires no database. Recovery is a fresh container deploy from the published image, preserving
+the `/app/logs` volume (latest JSON snapshot and logs) and the `/app/checkpoints` volume
+(`BRIDGEWATCHER_PENDING_DIR=/app/checkpoints`, durable `.pending.json` fallback checkpoints that prevent
+duplicate alerts if a snapshot write fails before a restart).
 
 ### Recovery procedure
 
@@ -22,14 +25,17 @@ chmod 600 /opt/bridgewatcher/secrets/api_key \
 # 3. Deploy
 docker run -d \
   --name bridgewatcher \
-  --no-new-privileges \
+  --security-opt=no-new-privileges:true \
+  --cap-drop=ALL \
   --read-only \
   --tmpfs /tmp:rw,noexec,nosuid \
   --memory=256m \
   --cpus=0.5 \
   --restart=unless-stopped \
+  -e BRIDGEWATCHER_PENDING_DIR=/app/checkpoints \
   -v /opt/bridgewatcher/secrets:/run/secrets:ro \
   -v log-data:/app/logs \
+  -v checkpoint-data:/app/checkpoints \
   mrjcap/bridgewatcher:latest
 ```
 
@@ -37,10 +43,10 @@ docker run -d \
 
 | Metric | Target | Notes |
 | --- | --- | --- |
-| RPO | Last JSON snapshot | Data is re-fetched on restart |
+| RPO | Last JSON snapshot or pending checkpoint | Live status is re-fetched on restart |
 | RTO | ~5 minutes | Pull image and start container |
 
-No database restore or state migration is required.
+No database restore or schema migration is required.
 
 ---
 
@@ -48,14 +54,17 @@ No database restore or state migration is required.
 
 ```bash
 docker run \
-  --no-new-privileges \
+  --security-opt=no-new-privileges:true \
+  --cap-drop=ALL \
   --read-only \
   --tmpfs /tmp:rw,noexec,nosuid \
   --memory=256m \
   --cpus=0.5 \
   --restart=unless-stopped \
+  -e BRIDGEWATCHER_PENDING_DIR=/app/checkpoints \
   -v /path/to/secrets:/run/secrets:ro \
   -v log-data:/app/logs \
+  -v checkpoint-data:/app/checkpoints \
   mrjcap/bridgewatcher:latest
 ```
 
@@ -63,20 +72,21 @@ docker run \
 
 | Flag | Purpose |
 | --- | --- |
-| `--no-new-privileges` | Blocks `setuid`/`setgid` escalation |
+| `--security-opt=no-new-privileges:true` | Blocks privilege escalation via `setuid`/`setgid` or file capabilities |
+| `--cap-drop=ALL` | Drops all Linux kernel capabilities |
 | `--read-only` | Makes root filesystem immutable |
-| `--tmpfs /tmp:rw,noexec,nosuid` | Writable `/tmp` without exec |
+| `--tmpfs /tmp:rw,noexec,nosuid` | Writable `/tmp` without exec or setuid |
 | `--memory=256m` | Caps memory to prevent DoS |
 | `--cpus=0.5` | Limits CPU to half a core |
 | `--restart=unless-stopped` | Auto-restart on crash |
+| `-e BRIDGEWATCHER_PENDING_DIR=/app/checkpoints` | Directs durable fallback checkpoints to the mounted private volume |
 | `-v ...:/run/secrets:ro` | Mount secrets read-only |
 | `-v log-data:/app/logs` | Writable volume for logs and state snapshots |
+| `-v checkpoint-data:/app/checkpoints` | Owner-only (`0700`) volume for durable `.pending.json` fallback checkpoints |
 
 ### Additional hardening (optional)
 
 ```bash
---security-opt=no-new-privileges:true
---cap-drop=ALL
 --pids-limit=64
 ```
 
@@ -86,7 +96,8 @@ docker run \
 
 ### Current behavior
 
-BridgeWatcher writes daily rotating `.log` files inside the container filesystem.
+BridgeWatcher writes daily rotating `.log` files to `/app/logs` (or `$BRIDGEWATCHER_OUT`) on the mounted
+log volume while keeping the container root filesystem read-only.
 
 ### Recommended: syslog forwarding
 

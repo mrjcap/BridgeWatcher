@@ -19,7 +19,7 @@ control A.8.26 (Application Security Requirements).
 | --- | --- |
 | All API calls must use `try/catch` blocks | Implemented in all HTTP-calling functions |
 | Errors must use structured `ErrorRecord` objects | `New-BridgeResult` pattern with error codes |
-| API failures must not expose credentials | URLs in error records contain no API keys |
+| API failures must not expose credentials | Untrusted URLs pass through `Get-BridgeSanitizedDisplayUrl` |
 | Errors must be logged with severity level | `Write-BridgeLog` with Warning/Error levels |
 
 ## 3. Credential handling
@@ -27,9 +27,9 @@ control A.8.26 (Application Security Requirements).
 | Requirement | Implementation |
 | --- | --- |
 | API keys must not appear in URLs | `X-Goog-Api-Key` HTTP header |
-| Credentials from Docker secrets or env vars | `/run/secrets/` mount pattern |
+| Credentials from Docker secrets or env vars | `/run/secrets/` mount pattern in `run.ps1` |
 | Credential params have suppression justification | `SuppressMessageAttribute` on all key params |
-| Credentials must never be logged | Logging excludes credential values |
+| Credentials and userinfo must never be logged | `Get-BridgeSanitizedDisplayUrl` enforced by `UrlRedaction.Tests.ps1` |
 
 ## 4. Transport security
 
@@ -51,16 +51,19 @@ The HTTPS requirement covers `Source`, `BaseImage`, `OCRApi`, and `PushoverApi`.
 
 | Requirement | Implementation |
 | --- | --- |
-| JSON writes must be atomic | Replace an existing snapshot with a backup; move the temp file for a new snapshot |
+| JSON writes must be atomic and serialized | `Wait-BridgePathLock`, temp file with `fsync`, and `File.Replace` |
 | Status files must be validated on read | `Test-Path` and JSON parse validation |
-| Previous status must survive process restart | Persisted to JSON snapshot file |
+| State must survive restarts and I/O errors | JSON snapshot plus owner-only (`0700`/`0600`) `.pending.json` |
+| Pending checkpoints reject tampered paths | `Test-BridgeOwnedPrivatePath` blocks symlinks and foreign owners |
 
 ## 6. Container security
 
 | Requirement | Implementation |
 | --- | --- |
-| Container must run as non-root | `USER appuser` (UID 99) |
-| Image must strip setuid/setgid binaries | `chmod a-s` in Dockerfile |
+| Container must run as non-root | `USER appuser` (UID 99) in `Docker/Dockerfile` |
+| Runtime must block privilege escalation | `no-new-privileges:true` and `cap_drop: [ALL]` in compose |
+| Root filesystem must be immutable | `--read-only` with `--tmpfs /tmp:rw,noexec,nosuid` |
+| Private checkpoint directory permissions | `/app/checkpoints` mode `0700`, UID 99 (`BRIDGEWATCHER_PENDING_DIR`) |
 | Unnecessary ports must not be exposed | No EXPOSE directives active |
 | Health check must validate output freshness | HEALTHCHECK with 10-minute threshold |
 
@@ -75,4 +78,4 @@ for publicly accessible bridge status data.
 
 ---
 
-Last reviewed: 2026-06-26. Review frequency: annually or when architecture changes.
+Last reviewed: 2026-12-25. Review frequency: annually or when architecture changes.
