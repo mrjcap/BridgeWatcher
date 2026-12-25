@@ -20,7 +20,7 @@ function Assert-BridgePushoverResponse {
     }
     $statusVal = Get-BridgeOptionalProperty -InputObject $Response -PropertyName 'status'
     $parsedStatus = 0
-    if ($null -eq $statusVal -or -not [int]::TryParse([string]$statusVal, [ref]$parsedStatus)) {
+    if ($null -eq $statusVal -or -not [int]::TryParse([string]$statusVal, [System.Globalization.NumberStyles]::Integer, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedStatus)) {
         throw [System.IO.InvalidDataException]::new("Pushover API response returned an invalid status '$statusVal'.")
     }
     if ($parsedStatus -eq 0) {

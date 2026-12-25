@@ -74,11 +74,58 @@ if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
 cat > "$EXPORTED_CONFIG" <<'EOF'
 output:
   elasticsearch:
-    protocol: http
+    protocol: HTTP
     hosts: [elasticsearch:9200]
 EOF
 if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
 [[ $output == 'Elasticsearch requires HTTPS.' ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
+    hosts:
+    - HTTP://plain.example.test:9200
+EOF
+if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
+[[ $output == 'Elasticsearch requires HTTPS.' ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
+    hosts:
+    - plain.example.test:9200
+EOF
+if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
+[[ $output == 'Elasticsearch requires HTTPS.' ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
+    hosts:
+    - https://es1.example.test:9200
+    - es2.example.test:9200
+EOF
+if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
+[[ $output == 'Elasticsearch requires HTTPS.' ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
+    protocol: https
+    hosts:
+    - http://plain.example.test:9200
+EOF
+if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
+[[ $output == 'Elasticsearch requires HTTPS.' ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
+    protocol: https
+    hosts:
+    - es.example.test:9200
+EOF
+[[ $(ELASTICSEARCH_PROTOCOL=https bash "$start") == started ]]
 
 cat > "$EXPORTED_CONFIG" <<'EOF'
 output:

@@ -159,6 +159,7 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
         @{ Case = 'null'; Body = $null; Expected = '*empty response payload*' }
         @{ Case = 'missing status'; Body = @{ request = 'abc' }; Expected = '*invalid status*' }
         @{ Case = 'non-numeric status'; Body = @{ status = 'ok' }; Expected = '*invalid status*' }
+        @{ Case = 'boolean status'; Body = @{ status = $true }; Expected = '*invalid status*' }
         @{ Case = 'unexpected status 2'; Body = @{ status = 2 }; Expected = '*unexpected status*' }
     ) -Test {
         Mock -CommandName Invoke-RestMethod -MockWith { return $Body }.GetNewClosure()
