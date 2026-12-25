@@ -33,7 +33,7 @@ subsystems.
 
 All checks use pinned `tla2tools.jar v1.7.4`
 (SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`)
-with `-workers 1 -fp 0 -lncheck final`:
+with `-workers 1 -fp 0 -lncheck final -coverage 1` (enforcing zero dead actions):
 
 ```bash
 node spec/verify.mjs --tlc

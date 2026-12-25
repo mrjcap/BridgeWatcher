@@ -15,9 +15,11 @@ PASS_COUNT=0
 FAIL_COUNT=0
 
 cleanup() {
-  docker rm -f "$APP" "$SRV" >/dev/null 2>&1 || true
-  docker network rm "$NET" >/dev/null 2>&1 || true
+  local rc=$?
+  timeout 15 docker rm -f "$APP" "$SRV" >/dev/null 2>&1 || true
+  timeout 15 docker network rm "$NET" >/dev/null 2>&1 || true
   rm -rf "$WORK"
+  return "$rc"
 }
 trap cleanup EXIT
 
@@ -112,6 +114,56 @@ YAML
     record_result 1 "Filebeat-04: real container rejects plaintext http:// inside exported ES YAML" "rc=$rc out=$out"
   fi
 
+  cat > "$WORK/upper-es.yml" <<'YAML'
+filebeat.inputs:
+  - type: filestream
+    id: bridgewatcher-logs
+    paths:
+      - /var/log/bridgewatcher/*.log
+output.elasticsearch:
+  hosts: ["HTTP://plain-es.example.test:9200"]
+YAML
+  chmod 0644 "$WORK/upper-es.yml"
+  rc=0
+  out=$(docker run --rm --user root --read-only \
+    --security-opt no-new-privileges:true --cap-drop ALL \
+    --tmpfs /usr/share/filebeat/logs --tmpfs /usr/share/filebeat/data \
+    -v "$WORK/upper-es.yml:/usr/share/filebeat/filebeat.yml:ro" \
+    -v "$ROOT/Docker/check-endpoint.sh:/usr/share/filebeat/check-endpoint.sh:ro" \
+    -v "$ROOT/Docker/start-filebeat.sh:/usr/share/filebeat/start-filebeat.sh:ro" \
+    -e ELASTICSEARCH_PROTOCOL=https \
+    "$FILEBEAT_IMAGE" /bin/bash /usr/share/filebeat/start-filebeat.sh 2>&1) || rc=$?
+  if [[ "$rc" -ne 0 && "$out" == *"HTTPS"* ]]; then
+    record_result 0 "Filebeat-04b: real container rejects uppercase HTTP:// inside exported ES YAML"
+  else
+    record_result 1 "Filebeat-04b: real container rejects uppercase HTTP:// inside exported ES YAML" "rc=$rc out=$out"
+  fi
+
+  cat > "$WORK/schemeless-es.yml" <<'YAML'
+filebeat.inputs:
+  - type: filestream
+    id: bridgewatcher-logs
+    paths:
+      - /var/log/bridgewatcher/*.log
+output.elasticsearch:
+  hosts: ["plain-es.example.test:9200"]
+YAML
+  chmod 0644 "$WORK/schemeless-es.yml"
+  rc=0
+  out=$(docker run --rm --user root --read-only \
+    --security-opt no-new-privileges:true --cap-drop ALL \
+    --tmpfs /usr/share/filebeat/logs --tmpfs /usr/share/filebeat/data \
+    -v "$WORK/schemeless-es.yml:/usr/share/filebeat/filebeat.yml:ro" \
+    -v "$ROOT/Docker/check-endpoint.sh:/usr/share/filebeat/check-endpoint.sh:ro" \
+    -v "$ROOT/Docker/start-filebeat.sh:/usr/share/filebeat/start-filebeat.sh:ro" \
+    -e ELASTICSEARCH_PROTOCOL=https \
+    "$FILEBEAT_IMAGE" /bin/bash /usr/share/filebeat/start-filebeat.sh 2>&1) || rc=$?
+  if [[ "$rc" -ne 0 && "$out" == *"HTTPS"* ]]; then
+    record_result 0 "Filebeat-04c: real container rejects schemeless ES host without protocol: https"
+  else
+    record_result 1 "Filebeat-04c: real container rejects schemeless ES host without protocol: https" "rc=$rc out=$out"
+  fi
+
   cat > "$WORK/es-disabled.yml" <<'YAML'
 filebeat.inputs:
   - type: filestream
@@ -185,6 +237,13 @@ FIX = Path('/fixtures')
 REC = Path('/records')
 PNG = (FIX / 'poseidonia-schedule.png').read_bytes()
 HOST = os.environ['PARITY_HOST']
+COUNTS = {}
+
+def record_hit(path):
+    COUNTS[path] = COUNTS.get(path, 0) + 1
+    tmp = REC / 'counts.json.tmp'
+    tmp.write_text(json.dumps(COUNTS, sort_keys=True), encoding='utf-8')
+    tmp.replace(REC / 'counts.json')
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -201,6 +260,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
+        record_hit(parsed.path)
         if parsed.path == '/__probe':
             self._send(200, b'ok', 'text/plain')
             return
@@ -209,9 +269,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == '/dioriga/redirect.php':
             self.send_response(302)
-            self.send_header('Location', f'https://{HOST}:8443/dioriga/good.php')
+            self.send_header('Location', f'https://{HOST}:8443/dioriga/redirect-target.php')
             self.send_header('Content-Length', '0')
             self.end_headers()
+            return
+        if parsed.path == '/dioriga/redirect-target.php':
+            self._send(200, PNG, 'image/png')
             return
         if parsed.path == '/dioriga/good.php':
             self._send(200, PNG, 'text/plain; charset=iso-8859-1')
@@ -220,6 +283,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlsplit(self.path)
+        record_hit(parsed.path)
         length = int(self.headers.get('Content-Length') or 0)
         _ = self.rfile.read(length) if length > 0 else b''
         if parsed.path == '/pushover-status0':
@@ -238,6 +302,7 @@ ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 ctx.load_cert_chain('/tls/server.pem', '/tls/server.key')
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+(REC / 'counts.json').write_text('{}', encoding='utf-8')
 (REC / 'ready').write_text('ok', encoding='utf-8')
 srv.serve_forever()
 PY
@@ -268,9 +333,8 @@ $modPath = '/home/appuser/scripts/modules/BridgeWatcher/BridgeWatcher.psd1'
 Import-Module -Name $modPath -Force
 $mod = Get-Module -Name 'BridgeWatcher'
 $baseHost = $env:PARITY_HOST
-$results = @()
 
-function Run-Check {
+function Invoke-ParityCheck {
     param([string]$Name, [scriptblock]$Body)
     try {
         & $Body
@@ -280,23 +344,25 @@ function Run-Check {
     }
 }
 
-Run-Check 'BW-01: Pushover HTTP 200 status=0 fails stop over real TLS 1.2+' {
+Invoke-ParityCheck 'BW-01: Pushover HTTP 200 status=0 fails stop over real TLS 1.2+' {
     $cfg = New-BridgeConfiguration -BaseUrl "https://${baseHost}:8443/dioriga" -PushoverApiUrl "https://${baseHost}:8443/pushover-status0" -LogDirectory '/tmp/bw-logs'
-    $threw = $false
+    $caughtErr = $null
     try {
         Send-BridgePushover -PoUserKey 'u' -PoApiKey 't' -Message 'hello' -Configuration $cfg -Confirm:$false
     } catch {
-        $threw = $true
+        $caughtErr = $_
     }
-    if (-not $threw) { throw 'Pushover HTTP 200 status=0 succeeded silently' }
+    if ($null -eq $caughtErr -or $caughtErr.FullyQualifiedErrorId -notlike 'PushoverSendError*' -or $caughtErr.Exception.Message -notmatch 'status=0.*application token is invalid') {
+        throw "Expected PushoverSendError with status=0 detail on HTTP 200 status=0, got: $caughtErr"
+    }
 }
 
-Run-Check 'BW-02: Pushover HTTP 200 status=1 succeeds over real TLS 1.2+' {
+Invoke-ParityCheck 'BW-02: Pushover HTTP 200 status=1 succeeds over real TLS 1.2+' {
     $cfg = New-BridgeConfiguration -BaseUrl "https://${baseHost}:8443/dioriga" -PushoverApiUrl "https://${baseHost}:8443/pushover-status1" -LogDirectory '/tmp/bw-logs'
     Send-BridgePushover -PoUserKey 'u' -PoApiKey 't' -Message 'hello' -Configuration $cfg -Confirm:$false
 }
 
-Run-Check 'BW-03: Zero-byte HTTP 200 image fails stop with InvalidDataException in Get-BridgeImageBuffer over real TLS' {
+Invoke-ParityCheck 'BW-03: Zero-byte HTTP 200 image fails stop with InvalidDataException in Get-BridgeImageBuffer over real TLS' {
     $threwInvalid = $false
     try {
         $null = & $mod {
@@ -309,7 +375,7 @@ Run-Check 'BW-03: Zero-byte HTTP 200 image fails stop with InvalidDataException 
     if (-not $threwInvalid) { throw 'Get-BridgeImageBuffer did not throw InvalidDataException on 0-byte HTTP 200 body' }
 }
 
-Run-Check 'BW-04: Binary PNG served as text/plain; charset=iso-8859-1 preserves exact MD5 over real TLS' {
+Invoke-ParityCheck 'BW-04: Binary PNG served as text/plain; charset=iso-8859-1 preserves exact MD5 over real TLS' {
     $cfg = New-BridgeConfiguration -BaseUrl "https://${baseHost}:8443/dioriga" -LogDirectory '/tmp/bw-logs'
     $obj = & $mod {
         param($c)
@@ -318,8 +384,7 @@ Run-Check 'BW-04: Binary PNG served as text/plain; charset=iso-8859-1 preserves 
     if ($obj.ImageHash -ne 'CD918AA95F316456C5D42A80D4DC7D75') { throw "Unexpected MD5: $($obj.ImageHash)" }
 }
 
-Run-Check 'BW-05: Redirect 302 on image endpoint is refused with MaximumRedirection=0 over real TLS' {
-    $cfg = New-BridgeConfiguration -BaseUrl "https://${baseHost}:8443/dioriga" -LogDirectory '/tmp/bw-logs'
+Invoke-ParityCheck 'BW-05: Redirect 302 on image endpoint is refused with MaximumRedirection=0 over real TLS' {
     $threw = $false
     try {
         $null = & $mod { param($h) Get-BridgeImageBuffer -Url "https://${h}:8443/dioriga/redirect.php" -TimeoutSec 5 } $baseHost
@@ -329,20 +394,30 @@ Run-Check 'BW-05: Redirect 302 on image endpoint is refused with MaximumRedirect
     if (-not $threw) { throw 'Redirect 302 was followed instead of rejected' }
 }
 
-Run-Check 'BW-06: Google Vision HTTP 200 top-level error object fails stop over real TLS' {
+Invoke-ParityCheck 'BW-06: Google Vision HTTP 200 top-level error object fails stop over real TLS' {
     $cfg = New-BridgeConfiguration -BaseUrl "https://${baseHost}:8443/dioriga" -OCRApiUrl "https://${baseHost}:8443/vision-top-error" -LogDirectory '/tmp/bw-logs'
-    $threw = $false
+    $caughtErr = $null
     try {
         $null = & $mod {
             param($c, $h)
             Invoke-BridgeOCRGoogleCloud -Configuration $c -ApiKey 'k' -ImageUri "https://${h}:8443/dioriga/good.php"
         } $cfg $baseHost
     } catch {
-        $threw = $true
+        $caughtErr = $_
     }
-    if (-not $threw) { throw 'Top-level Vision API error returned silently without throwing' }
+    if ($null -eq $caughtErr -or $caughtErr.Exception.Message -notmatch 'Google Vision') {
+        throw "Expected Google Vision error throw on top-level API error, got: $caughtErr"
+    }
 }
 PWSH
+
+  local -a extra_mounts=()
+  if [[ "${PARITY_MOUNT_LOCAL:-0}" == "1" ]]; then
+    extra_mounts=(
+      -v "$ROOT/BridgeWatcher:/home/appuser/scripts/modules/BridgeWatcher:ro"
+      -v "$ROOT/run.ps1:/home/appuser/scripts/run.ps1:ro"
+    )
+  fi
 
   local run_out
   run_out=$(docker run --rm --pull=never --name "$APP" --network "$NET" \
@@ -352,8 +427,7 @@ PWSH
     -e BRIDGEWATCHER_PENDING_DIR=/tmp/bw-checkpoints \
     -v "$WORK/ca/ca.pem:/e2e/ca/ca.pem:ro" \
     -v "$WORK/ca-empty:/e2e/ca-empty:ro" \
-    -v "$ROOT/BridgeWatcher:/home/appuser/scripts/modules/BridgeWatcher:ro" \
-    -v "$ROOT/run.ps1:/home/appuser/scripts/run.ps1:ro" \
+    "${extra_mounts[@]}" \
     --entrypoint pwsh "$IMAGE_TAG" \
     -NoLogo -NoProfile -NonInteractive -Command "$pwsh_checks" 2>&1) || true
 
@@ -374,6 +448,21 @@ PWSH
 
   if [[ "$found" -eq 0 ]]; then
     record_result 1 "BridgeWatcher container parity execution" "$run_out"
+    return
+  fi
+
+  local po0_hits redir_hits
+  po0_hits=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("/pushover-status0", 0))' "$WORK/records/counts.json")
+  redir_hits=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("/dioriga/redirect-target.php", 0))' "$WORK/records/counts.json")
+  if [[ "$po0_hits" -eq 1 ]]; then
+    record_result 0 "BW-01b: Pushover HTTP 200 status=0 fast-failed on attempt 1 (server recorded 1 hit)"
+  else
+    record_result 1 "BW-01b: Pushover HTTP 200 status=0 fast-failed on attempt 1" "expected 1 hit, got $po0_hits"
+  fi
+  if [[ "$redir_hits" -eq 0 ]]; then
+    record_result 0 "BW-05b: Redirect target received 0 requests (MaximumRedirection=0 verified server-side)"
+  else
+    record_result 1 "BW-05b: Redirect target received 0 requests" "expected 0 hits, got $redir_hits"
   fi
 }
 

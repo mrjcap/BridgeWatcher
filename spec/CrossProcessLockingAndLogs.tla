@@ -173,8 +173,17 @@ ReleaseLock(w) ==
 ParentDirRemovedBetweenRuns ==
     /\ lockHolder = "None"
     /\ \A w \in Workers : pc[w] = "Idle"
-    /\ parentDirState = "Exists"
+    /\ parentDirState \in {"Exists", "Blocked"}
     /\ parentDirState' = "Missing"
+    /\ eventLog' = AppendEvent("ResetCycle")
+    /\ UNCHANGED <<pc, lockHolder, lockDomain, snapPresent, tmpPresent,
+                   bakPresent, snapVersion, logBomCount, activeLockPresent>>
+
+ParentDirBlockedBetweenRuns ==
+    /\ lockHolder = "None"
+    /\ \A w \in Workers : pc[w] = "Idle"
+    /\ parentDirState \in {"Missing", "Exists"}
+    /\ parentDirState' = "Blocked"
     /\ eventLog' = AppendEvent("ResetCycle")
     /\ UNCHANGED <<pc, lockHolder, lockDomain, snapPresent, tmpPresent,
                    bakPresent, snapVersion, logBomCount, activeLockPresent>>
@@ -192,6 +201,7 @@ Next ==
         \/ PruneExpiredLogsSafe(w)
         \/ ReleaseLock(w)
     \/ ParentDirRemovedBetweenRuns
+    \/ ParentDirBlockedBetweenRuns
 
 Fairness ==
     /\ \A w \in Workers :

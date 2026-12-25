@@ -83,6 +83,8 @@ function runTlc() {
             '0',
             '-lncheck',
             'final',
+            '-coverage',
+            '1',
             '-cleanup',
             '-metadir',
             metaDir,
@@ -92,19 +94,29 @@ function runTlc() {
           ],
           { cwd: REPO_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
         );
-        const stateMatch = out.match(/(\d+)\s+states generated,\s+(\d+)\s+distinct states found/);
-        const generated = stateMatch ? Number(stateMatch[1]) : 0;
-        const distinct = stateMatch ? Number(stateMatch[2]) : 0;
+        const stateMatch = out.match(/([\d,]+)\s+states generated,\s+([\d,]+)\s+distinct states found/);
+        const generated = stateMatch ? Number(stateMatch[1].replace(/,/g, '')) : 0;
+        const distinct = stateMatch ? Number(stateMatch[2].replace(/,/g, '')) : 0;
         const depthMatch = out.match(/depth of the complete state graph search is (\d+)/);
         const depth = depthMatch ? Number(depthMatch[1]) : 0;
-        console.log(`  PASS  [TLC] ${name}: ${generated} states (${distinct} distinct, depth ${depth})`);
+        const deadActions = [];
+        for (const match of out.matchAll(/^<([A-Za-z0-9_]+)\s+line\s+\d+[^>]*>:\s*(\d+):(\d+)\s*$/gm)) {
+          if (Number(match[3]) === 0) {
+            deadActions.push(match[1]);
+          }
+        }
+        if (deadActions.length > 0) {
+          throw new Error(`Zero-hit dead TLA+ action(s) in ${name}: ${deadActions.join(', ')}`);
+        }
+        console.log(`  PASS  [TLC] ${name}: ${generated} states (${distinct} distinct, depth ${depth}, 0 dead actions)`);
         results.push({ name, ok: true, generated, distinct, depth });
         passed++;
       } catch (err) {
         const stderr = err.stderr ? String(err.stderr) : '';
         const stdout = err.stdout ? String(err.stdout) : '';
+        const msg = err.message ? String(err.message) : '';
         console.error(`  FAIL  [TLC] ${name}`);
-        console.error((stdout + '\n' + stderr).slice(0, 1500));
+        console.error((msg + '\n' + stdout + '\n' + stderr).slice(0, 1500));
         results.push({ name, ok: false });
         failed++;
       }
@@ -196,11 +208,12 @@ function runVerifyCode() {
       id: 'G06-FilebeatStrictPermsAndHttpsYaml',
       spec: 'DaemonAndConfigSafety',
       file: 'Docker/start-filebeat.sh',
-      desc: 'Handle read-only non-root bind mounts (--strict.perms=false) and reject plaintext http:// Elasticsearch config',
+      desc: 'Handle read-only non-root bind mounts (--strict.perms=false) and enforce fail-closed case-insensitive HTTPS for Elasticsearch hosts/protocol',
       test: (src) =>
         /--strict\.perms=false/.test(src) &&
-        /http:\\?\/\\?\//.test(src) &&
-        /protocol:.*http/.test(src)
+        /tolower\(/.test(src) &&
+        /has_schemeless_host/.test(src) &&
+        /proto\s*!=\s*"https"/.test(src)
     },
     {
       id: 'G07-StrictConfigTopLevelKeys',
@@ -261,36 +274,44 @@ function Assert-Replay {
 
 Assert-Replay 'BUG-01-PushoverHttp200Status0' {
     $caughtErr = $null
+    $attempts = 0
     try {
-        & $mod {
+        $attempts = & $mod {
             $cfg = New-BridgeConfiguration
-            function Invoke-RestMethod { param($Method,$Uri,$Body,$TimeoutSec,$MaximumRedirection,$ErrorAction) return [pscustomobject]@{ status = 0; errors = @('application token is invalid') } }
+            $script:ReplayAttempts = 0
+            function Invoke-RestMethod { param($Method,$Uri,$Body,$ConnectionTimeoutSeconds,$MaximumRedirection,$ErrorAction) $script:ReplayAttempts++; return [pscustomobject]@{ status = 0; errors = @('application token is invalid') } }
             function Write-BridgeLog { param($Stage,$Message,$Level,$Configuration,$ErrorAction) }
             $null = Send-BridgePushoverRequest -Payload @{ title = 't'; message = 'm' } -Configuration $cfg
+            return $script:ReplayAttempts
         }
     } catch {
         $caughtErr = $_
+        $attempts = & $mod { $script:ReplayAttempts }
     }
-    if ($null -eq $caughtErr -or $caughtErr.FullyQualifiedErrorId -notlike 'PushoverSendFailure*') {
-        throw "Expected PushoverSendFailure on HTTP 200 status=0, got: $caughtErr"
+    if ($null -eq $caughtErr -or $caughtErr.FullyQualifiedErrorId -notlike 'PushoverSendFailure*' -or $attempts -ne 1) {
+        throw "Expected PushoverSendFailure in 1 attempt on HTTP 200 status=0, got attempts=$attempts err=$caughtErr"
     }
 }
 
 Assert-Replay 'BUG-01b-PushoverHttp200NullBody' {
     $caughtErr = $null
+    $attempts = 0
     try {
-        & $mod {
+        $attempts = & $mod {
             $cfg = New-BridgeConfiguration
-            function Invoke-RestMethod { param($Method,$Uri,$Body,$TimeoutSec,$MaximumRedirection,$ErrorAction) return $null }
+            $script:ReplayAttempts = 0
+            function Invoke-RestMethod { param($Method,$Uri,$Body,$ConnectionTimeoutSeconds,$MaximumRedirection,$ErrorAction) $script:ReplayAttempts++; return $null }
             function Write-BridgeLog { param($Stage,$Message,$Level,$Configuration,$ErrorAction) }
             function Start-Sleep { param($Seconds) }
             $null = Send-BridgePushoverRequest -Payload @{ title = 't'; message = 'm' } -Configuration $cfg
+            return $script:ReplayAttempts
         }
     } catch {
         $caughtErr = $_
+        $attempts = & $mod { $script:ReplayAttempts }
     }
-    if ($null -eq $caughtErr -or $caughtErr.FullyQualifiedErrorId -notlike 'PushoverSendFailure*') {
-        throw "Expected PushoverSendFailure on HTTP 200 null payload, got: $caughtErr"
+    if ($null -eq $caughtErr -or $caughtErr.FullyQualifiedErrorId -notlike 'PushoverSendFailure*' -or $attempts -ne 3) {
+        throw "Expected PushoverSendFailure after 3 attempts on HTTP 200 null payload, got attempts=$attempts err=$caughtErr"
     }
 }
 
@@ -444,19 +465,36 @@ if [[ "$*" == *"export config"* ]]; then
     echo "missing --strict.perms=false" >&2
     exit 1
   fi
-  printf 'output:\n  elasticsearch:\n    hosts:\n    - http://plain.example.test:9200\n'
+  cat "$FB_CASE_YAML"
 else
-  printf 'STARTED_PLAINTEXT'
+  printf 'STARTED_OK'
 fi
 EOF
 chmod +x "${tmpDir}/bin/filebeat"
-out=$(PATH="${tmpDir}/bin:$PATH" bash "${join(REPO_ROOT, 'Docker', 'start-filebeat.sh')}" 2>&1 || true)
-if [[ "$out" == *"STARTED_PLAINTEXT"* ]]; then
-  echo "  FAIL  [REPLAY] BUG-06-FilebeatPlaintextAndPerms : start-filebeat.sh allowed plaintext http:// Elasticsearch host"
-  exit 1
-fi
-if [[ "$out" == *"missing --strict.perms=false"* ]]; then
-  echo "  FAIL  [REPLAY] BUG-06-FilebeatPlaintextAndPerms : start-filebeat.sh omitted --strict.perms=false"
+
+for case_name in lower-http upper-http schemeless-no-proto; do
+  case "$case_name" in
+    lower-http)
+      printf 'output:\n  elasticsearch:\n    hosts:\n    - http://plain.example.test:9200\n' > "${tmpDir}/case.yml"
+      ;;
+    upper-http)
+      printf 'output:\n  elasticsearch:\n    hosts:\n    - HTTP://plain.example.test:9200\n' > "${tmpDir}/case.yml"
+      ;;
+    schemeless-no-proto)
+      printf 'output:\n  elasticsearch:\n    hosts:\n    - plain.example.test:9200\n' > "${tmpDir}/case.yml"
+      ;;
+  esac
+  out=$(PATH="${tmpDir}/bin:$PATH" FB_CASE_YAML="${tmpDir}/case.yml" ELASTICSEARCH_PROTOCOL=https bash "${join(REPO_ROOT, 'Docker', 'start-filebeat.sh')}" 2>&1 || true)
+  if [[ "$out" == *"STARTED_OK"* || "$out" == *"missing --strict.perms=false"* ]]; then
+    echo "  FAIL  [REPLAY] BUG-06-FilebeatPlaintextAndPerms ($case_name): out=$out"
+    exit 1
+  fi
+done
+
+printf 'output:\n  elasticsearch:\n    protocol: https\n    hosts:\n    - es.example.test:9200\n' > "${tmpDir}/case.yml"
+out=$(PATH="${tmpDir}/bin:$PATH" FB_CASE_YAML="${tmpDir}/case.yml" ELASTICSEARCH_PROTOCOL=https bash "${join(REPO_ROOT, 'Docker', 'start-filebeat.sh')}" 2>&1)
+if [[ "$out" != "STARTED_OK" ]]; then
+  echo "  FAIL  [REPLAY] BUG-06-FilebeatPlaintextAndPerms (schemeless-with-https-proto): out=$out"
   exit 1
 fi
 echo "  PASS  [REPLAY] BUG-06-FilebeatPlaintextAndPerms"

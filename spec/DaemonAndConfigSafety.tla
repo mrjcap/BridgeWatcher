@@ -13,17 +13,20 @@ VARIABLES
     crashAlertSent,
     fbOutput,
     fbYamlScheme,
+    fbYamlProto,
     fbEnvProto,
     fbState,
     eventLog
 
 vars == <<configState, configTopKeys, configScheme, daemonState,
           consecutiveFailures, lastErrorClass, crashAlertSent,
-          fbOutput, fbYamlScheme, fbEnvProto, fbState, eventLog>>
+          fbOutput, fbYamlScheme, fbYamlProto, fbEnvProto, fbState, eventLog>>
 
 ConfigStates == {"Unloaded", "Valid", "Rejected"}
 TopKeys == {"ValidOnly", "UnknownKey"}
 Schemes == {"https", "http"}
+YamlHostSchemes == {"https", "http", "schemeless"}
+YamlProtos == {"none", "https", "http"}
 DaemonStates == {"Stopped", "Running", "Halted"}
 ErrorClasses == {"None", "Transient", "ParamBind"}
 FbOutputs == {"Logstash", "EsEnabled", "EsDisabled"}
@@ -48,7 +51,8 @@ TypeOK ==
     /\ lastErrorClass \in ErrorClasses
     /\ crashAlertSent \in BOOLEAN
     /\ fbOutput \in FbOutputs
-    /\ fbYamlScheme \in Schemes
+    /\ fbYamlScheme \in YamlHostSchemes
+    /\ fbYamlProto \in YamlProtos
     /\ fbEnvProto \in Schemes
     /\ fbState \in FbStates
     /\ eventLog \in Seq(Events)
@@ -63,6 +67,7 @@ Init ==
     /\ crashAlertSent = FALSE
     /\ fbOutput = "Logstash"
     /\ fbYamlScheme = "https"
+    /\ fbYamlProto = "none"
     /\ fbEnvProto = "https"
     /\ fbState = "Stopped"
     /\ eventLog = << >>
@@ -86,7 +91,7 @@ LoadConfig(tk, sch) ==
            /\ daemonState' = "Running"
            /\ eventLog' = AppendEvent("ConfigLoaded")
     /\ UNCHANGED <<consecutiveFailures, lastErrorClass, crashAlertSent,
-                   fbOutput, fbYamlScheme, fbEnvProto, fbState>>
+                   fbOutput, fbYamlScheme, fbYamlProto, fbEnvProto, fbState>>
 
 PollSuccess ==
     /\ daemonState = "Running"
@@ -94,7 +99,7 @@ PollSuccess ==
     /\ lastErrorClass' = "None"
     /\ eventLog' = AppendEvent("PollOk")
     /\ UNCHANGED <<configState, configTopKeys, configScheme, daemonState,
-                   crashAlertSent, fbOutput, fbYamlScheme, fbEnvProto, fbState>>
+                   crashAlertSent, fbOutput, fbYamlScheme, fbYamlProto, fbEnvProto, fbState>>
 
 PollTransientFailure ==
     /\ daemonState = "Running"
@@ -111,7 +116,7 @@ PollTransientFailure ==
            /\ crashAlertSent' = FALSE
            /\ eventLog' = AppendEvent("PollFailTransient")
     /\ UNCHANGED <<configState, configTopKeys, configScheme,
-                   fbOutput, fbYamlScheme, fbEnvProto, fbState>>
+                   fbOutput, fbYamlScheme, fbYamlProto, fbEnvProto, fbState>>
 
 PollParameterBindingFailure ==
     /\ daemonState = "Running"
@@ -120,17 +125,23 @@ PollParameterBindingFailure ==
     /\ crashAlertSent' = TRUE
     /\ eventLog' = AppendEvent("GuardAbortParamBind")
     /\ UNCHANGED <<configState, configTopKeys, configScheme, consecutiveFailures,
-                   fbOutput, fbYamlScheme, fbEnvProto, fbState>>
+                   fbOutput, fbYamlScheme, fbYamlProto, fbEnvProto, fbState>>
 
-StartFilebeat(outMode, yamlSch, envProto) ==
+EsYamlIsHttps(ys, yp) ==
+    /\ yp # "http"
+    /\ (ys = "https" \/ (ys = "schemeless" /\ yp = "https"))
+
+StartFilebeat(outMode, yamlSch, yamlProto, envProto) ==
     /\ fbState = "Stopped"
     /\ outMode \in FbOutputs
-    /\ yamlSch \in Schemes
-    /\ envProto \in Schemes
+    /\ yamlSch \in (IF outMode = "EsEnabled" THEN YamlHostSchemes ELSE {"https"})
+    /\ yamlProto \in (IF outMode = "EsEnabled" THEN YamlProtos ELSE {"none"})
+    /\ envProto \in (IF outMode = "EsEnabled" THEN Schemes ELSE {"https"})
     /\ fbOutput' = outMode
     /\ fbYamlScheme' = yamlSch
+    /\ fbYamlProto' = yamlProto
     /\ fbEnvProto' = envProto
-    /\ IF outMode = "EsEnabled" /\ (yamlSch # "https" \/ envProto # "https") THEN
+    /\ IF outMode = "EsEnabled" /\ (~EsYamlIsHttps(yamlSch, yamlProto) \/ envProto # "https") THEN
            /\ fbState' = "Rejected"
            /\ eventLog' = AppendEvent("GuardAbortFbPlaintext")
        ELSE
@@ -151,6 +162,7 @@ ResetAll ==
     /\ crashAlertSent' = FALSE
     /\ fbOutput' = "Logstash"
     /\ fbYamlScheme' = "https"
+    /\ fbYamlProto' = "none"
     /\ fbEnvProto' = "https"
     /\ fbState' = "Stopped"
     /\ eventLog' = AppendEvent("ResetAll")
@@ -160,13 +172,14 @@ Next ==
     \/ PollSuccess
     \/ PollTransientFailure
     \/ PollParameterBindingFailure
-    \/ \E o \in FbOutputs, ys \in Schemes, ep \in Schemes : StartFilebeat(o, ys, ep)
+    \/ \E o \in FbOutputs, ys \in YamlHostSchemes, yp \in YamlProtos, ep \in Schemes :
+          StartFilebeat(o, ys, yp, ep)
     \/ ResetAll
 
 Fairness ==
     /\ WF_vars(LoadConfig("ValidOnly", "https"))
     /\ WF_vars(PollTransientFailure)
-    /\ WF_vars(StartFilebeat("EsEnabled", "https", "https"))
+    /\ WF_vars(StartFilebeat("EsEnabled", "https", "none", "https"))
     /\ WF_vars(ResetAll)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -185,7 +198,7 @@ ThresholdTriggersCrashAlert ==
 
 NoPlaintextElasticsearchStart ==
     (fbOutput = "EsEnabled" /\ fbState = "Started") =>
-        (fbYamlScheme = "https" /\ fbEnvProto = "https")
+        (EsYamlIsHttps(fbYamlScheme, fbYamlProto) /\ fbEnvProto = "https")
 
 SidecarAlwaysDecides ==
     (fbState = "Stopped") ~> (fbState \in {"Started", "Rejected"})

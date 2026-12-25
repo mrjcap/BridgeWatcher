@@ -165,12 +165,26 @@ EvictMemorySimulateRestart ==
     /\ UNCHANGED <<primaryPos, primaryIst, primaryStamp, journalDirA, journalDirB,
                    deliveredPos, deliveredIst, crossDirReadResult, eventLog>>
 
+ExternalPrimaryAdvance ==
+    /\ journalDirA.present
+    /\ journalDirA.stamp = primaryStamp
+    /\ primaryPos = "Closed"
+    /\ primaryStamp < 2
+    /\ primaryPos' = "Open"
+    /\ primaryStamp' = primaryStamp + 1
+    /\ eventLog' = AppendEvent("PersistPrimary")
+    /\ UNCHANGED <<primaryIst, journalDirA, journalDirB, memCache,
+                   deliveredPos, deliveredIst, crossDirReadResult>>
+
 GuardDiscardStaleJournal ==
     /\ journalDirA.present
     /\ (~journalDirA.valid \/ journalDirA.stamp # primaryStamp)
     /\ journalDirA' = EmptyJournal
+    /\ memCache' = IF memCache.present /\ memCache.stamp # primaryStamp
+                   THEN [memCache EXCEPT !.present = FALSE, !.entries = 0]
+                   ELSE memCache
     /\ eventLog' = AppendEvent("GuardRejectStaleJournal")
-    /\ UNCHANGED <<primaryPos, primaryIst, primaryStamp, journalDirB, memCache,
+    /\ UNCHANGED <<primaryPos, primaryIst, primaryStamp, journalDirB,
                    deliveredPos, deliveredIst, crossDirReadResult>>
 
 ResetEpoch ==
@@ -197,6 +211,7 @@ Next ==
     \/ CrossDirReadProbe
     \/ WorkerRestartAndReload
     \/ EvictMemorySimulateRestart
+    \/ ExternalPrimaryAdvance
     \/ GuardDiscardStaleJournal
     \/ ResetEpoch
 
