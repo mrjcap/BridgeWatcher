@@ -90,6 +90,22 @@ Container changes are verified end-to-end by `Tests/E2E/run-image-e2e.sh` agains
 snapshot stays unchanged on notification failure), and `readonly-locks` (concurrent `Wait-BridgePathLock`
 serialization under `--read-only`).
 
+### Formal TLA+ Verification & Real-Container Contract Parity
+
+Critical concurrency, checkpointing, fail-stop HTTP/OCR/Pushover, locking, and sidecar boundaries are formally
+modeled under `spec/` (`tla2tools.jar v1.7.4`, `-workers 1 -fp 0 -lncheck final`) and verified against live code
+by `spec/verify.mjs`:
+
+```bash
+node spec/verify.mjs --all
+IMAGE_TAG=mrjcap/bridgewatcher:local-e2e bash Tests/E2E/run-contract-parity.sh all
+```
+
+`.github/workflows/formal-verification.yml` gates TLC model checking, real-code conformance guards (`--verify-code`),
+deterministic counterexample replays (`--replay-bug`), and `SYNC_COMMIT` drift detection (`--drift`) on every push
+and pull request, and runs real-container contract parity against `docker.elastic.co/beats/filebeat:9.6.0` and the
+hardened BridgeWatcher image on schedule, `workflow_dispatch`, pushes to `main`, and PRs labeled `contract-parity`.
+
 ## CI Timing Reports
 
 CI reports setup and execution times without failing jobs for exceeding a time budget. Tests, coverage, lint,

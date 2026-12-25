@@ -54,9 +54,8 @@ function Invoke-BridgeStatusWebRequest {
     Ανακτά την τρέχουσα κατάσταση γεφυρών από διαδικτυακή σελίδα.
     .DESCRIPTION
     Η Get-BridgeStatus ανακτά HTML, αναλύει την κατάσταση
-    και επιστρέφει λίστα καταστάσεων γεφυρών χρησιμοποιώντας
-    τα utility functions New-BridgeResult και Test-BridgeResult
-    για καλύτερο error handling και DRY compliance.
+    και επιστρέφει λίστα καταστάσεων γεφυρών, εγείροντας δομημένα
+    τερματικά σφάλματα ErrorRecord (HTTP_ERROR, PARSING_ERROR) σε αποτυχία.
     .PARAMETER OutputFile
     (Προαιρετικό) Το αρχείο όπου θα αποθηκευτεί η τρέχουσα κατάσταση.
     .PARAMETER Configuration
@@ -71,7 +70,7 @@ function Invoke-BridgeStatusWebRequest {
     $statuses = Get-BridgeStatus -Configuration $config
     $statuses | Format-Table -AutoSize
     .NOTES
-    Χρησιμοποιεί pipeline approach με New-BridgeResult/Test-BridgeResult για καλύτερο error handling.
+    Επιβάλλει HTTPS χωρίς ανακατευθύνσεις (MaximumRedirection = 0) και τερματικά σφάλματα fail-stop.
     #>
 function Get-BridgeStatus {
     [CmdletBinding()]

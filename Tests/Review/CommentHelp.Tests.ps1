@@ -548,8 +548,8 @@ Describe -Name 'Public Cmdlet Help and Example Integrity (M5)' -Fixture {
             if (-not $match.Success) {
                 return [string[]]@("${FileName} [M5a] Missing ## EXAMPLES section.")
             }
-            if ($match.Groups[1].Value -match '\{\{.*?\}\}') {
-                return [string[]]@("${FileName} [M5a] ## EXAMPLES contains unfilled PlatyPS placeholder.")
+            if ($MarkdownContent -match '\{\{.*?\}\}') {
+                return [string[]]@("${FileName} [M5a] Cmdlet documentation contains unfilled PlatyPS placeholder.")
             }
             return [string[]]@()
         }

@@ -266,12 +266,14 @@ Get-BridgeStatusMonitor @params
         "GefyraName": "Ισθμία",
         "GefyraStatus": "Ανοιχτή",
         "ImageUrl": "https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?1748373632",
+        "ImageHash": null,
         "Timestamp": "2025-05-27T22:20:32.1076961+03:00"
     },
     {
         "GefyraName": "Ποσειδωνία",
         "GefyraStatus": "Ανοιχτή",
         "ImageUrl": "https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?1748373632",
+        "ImageHash": null,
         "Timestamp": "2025-05-27T22:20:32.1076961+03:00"
     }
 ]
@@ -300,6 +302,8 @@ Test-NetConnection -ComputerName "www.topvision.gr" -Port 443
 ```powershell
 # Δοκιμαστική αποστολή ειδοποίησης Pushover
 $config = New-BridgeConfiguration
+$PoApiKey = $env:PUSHOVER_API_KEY
+$PoUserKey = $env:PUSHOVER_USER_KEY
 Send-BridgePushover -Configuration $config -PoApiKey $PoApiKey -PoUserKey $PoUserKey -Message "Test" -Verbose
 ```
 
@@ -326,6 +330,7 @@ Stop-Transcript
 - [Αξιολόγηση κινδύνων](docs/RISK-ASSESSMENT.md)
 - [Εγχειρίδιο αντιμετώπισης περιστατικών](docs/INCIDENT-RESPONSE.md)
 - [Τεκμηρίωση cmdlets](docs/cmdlets/about_BridgeWatcher.md)
+- [Τυπικές προδιαγραφές TLA+ και επαλήθευση](spec/README.md)
 
 ## Άδεια χρήσης και συνεισφορά
 

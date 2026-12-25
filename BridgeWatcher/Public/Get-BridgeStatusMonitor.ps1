@@ -235,7 +235,7 @@ function Assert-BridgeMonitorActionOutput {
     (Προαιρετικό) Scriptblock που εκτελείται κατά τη διάρκεια του monitoring αντί για την προεπιλεγμένη Update-BridgeStatus.
 
     .OUTPUTS
-    None.
+    [object[]] - Εκροές που παράγονται από την ενέργεια παρακολούθησης σε κάθε επανάληψη.
 
     .EXAMPLE
     $config = New-BridgeConfiguration

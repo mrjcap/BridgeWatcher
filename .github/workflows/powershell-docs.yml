@@ -257,10 +257,12 @@ jobs:
           }
 
           if ($issues) {
-            Write-Verbose "Documentation validation issues:"
-            $issues | ForEach-Object { Write-Verbose "   $_"  }
+            foreach ($issue in $issues) {
+              Write-Error -Message "Documentation validation failed: $issue"
+            }
+            exit 1
           } else {
-            Write-Verbose " Documentation validation passed"
+            Write-Verbose -Message 'Documentation validation passed'
           }
 
       - name: Check for documentation changes

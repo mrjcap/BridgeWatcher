@@ -1,4 +1,4 @@
-﻿# BridgeWatcher
+# BridgeWatcher
 
 ## about_BridgeWatcher
 
@@ -19,7 +19,9 @@ State changes are tracked across polling iterations and persisted to an atomic J
 Start continuous monitoring:
 
 ```powershell
-Get-BridgeStatusMonitor -OutputFile './BridgeStatusSnapshot.json' `
+$config = New-BridgeConfiguration
+Get-BridgeStatusMonitor -Configuration $config `
+    -OutputFile './BridgeStatusSnapshot.json' `
     -ApiKey $env:GOOGLE_VISION_API_KEY `
     -PoUserKey $env:PUSHOVER_USER_KEY `
     -PoApiKey $env:PUSHOVER_API_KEY
