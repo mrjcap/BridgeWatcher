@@ -1,0 +1,545 @@
+#!/usr/bin/env node
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const SPEC_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(SPEC_DIR, '..');
+const EXPECTED_TLC_SHA256 = '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88';
+
+const SPECS = [
+  'BridgeStatusLifecycle',
+  'TwoBridgeCheckpointJournal',
+  'PushoverAndOcrFailStop',
+  'CrossProcessLockingAndLogs',
+  'DaemonAndConfigSafety'
+];
+
+const COVERED_PATHS = [
+  'BridgeWatcher/Public/Get-BridgeStatus.ps1',
+  'BridgeWatcher/Public/Get-BridgeStatusMonitor.ps1',
+  'BridgeWatcher/Public/Invoke-BridgeStatusComparison.ps1',
+  'BridgeWatcher/Public/Update-BridgeStatus.ps1',
+  'BridgeWatcher/Private/ConvertFrom-BridgeOCRResult.ps1',
+  'BridgeWatcher/Private/Export-BridgeStatusJson.ps1',
+  'BridgeWatcher/Private/Get-BridgeStatusObject.ps1',
+  'BridgeWatcher/Private/Invoke-BridgeClosedNotification.ps1',
+  'BridgeWatcher/Private/Invoke-BridgeOCRGoogleCloud.ps1',
+  'BridgeWatcher/Private/Invoke-BridgeOCRRequest.ps1',
+  'BridgeWatcher/Private/Invoke-BridgeOpenedNotification.ps1',
+  'BridgeWatcher/Private/New-BridgeConfiguration.ps1',
+  'BridgeWatcher/Private/Send-BridgePushoverRequest.ps1',
+  'BridgeWatcher/Private/Write-BridgeLog.ps1',
+  'Docker/start-filebeat.sh',
+  'Docker/check-endpoint.sh',
+  'run.ps1'
+];
+
+function resolveTlcJar() {
+  const candidates = [
+    process.env.TLA2TOOLS_JAR,
+    process.env.TLA2TOOLS,
+    join(homedir(), '.local', 'share', 'tla', 'tla2tools-v1.7.4.jar'),
+    join(REPO_ROOT, '.cache', 'tla2tools-v1.7.4.jar')
+  ].filter(Boolean);
+  for (const jarPath of candidates) {
+    if (existsSync(jarPath)) {
+      const digest = createHash('sha256').update(readFileSync(jarPath)).digest('hex');
+      if (digest !== EXPECTED_TLC_SHA256) {
+        throw new Error(`Pinned TLC jar SHA-256 mismatch at ${jarPath}: got ${digest}, expected ${EXPECTED_TLC_SHA256}`);
+      }
+      return jarPath;
+    }
+  }
+  throw new Error('Could not find pinned tla2tools-v1.7.4.jar. Set TLA2TOOLS_JAR or install to ~/.local/share/tla/tla2tools-v1.7.4.jar.');
+}
+
+function runTlc() {
+  const jarPath = resolveTlcJar();
+  const metaBase = mkdtempSync(join(tmpdir(), 'bw-tlc-'));
+  let passed = 0;
+  let failed = 0;
+  const results = [];
+  try {
+    for (const name of SPECS) {
+      const tlaFile = join(SPEC_DIR, `${name}.tla`);
+      const cfgFile = join(SPEC_DIR, `${name}.cfg`);
+      const metaDir = join(metaBase, name);
+      mkdirSync(metaDir, { recursive: true });
+      try {
+        const out = execFileSync(
+          'java',
+          [
+            '-XX:+UseParallelGC',
+            '-cp',
+            jarPath,
+            'tlc2.TLC',
+            '-workers',
+            '1',
+            '-fp',
+            '0',
+            '-lncheck',
+            'final',
+            '-cleanup',
+            '-metadir',
+            metaDir,
+            '-config',
+            cfgFile,
+            tlaFile
+          ],
+          { cwd: REPO_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+        );
+        const stateMatch = out.match(/(\d+)\s+states generated,\s+(\d+)\s+distinct states found/);
+        const generated = stateMatch ? Number(stateMatch[1]) : 0;
+        const distinct = stateMatch ? Number(stateMatch[2]) : 0;
+        const depthMatch = out.match(/depth of the complete state graph search is (\d+)/);
+        const depth = depthMatch ? Number(depthMatch[1]) : 0;
+        console.log(`  PASS  [TLC] ${name}: ${generated} states (${distinct} distinct, depth ${depth})`);
+        results.push({ name, ok: true, generated, distinct, depth });
+        passed++;
+      } catch (err) {
+        const stderr = err.stderr ? String(err.stderr) : '';
+        const stdout = err.stdout ? String(err.stdout) : '';
+        console.error(`  FAIL  [TLC] ${name}`);
+        console.error((stdout + '\n' + stderr).slice(0, 1500));
+        results.push({ name, ok: false });
+        failed++;
+      }
+    }
+  } finally {
+    rmSync(metaBase, { recursive: true, force: true });
+  }
+  console.log(`TLC summary: ${passed}/${SPECS.length} specs passed.`);
+  return failed === 0;
+}
+
+function readRepoFile(relPath) {
+  return readFileSync(join(REPO_ROOT, relPath), 'utf8');
+}
+
+function runVerifyCode() {
+  const guards = [
+    {
+      id: 'G01-PushoverStatus1',
+      spec: 'PushoverAndOcrFailStop',
+      file: 'BridgeWatcher/Private/Send-BridgePushoverRequest.ps1',
+      desc: 'Validate Pushover HTTP 200 response payload has status == 1 (fail-stop on status 0 / empty / malformed)',
+      test: (src) =>
+        /MaximumRedirection\s*=\s*0/.test(src) &&
+        /Test-BridgeHttpsUrl/.test(src) &&
+        /status/i.test(src) &&
+        /(Test-BridgePushoverResponse|Assert-BridgePushoverResponse|PushoverApiRejected|\$statusVal\s*-ne\s*1)/.test(src)
+    },
+    {
+      id: 'G02-ZeroByteImageReject',
+      spec: 'PushoverAndOcrFailStop',
+      file: 'BridgeWatcher/Private/Get-BridgeStatusObject.ps1',
+      desc: 'Reject 0-byte schedule image bodies before MD5 hashing or caching',
+      test: (src) =>
+        /(MaximumRedirection\s*=\s*0|-MaximumRedirection\s+0)/.test(src) &&
+        /Resolve-BridgeTrustedImageUrl/.test(src) &&
+        /(Length\s*-eq\s*0|Length\s*-le\s*0|Count\s*-eq\s*0)/.test(src) &&
+        /InvalidDataException/.test(src)
+    },
+    {
+      id: 'G03-VisionTopLevelError',
+      spec: 'PushoverAndOcrFailStop',
+      file: 'BridgeWatcher/Private/ConvertFrom-BridgeOCRResult.ps1',
+      desc: 'Fail-stop on top-level Google Cloud Vision API error objects as well as per-image errors',
+      test: (src) =>
+        /Get-BridgeOptionalProperty\s+-InputObject\s+\$ApiResponse\s+-PropertyName\s+'error'/.test(src) &&
+        /Get-BridgeOptionalProperty\s+-InputObject\s+\$responses\[0\]\s+-PropertyName\s+'error'/.test(src)
+    },
+    {
+      id: 'G04a-PendingJournalPathIsolation',
+      spec: 'TwoBridgeCheckpointJournal',
+      file: 'BridgeWatcher/Public/Update-BridgeStatus.ps1',
+      desc: 'Tag in-memory pending checkpoints with JournalPath and refuse cross-directory cache hits',
+      test: (src) =>
+        /JournalPath\s*=\s*\$[Jj]ournalPath/.test(src) &&
+        /\$pendingJournalPath/.test(src)
+    },
+    {
+      id: 'G04b-PendingCacheBoundedOnReload',
+      spec: 'TwoBridgeCheckpointJournal',
+      file: 'BridgeWatcher/Public/Update-BridgeStatus.ps1',
+      desc: 'Enforce 16-entry PendingCheckpointBySnapshot cap on both Save and Resolve durable reload paths',
+      test: (src) => {
+        const matches = src.match(/PendingCheckpointBySnapshot\.Count\s*-ge\s*16/g) || [];
+        return matches.length >= 2 || /Set-BridgePendingCheckpointCacheEntry/.test(src);
+      }
+    },
+    {
+      id: 'G05a-ClosedNotificationUrlSanitization',
+      spec: 'BridgeStatusLifecycle',
+      file: 'BridgeWatcher/Private/Invoke-BridgeClosedNotification.ps1',
+      desc: 'Sanitize EntryImageUrl via Get-BridgeSanitizedDisplayUrl before diagnostic logs and warnings',
+      test: (src) =>
+        /Get-BridgeSanitizedDisplayUrl/.test(src) &&
+        !/Write-Warning\s+-Message\s+"OCR failed for \$\(\$entryImageUrl\)/.test(src) &&
+        !/Εικόνα:\s*\$entryImageUrl/.test(src) &&
+        !/Εικόνα προς OCR:\s*\$entryImageUrl/.test(src)
+    },
+    {
+      id: 'G05b-OpenedNotificationUrlSanitization',
+      spec: 'BridgeStatusLifecycle',
+      file: 'BridgeWatcher/Private/Invoke-BridgeOpenedNotification.ps1',
+      desc: 'Sanitize EntryImageUrl via Get-BridgeSanitizedDisplayUrl in opened notification logs',
+      test: (src) =>
+        /Get-BridgeSanitizedDisplayUrl/.test(src) &&
+        !/Εικόνα\s*:\s*\$entryImageUrl/.test(src)
+    },
+    {
+      id: 'G06-FilebeatStrictPermsAndHttpsYaml',
+      spec: 'DaemonAndConfigSafety',
+      file: 'Docker/start-filebeat.sh',
+      desc: 'Handle read-only non-root bind mounts (--strict.perms=false) and reject plaintext http:// Elasticsearch config',
+      test: (src) =>
+        /--strict\.perms=false/.test(src) &&
+        /http:\\?\/\\?\//.test(src) &&
+        /protocol:.*http/.test(src)
+    },
+    {
+      id: 'G07-StrictConfigTopLevelKeys',
+      spec: 'DaemonAndConfigSafety',
+      file: 'BridgeWatcher/Private/New-BridgeConfiguration.ps1',
+      desc: 'Reject unknown top-level keys in ConfigurationPath JSON overrides (fail-stop)',
+      test: (src) =>
+        /\$[Ff]ileConfig\.PSObject\.Properties/.test(src) &&
+        /notin\s+@\('Urls',\s*'Defaults'\)/.test(src)
+    },
+    {
+      id: 'G08-AtomicSnapshotAndLockIntegrity',
+      spec: 'CrossProcessLockingAndLogs',
+      file: 'BridgeWatcher/Private/Export-BridgeStatusJson.ps1',
+      desc: 'Flush staged temp file to disk and restore backup if replace fails',
+      test: (src) =>
+        /\$stream\.Flush\(\$true\)/.test(src) &&
+        /Failed to restore snapshot backup/.test(src)
+    }
+  ];
+
+  let passed = 0;
+  let failed = 0;
+  for (const g of guards) {
+    const src = readRepoFile(g.file);
+    const ok = g.test(src);
+    if (ok) {
+      console.log(`  PASS  [GUARD] ${g.id} (${g.spec}): ${g.desc}`);
+      passed++;
+    } else {
+      console.error(`  FAIL  [GUARD] ${g.id} (${g.spec}) in ${g.file}: ${g.desc}`);
+      failed++;
+    }
+  }
+  console.log(`Code conformance summary: ${passed}/${guards.length} guards passed.`);
+  return failed === 0;
+}
+
+function runReplayBug() {
+  const pwshScript = `
+$ErrorActionPreference = 'Stop'
+Import-Module -Name '${join(REPO_ROOT, 'BridgeWatcher', 'BridgeWatcher.psd1').replace(/'/g, "''")}' -Force
+$mod = Get-Module -Name 'BridgeWatcher'
+$failures = [System.Collections.Generic.List[string]]::new()
+$passes = [System.Collections.Generic.List[string]]::new()
+
+function Assert-Replay {
+    param([string]$Id, [scriptblock]$Check)
+    try {
+        & $Check
+        $passes.Add($Id)
+        Write-Output "  PASS  [REPLAY] $Id"
+    } catch {
+        $failures.Add("$Id : $($_.Exception.Message)")
+        Write-Output "  FAIL  [REPLAY] $Id : $($_.Exception.Message)"
+    }
+}
+
+Assert-Replay 'BUG-01-PushoverHttp200Status0' {
+    $caughtErr = $null
+    try {
+        & $mod {
+            $cfg = New-BridgeConfiguration
+            function Invoke-RestMethod { param($Method,$Uri,$Body,$TimeoutSec,$MaximumRedirection,$ErrorAction) return [pscustomobject]@{ status = 0; errors = @('application token is invalid') } }
+            function Write-BridgeLog { param($Stage,$Message,$Level,$Configuration,$ErrorAction) }
+            $null = Send-BridgePushoverRequest -Payload @{ title = 't'; message = 'm' } -Configuration $cfg
+        }
+    } catch {
+        $caughtErr = $_
+    }
+    if ($null -eq $caughtErr -or $caughtErr.FullyQualifiedErrorId -notlike 'PushoverSendFailure*') {
+        throw "Expected PushoverSendFailure on HTTP 200 status=0, got: $caughtErr"
+    }
+}
+
+Assert-Replay 'BUG-01b-PushoverHttp200NullBody' {
+    $caughtErr = $null
+    try {
+        & $mod {
+            $cfg = New-BridgeConfiguration
+            function Invoke-RestMethod { param($Method,$Uri,$Body,$TimeoutSec,$MaximumRedirection,$ErrorAction) return $null }
+            function Write-BridgeLog { param($Stage,$Message,$Level,$Configuration,$ErrorAction) }
+            function Start-Sleep { param($Seconds) }
+            $null = Send-BridgePushoverRequest -Payload @{ title = 't'; message = 'm' } -Configuration $cfg
+        }
+    } catch {
+        $caughtErr = $_
+    }
+    if ($null -eq $caughtErr -or $caughtErr.FullyQualifiedErrorId -notlike 'PushoverSendFailure*') {
+        throw "Expected PushoverSendFailure on HTTP 200 null payload, got: $caughtErr"
+    }
+}
+
+Assert-Replay 'BUG-02-ZeroByteScheduleImage' {
+    $caughtErr = $null
+    $returnedBytes = $null
+    try {
+        $returnedBytes = & $mod {
+            function Invoke-WebRequest { param($Uri,$TimeoutSec,[switch]$UseBasicParsing,$MaximumRedirection,$ErrorAction,$Method) return [pscustomobject]@{ Content = [byte[]]@() } }
+            function Start-Sleep { param($Milliseconds) }
+            Get-BridgeImageBuffer -Url 'https://www.topvision.gr/dioriga/schedule.php' -TimeoutSec 5
+        }
+    } catch {
+        $caughtErr = $_
+    }
+    if ($null -eq $caughtErr -or $caughtErr.Exception -isnot [System.IO.InvalidDataException]) {
+        throw "Expected InvalidDataException on 0-byte image body, got err='$caughtErr' len=$(@($returnedBytes).Count)"
+    }
+}
+
+Assert-Replay 'BUG-03-VisionTopLevelError' {
+    $caughtErr = $null
+    try {
+        & $mod {
+            $cfg = New-BridgeConfiguration
+            function Write-BridgeLog { param($Stage,$Message,$Level,$Configuration,$ErrorAction) }
+            $null = ConvertFrom-BridgeOCRResult -Configuration $cfg -ApiResponse ([pscustomobject]@{ error = [pscustomobject]@{ code = 403; message = 'API key expired' } })
+        }
+    } catch {
+        $caughtErr = $_
+    }
+    if ($null -eq $caughtErr -or $caughtErr.Exception.Message -notmatch 'Google Vision') {
+        throw "Expected Google Vision error throw on top-level API error, got: $caughtErr"
+    }
+}
+
+Assert-Replay 'BUG-04a-CrossPendingDirCacheIsolation' {
+    $tmpRoot = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("bw-replay-04a-" + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $tmpRoot -Force
+    try {
+        $dirA = Join-Path -Path $tmpRoot -ChildPath 'pending-a'
+        $dirB = Join-Path -Path $tmpRoot -ChildPath 'pending-b'
+        $snap = Join-Path -Path $tmpRoot -ChildPath 'status.json'
+        $cfgA = New-BridgeConfiguration -LogDirectory $tmpRoot
+        $cfgA.Defaults.PendingCheckpointDirectory = $dirA
+        $cfgB = New-BridgeConfiguration -LogDirectory $tmpRoot
+        $cfgB.Defaults.PendingCheckpointDirectory = $dirB
+        $leaked = & $mod {
+            param($s, $cA, $cB)
+            $script:PendingCheckpointBySnapshot.Clear()
+            $rec = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = $cA.Statuses.Open; ImageHash = $null }
+            Save-BridgePendingSnapshot -ResolvedSnapshot $s -CheckpointState @($rec) -Configuration $cA
+            $resolvedB = @(Resolve-BridgePreviousSnapshot -OutputFile $s -ResolvedSnapshot $s -Configuration $cB)
+            Clear-BridgePendingSnapshot -ResolvedSnapshot $s -Configuration $cA
+            return $resolvedB.Count
+        } $snap $cfgA $cfgB
+        if ($leaked -ne 0) { throw "PendingDirB leaked $leaked cached record(s) from PendingDirA" }
+    } finally {
+        Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Assert-Replay 'BUG-04b-PendingCacheBoundOnReload' {
+    $tmpRoot = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("bw-replay-04b-" + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $tmpRoot -Force
+    try {
+        $cfg = New-BridgeConfiguration -LogDirectory $tmpRoot
+        $cfg.Defaults.PendingCheckpointDirectory = Join-Path -Path $tmpRoot -ChildPath 'pending'
+        $count = & $mod {
+            param($root, $c)
+            $script:PendingCheckpointBySnapshot.Clear()
+            $rec = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = $c.Statuses.Open; ImageHash = $null }
+            for ($i = 1; $i -le 20; $i++) {
+                $s = Join-Path -Path $root -ChildPath "snap-$i.json"
+                $jp = Get-BridgePendingCheckpointPath -ResolvedSnapshot $s -Configuration $c
+                Write-BridgePendingCheckpointFile -JournalPath $jp -Stamp 'MISSING' -CheckpointState @($rec)
+                $null = Resolve-BridgePreviousSnapshot -OutputFile $s -ResolvedSnapshot $s -Configuration $c
+            }
+            $n = $script:PendingCheckpointBySnapshot.Count
+            $script:PendingCheckpointBySnapshot.Clear()
+            return $n
+        } $tmpRoot $cfg
+        if ($count -gt 16) { throw "PendingCheckpointBySnapshot grew to $count entries (> 16 cap) on durable reload" }
+    } finally {
+        Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Assert-Replay 'BUG-05-NotificationUrlLogRedaction' {
+    $leaked = & $mod {
+        $cfg = New-BridgeConfiguration
+        $captured = [System.Collections.Generic.List[string]]::new()
+        function Write-BridgeLog { param($Stage,$Message,$Level,$Configuration) $captured.Add([string]$Message) }
+        function Write-Warning { param($Message) $captured.Add([string]$Message) }
+        function Send-BridgeNotification { param($Configuration,$Title,$Message,$Type,$PoUser,$PoApi,$Provider) }
+        function Invoke-BridgeOCRGoogleCloud { param($ApiKey,$ImageUri,$ErrorAction,$Configuration,$DownloadedImageHash) throw 'OCR failed for https://user:TOPSECRET@www.topvision.gr/dioriga/s.php?token=LEAKED' }
+        $closedEntry = [pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = $cfg.Statuses.ClosedWithSchedule; ImageUrl = 'https://user:TOPSECRET@www.topvision.gr/dioriga/s.php?token=LEAKED#frag'; ImageHash = 'ABC' }
+        $openedEntry = [pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = $cfg.Statuses.Open; ImageUrl = 'https://user:TOPSECRET@www.topvision.gr/dioriga/open.php?token=LEAKED#frag' }
+        Invoke-BridgeClosedNotification -CurrentState @($closedEntry) -ApiKey 'a' -PoUserKey 'u' -PoApiKey 'p' -Configuration $cfg
+        Invoke-BridgeOpenedNotification -CurrentState @($openedEntry) -PoUserKey 'u' -PoApiKey 'p' -Configuration $cfg
+        $joined = $captured -join [Environment]::NewLine
+        return ($joined -match 'TOPSECRET|LEAKED|#frag')
+    }
+    if ($leaked) { throw 'Notification diagnostic logs leaked URL credentials/query/fragment' }
+}
+
+Assert-Replay 'BUG-07-UnknownTopLevelConfigKey' {
+    $tmpFile = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("bw-replay-07-" + [guid]::NewGuid().ToString('N') + '.json')
+    Set-Content -LiteralPath $tmpFile -Value '{"Url":{"Source":"https://staging.example.test/"}}' -Encoding utf8
+    try {
+        $thrown = $false
+        try {
+            $null = New-BridgeConfiguration -ConfigurationPath $tmpFile
+        } catch {
+            $thrown = $true
+        }
+        if (-not $thrown) { throw 'New-BridgeConfiguration silently ignored unknown top-level key "Url"' }
+    } finally {
+        Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Write-Output ("Replay summary: " + $passes.Count + "/" + ($passes.Count + $failures.Count) + " replays passed.")
+if ($failures.Count -gt 0) { exit 1 }
+`;
+
+  let pwshOk = true;
+  try {
+    const out = execFileSync('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', pwshScript], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    process.stdout.write(out);
+  } catch (err) {
+    if (err.stdout) process.stdout.write(String(err.stdout));
+    if (err.stderr) process.stderr.write(String(err.stderr));
+    pwshOk = false;
+  }
+
+  let filebeatOk = true;
+  const tmpDir = mkdtempSync(join(tmpdir(), 'bw-replay-fb-'));
+  try {
+    const fbCheckScript = `
+set -euo pipefail
+mkdir -p "${tmpDir}/bin"
+cat > "${tmpDir}/bin/filebeat" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"export config"* ]]; then
+  if [[ "$*" != *"--strict.perms=false"* ]]; then
+    echo "missing --strict.perms=false" >&2
+    exit 1
+  fi
+  printf 'output:\n  elasticsearch:\n    hosts:\n    - http://plain.example.test:9200\n'
+else
+  printf 'STARTED_PLAINTEXT'
+fi
+EOF
+chmod +x "${tmpDir}/bin/filebeat"
+out=$(PATH="${tmpDir}/bin:$PATH" bash "${join(REPO_ROOT, 'Docker', 'start-filebeat.sh')}" 2>&1 || true)
+if [[ "$out" == *"STARTED_PLAINTEXT"* ]]; then
+  echo "  FAIL  [REPLAY] BUG-06-FilebeatPlaintextAndPerms : start-filebeat.sh allowed plaintext http:// Elasticsearch host"
+  exit 1
+fi
+if [[ "$out" == *"missing --strict.perms=false"* ]]; then
+  echo "  FAIL  [REPLAY] BUG-06-FilebeatPlaintextAndPerms : start-filebeat.sh omitted --strict.perms=false"
+  exit 1
+fi
+echo "  PASS  [REPLAY] BUG-06-FilebeatPlaintextAndPerms"
+`;
+    const fbOut = execFileSync('bash', ['-c', fbCheckScript], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    process.stdout.write(fbOut);
+  } catch (err) {
+    if (err.stdout) process.stdout.write(String(err.stdout));
+    if (err.stderr) process.stderr.write(String(err.stderr));
+    filebeatOk = false;
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  return pwshOk && filebeatOk;
+}
+
+function runDrift() {
+  const syncFile = join(SPEC_DIR, 'SYNC_COMMIT');
+  if (!existsSync(syncFile)) {
+    console.error('  FAIL  [DRIFT] spec/SYNC_COMMIT is missing.');
+    return false;
+  }
+  const syncCommit = readFileSync(syncFile, 'utf8').trim();
+  if (!/^[0-9a-f]{7,40}$/i.test(syncCommit)) {
+    console.error(`  FAIL  [DRIFT] Invalid commit hash in spec/SYNC_COMMIT: '${syncCommit}'`);
+    return false;
+  }
+  const changed = new Set();
+  const committedDiff = execFileSync(
+    'git',
+    ['-C', REPO_ROOT, 'diff', '--name-only', `${syncCommit}..HEAD`, '--', ...COVERED_PATHS],
+    { encoding: 'utf8' }
+  );
+  for (const line of committedDiff.split(/\r?\n/)) {
+    if (line.trim()) changed.add(line.trim());
+  }
+  const workingDiff = execFileSync(
+    'git',
+    ['-C', REPO_ROOT, 'diff', '--name-only', 'HEAD', '--', ...COVERED_PATHS],
+    { encoding: 'utf8' }
+  );
+  for (const line of workingDiff.split(/\r?\n/)) {
+    if (line.trim()) changed.add(line.trim());
+  }
+  if (changed.size > 0) {
+    console.error(`  FAIL  [DRIFT] DRIFT DETECTED since ${syncCommit}:`);
+    for (const p of [...changed].sort()) {
+      console.error(`        - ${p}`);
+    }
+    return false;
+  }
+  console.log(`  PASS  [DRIFT] IN SYNC (SYNC_COMMIT=${syncCommit}, 0 covered production paths drifted)`);
+  return true;
+}
+
+const args = new Set(process.argv.slice(2));
+const runAll = args.size === 0 || args.has('--all');
+const doTlc = runAll || args.has('--tlc');
+const doCode = runAll || args.has('--verify-code');
+const doReplay = runAll || args.has('--replay-bug');
+const doDrift = runAll || args.has('--drift');
+
+let ok = true;
+if (doTlc) {
+  console.log('=== Formal TLA+ Model Checking (TLC v1.7.4) ===');
+  ok = runTlc() && ok;
+}
+if (doCode) {
+  console.log('=== Real-Code Conformance Guards (--verify-code) ===');
+  ok = runVerifyCode() && ok;
+}
+if (doReplay) {
+  console.log('=== Counterexample Deterministic Replays (--replay-bug) ===');
+  ok = runReplayBug() && ok;
+}
+if (doDrift) {
+  console.log('=== SYNC_COMMIT Drift Check (--drift) ===');
+  ok = runDrift() && ok;
+}
+
+process.exit(ok ? 0 : 1);

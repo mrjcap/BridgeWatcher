@@ -1,0 +1,398 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(pwd)"
+IMAGE_TAG="${IMAGE_TAG:-mrjcap/bridgewatcher:local-e2e}"
+E2E_FIXTURE_IMAGE="${E2E_FIXTURE_IMAGE:-public.ecr.aws/docker/library/python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e}"
+FILEBEAT_IMAGE="${FILEBEAT_IMAGE:-$(grep -E 'image:\s*docker\.elastic\.co/beats/filebeat:' "$ROOT/docker-compose.yml" | awk '{print $2}')}"
+MODE="${1:-all}"
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/bw-contract-parity.XXXXXX")"
+NET="bw-parity-net-$$"
+SRV="bw-parity-srv-$$"
+APP="bw-parity-app-$$"
+PASS_COUNT=0
+FAIL_COUNT=0
+
+cleanup() {
+  docker rm -f "$APP" "$SRV" >/dev/null 2>&1 || true
+  docker network rm "$NET" >/dev/null 2>&1 || true
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+record_result() {
+  local ok="$1" label="$2" detail="${3:-}"
+  if [[ "$ok" -eq 0 ]]; then
+    echo "  PASS  [PARITY] $label"
+    PASS_COUNT=$((PASS_COUNT + 1))
+  else
+    echo "  FAIL  [PARITY] $label${detail:+ — $detail}" >&2
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+  fi
+}
+
+run_filebeat_parity() {
+  echo "=== Real Container Contract Parity: Filebeat ($FILEBEAT_IMAGE) ==="
+  docker image inspect "$FILEBEAT_IMAGE" >/dev/null 2>&1 || docker pull --quiet "$FILEBEAT_IMAGE" >/dev/null
+
+  local out rc
+
+  rc=0
+  out=$(docker run --rm --user root --read-only \
+    --security-opt no-new-privileges:true --cap-drop ALL \
+    --tmpfs /usr/share/filebeat/logs --tmpfs /usr/share/filebeat/data \
+    -v "$ROOT/Docker/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro" \
+    -v "$ROOT/Docker/check-endpoint.sh:/usr/share/filebeat/check-endpoint.sh:ro" \
+    -v "$ROOT/Docker/start-filebeat.sh:/usr/share/filebeat/start-filebeat.sh:ro" \
+    -e LOGSTASH_HOST=siem.example.test -e LOGSTASH_PORT=5044 \
+    --entrypoint bash "$FILEBEAT_IMAGE" -c '
+      set -euo pipefail
+      grep -q -- "--strict.perms=false" /usr/share/filebeat/start-filebeat.sh
+      config=$(filebeat export config --strict.perms=false)
+      printf "%s\n" "$config" | grep -q "^  logstash:"
+      filebeat test config -c /usr/share/filebeat/filebeat.yml --strict.perms=false >/dev/null
+    ' 2>&1) || rc=$?
+  record_result "$rc" "Filebeat-01: non-root :ro bind mount + real export/test config (Logstash)" "$out"
+
+  rc=0
+  out=$(docker run --rm --user root --read-only \
+    --security-opt no-new-privileges:true --cap-drop ALL \
+    --tmpfs /usr/share/filebeat/logs --tmpfs /usr/share/filebeat/data \
+    -v "$ROOT/Docker/filebeat.elasticsearch.yml:/usr/share/filebeat/filebeat.yml:ro" \
+    -v "$ROOT/Docker/check-endpoint.sh:/usr/share/filebeat/check-endpoint.sh:ro" \
+    -v "$ROOT/Docker/start-filebeat.sh:/usr/share/filebeat/start-filebeat.sh:ro" \
+    -e ELASTICSEARCH_HOST=es.example.test -e ELASTICSEARCH_PORT=9200 \
+    -e ELASTICSEARCH_PROTOCOL=http -e ELASTICSEARCH_API_KEY=dummykey \
+    "$FILEBEAT_IMAGE" /bin/bash /usr/share/filebeat/start-filebeat.sh 2>&1) || rc=$?
+  if [[ "$rc" -ne 0 && "$out" == *"Elasticsearch requires HTTPS."* ]]; then
+    record_result 0 "Filebeat-02: real compose invocation rejects ELASTICSEARCH_PROTOCOL=http"
+  else
+    record_result 1 "Filebeat-02: real compose invocation rejects ELASTICSEARCH_PROTOCOL=http" "rc=$rc out=$out"
+  fi
+
+  rc=0
+  out=$(docker run --rm --user root --read-only \
+    --security-opt no-new-privileges:true --cap-drop ALL \
+    --tmpfs /usr/share/filebeat/logs --tmpfs /usr/share/filebeat/data \
+    -v "$ROOT/Docker/filebeat.elasticsearch.yml:/usr/share/filebeat/filebeat.yml:ro" \
+    -v "$ROOT/Docker/check-endpoint.sh:/usr/share/filebeat/check-endpoint.sh:ro" \
+    -v "$ROOT/Docker/start-filebeat.sh:/usr/share/filebeat/start-filebeat.sh:ro" \
+    -e ELASTICSEARCH_HOST=https://es.example.test -e ELASTICSEARCH_PORT=9200 \
+    -e ELASTICSEARCH_PROTOCOL=https -e ELASTICSEARCH_API_KEY=dummykey \
+    "$FILEBEAT_IMAGE" /bin/bash /usr/share/filebeat/start-filebeat.sh 2>&1) || rc=$?
+  if [[ "$rc" -ne 0 && "$out" == *"bare host"* ]]; then
+    record_result 0 "Filebeat-03: real compose invocation rejects schemed ELASTICSEARCH_HOST"
+  else
+    record_result 1 "Filebeat-03: real compose invocation rejects schemed ELASTICSEARCH_HOST" "rc=$rc out=$out"
+  fi
+
+  cat > "$WORK/plain-es.yml" <<'YAML'
+filebeat.inputs:
+  - type: filestream
+    id: bridgewatcher-logs
+    paths:
+      - /var/log/bridgewatcher/*.log
+output.elasticsearch:
+  hosts: ["http://plain-es.example.test:9200"]
+YAML
+  chmod 0644 "$WORK/plain-es.yml"
+  rc=0
+  out=$(docker run --rm --user root --read-only \
+    --security-opt no-new-privileges:true --cap-drop ALL \
+    --tmpfs /usr/share/filebeat/logs --tmpfs /usr/share/filebeat/data \
+    -v "$WORK/plain-es.yml:/usr/share/filebeat/filebeat.yml:ro" \
+    -v "$ROOT/Docker/check-endpoint.sh:/usr/share/filebeat/check-endpoint.sh:ro" \
+    -v "$ROOT/Docker/start-filebeat.sh:/usr/share/filebeat/start-filebeat.sh:ro" \
+    -e ELASTICSEARCH_PROTOCOL=https \
+    "$FILEBEAT_IMAGE" /bin/bash /usr/share/filebeat/start-filebeat.sh 2>&1) || rc=$?
+  if [[ "$rc" -ne 0 && "$out" == *"HTTPS"* ]]; then
+    record_result 0 "Filebeat-04: real container rejects plaintext http:// inside exported ES YAML"
+  else
+    record_result 1 "Filebeat-04: real container rejects plaintext http:// inside exported ES YAML" "rc=$rc out=$out"
+  fi
+
+  cat > "$WORK/es-disabled.yml" <<'YAML'
+filebeat.inputs:
+  - type: filestream
+    id: bridgewatcher-logs
+    paths:
+      - /var/log/bridgewatcher/*.log
+output.elasticsearch:
+  enabled: false
+  hosts: ["https://es.example.test:9200"]
+output.logstash:
+  hosts: ["siem.example.test:5044"]
+YAML
+  chmod 0644 "$WORK/es-disabled.yml"
+  rc=0
+  out=$(docker run --rm --user root --read-only \
+    --security-opt no-new-privileges:true --cap-drop ALL \
+    --tmpfs /usr/share/filebeat/logs --tmpfs /usr/share/filebeat/data \
+    -v "$WORK/es-disabled.yml:/usr/share/filebeat/filebeat.yml:ro" \
+    -v "$ROOT/Docker/check-endpoint.sh:/usr/share/filebeat/check-endpoint.sh:ro" \
+    -v "$ROOT/Docker/start-filebeat.sh:/usr/share/filebeat/start-filebeat.sh:ro" \
+    -e ELASTICSEARCH_PROTOCOL=http \
+    --entrypoint bash "$FILEBEAT_IMAGE" -c '
+      set -euo pipefail
+      config=$(filebeat export config --strict.perms=false)
+      es=$(printf "%s\n" "$config" | awk "
+        /^output:\$/ { in_output = 1; next }
+        in_output && /^[^ ]/ { in_output = 0 }
+        in_output && /^  [^ ]/ { in_elasticsearch = (\$0 == \"  elasticsearch:\"); if (in_elasticsearch) found = 1; next }
+        in_output && in_elasticsearch && /^    enabled: false\$/ { found = 0 }
+        END { print found ? \"true\" : \"false\" }
+      ")
+      [[ "$es" == "false" ]]
+    ' 2>&1) || rc=$?
+  record_result "$rc" "Filebeat-05: real export config treats output.elasticsearch.enabled=false as disabled" "$out"
+}
+
+run_bridgewatcher_parity() {
+  echo "=== Real Container Contract Parity: BridgeWatcher ($IMAGE_TAG) ==="
+  docker image inspect "$IMAGE_TAG" >/dev/null 2>&1 || {
+    record_result 1 "BridgeWatcher image present" "missing image $IMAGE_TAG"
+    return
+  }
+  docker image inspect "$E2E_FIXTURE_IMAGE" >/dev/null 2>&1 || docker pull --quiet "$E2E_FIXTURE_IMAGE" >/dev/null
+
+  local host="parity.bridgewatcher.test"
+  mkdir -p "$WORK/tls" "$WORK/ca" "$WORK/ca-empty" "$WORK/records" "$WORK/logs" "$WORK/checkpoints"
+  chmod 755 "$WORK" "$WORK/ca" "$WORK/ca-empty" "$WORK/records" "$WORK/logs"
+  chmod 700 "$WORK/tls" "$WORK/checkpoints"
+
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+    -subj "/CN=BridgeWatcher Parity CA" \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -keyout "$WORK/tls/ca.key" -out "$WORK/ca/ca.pem" 2>/dev/null
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$host" \
+    -keyout "$WORK/tls/server.key" -out "$WORK/tls/server.csr" 2>/dev/null
+  printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n' "$host" > "$WORK/tls/server.ext"
+  openssl x509 -req -in "$WORK/tls/server.csr" -CA "$WORK/ca/ca.pem" -CAkey "$WORK/tls/ca.key" \
+    -set_serial "0x$(openssl rand -hex 8)" -days 1 -extfile "$WORK/tls/server.ext" -out "$WORK/tls/server.pem" 2>/dev/null
+  rm -f "$WORK/tls/ca.key" "$WORK/tls/server.csr" "$WORK/tls/server.ext"
+  chmod 644 "$WORK/ca/ca.pem"
+
+  cat > "$WORK/parity_server.py" <<'PY'
+import json
+import os
+import ssl
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+FIX = Path('/fixtures')
+REC = Path('/records')
+PNG = (FIX / 'poseidonia-schedule.png').read_bytes()
+HOST = os.environ['PARITY_HOST']
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, status, body, ctype='application/json'):
+        self.send_response(status)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == '/__probe':
+            self._send(200, b'ok', 'text/plain')
+            return
+        if parsed.path == '/dioriga/zero-byte.php':
+            self._send(200, b'', 'image/png')
+            return
+        if parsed.path == '/dioriga/redirect.php':
+            self.send_response(302)
+            self.send_header('Location', f'https://{HOST}:8443/dioriga/good.php')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if parsed.path == '/dioriga/good.php':
+            self._send(200, PNG, 'text/plain; charset=iso-8859-1')
+            return
+        self._send(404, b'not found', 'text/plain')
+
+    def do_POST(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        length = int(self.headers.get('Content-Length') or 0)
+        _ = self.rfile.read(length) if length > 0 else b''
+        if parsed.path == '/pushover-status0':
+            self._send(200, json.dumps({'status': 0, 'errors': ['application token is invalid']}).encode('utf-8'))
+            return
+        if parsed.path == '/pushover-status1':
+            self._send(200, json.dumps({'status': 1, 'request': 'ok-req'}).encode('utf-8'))
+            return
+        if parsed.path == '/vision-top-error':
+            self._send(200, json.dumps({'error': {'code': 403, 'message': 'API key expired'}}).encode('utf-8'))
+            return
+        self._send(404, b'{}')
+
+srv = HTTPServer(('0.0.0.0', 8443), Handler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+ctx.load_cert_chain('/tls/server.pem', '/tls/server.key')
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+(REC / 'ready').write_text('ok', encoding='utf-8')
+srv.serve_forever()
+PY
+  chmod 0644 "$WORK/parity_server.py"
+
+  docker network create --internal "$NET" >/dev/null
+  docker run -d --name "$SRV" --network "$NET" --network-alias "$host" \
+    --pull=never --user "$(id -u):$(id -g)" --read-only --cap-drop ALL --security-opt no-new-privileges \
+    -e PYTHONDONTWRITEBYTECODE=1 -e PARITY_HOST="$host" \
+    -v "$WORK/parity_server.py:/srv/parity_server.py:ro" \
+    -v "$ROOT/Tests/E2E/fixtures:/fixtures:ro" \
+    -v "$WORK/tls:/tls:ro" -v "$WORK/records:/records" \
+    "$E2E_FIXTURE_IMAGE" python /srv/parity_server.py >/dev/null
+
+  for _ in $(seq 1 40); do
+    [[ -f "$WORK/records/ready" ]] && break
+    sleep 0.25
+  done
+  [[ -f "$WORK/records/ready" ]] || {
+    record_result 1 "Parity TLS server started" "timeout waiting for ready file"
+    return
+  }
+
+  local pwsh_checks
+  IFS= read -r -d '' pwsh_checks <<'PWSH' || true
+$ErrorActionPreference = 'Stop'
+$modPath = '/home/appuser/scripts/modules/BridgeWatcher/BridgeWatcher.psd1'
+Import-Module -Name $modPath -Force
+$mod = Get-Module -Name 'BridgeWatcher'
+$baseHost = $env:PARITY_HOST
+$results = @()
+
+function Run-Check {
+    param([string]$Name, [scriptblock]$Body)
+    try {
+        & $Body
+        Write-Output "PASS|$Name"
+    } catch {
+        Write-Output "FAIL|$Name|$($_.Exception.Message)"
+    }
+}
+
+Run-Check 'BW-01: Pushover HTTP 200 status=0 fails stop over real TLS 1.2+' {
+    $cfg = New-BridgeConfiguration -BaseUrl "https://${baseHost}:8443/dioriga" -PushoverApiUrl "https://${baseHost}:8443/pushover-status0" -LogDirectory '/tmp/bw-logs'
+    $threw = $false
+    try {
+        Send-BridgePushover -PoUserKey 'u' -PoApiKey 't' -Message 'hello' -Configuration $cfg -Confirm:$false
+    } catch {
+        $threw = $true
+    }
+    if (-not $threw) { throw 'Pushover HTTP 200 status=0 succeeded silently' }
+}
+
+Run-Check 'BW-02: Pushover HTTP 200 status=1 succeeds over real TLS 1.2+' {
+    $cfg = New-BridgeConfiguration -BaseUrl "https://${baseHost}:8443/dioriga" -PushoverApiUrl "https://${baseHost}:8443/pushover-status1" -LogDirectory '/tmp/bw-logs'
+    Send-BridgePushover -PoUserKey 'u' -PoApiKey 't' -Message 'hello' -Configuration $cfg -Confirm:$false
+}
+
+Run-Check 'BW-03: Zero-byte HTTP 200 image fails stop with InvalidDataException in Get-BridgeImageBuffer over real TLS' {
+    $threwInvalid = $false
+    try {
+        $null = & $mod {
+            param($h)
+            Get-BridgeImageBuffer -Url "https://${h}:8443/dioriga/zero-byte.php" -TimeoutSec 5
+        } $baseHost
+    } catch {
+        $threwInvalid = ($_.Exception -is [System.IO.InvalidDataException])
+    }
+    if (-not $threwInvalid) { throw 'Get-BridgeImageBuffer did not throw InvalidDataException on 0-byte HTTP 200 body' }
+}
+
+Run-Check 'BW-04: Binary PNG served as text/plain; charset=iso-8859-1 preserves exact MD5 over real TLS' {
+    $cfg = New-BridgeConfiguration -BaseUrl "https://${baseHost}:8443/dioriga" -LogDirectory '/tmp/bw-logs'
+    $obj = & $mod {
+        param($c)
+        Get-BridgeStatusObject -Location 'poseidonia' -Status $c.Statuses.ClosedWithSchedule -Timestamp '2026-12-25T10:00:00Z' -ImageSrc 'good.php' -Configuration $c
+    } $cfg
+    if ($obj.ImageHash -ne 'CD918AA95F316456C5D42A80D4DC7D75') { throw "Unexpected MD5: $($obj.ImageHash)" }
+}
+
+Run-Check 'BW-05: Redirect 302 on image endpoint is refused with MaximumRedirection=0 over real TLS' {
+    $cfg = New-BridgeConfiguration -BaseUrl "https://${baseHost}:8443/dioriga" -LogDirectory '/tmp/bw-logs'
+    $threw = $false
+    try {
+        $null = & $mod { param($h) Get-BridgeImageBuffer -Url "https://${h}:8443/dioriga/redirect.php" -TimeoutSec 5 } $baseHost
+    } catch {
+        $threw = $true
+    }
+    if (-not $threw) { throw 'Redirect 302 was followed instead of rejected' }
+}
+
+Run-Check 'BW-06: Google Vision HTTP 200 top-level error object fails stop over real TLS' {
+    $cfg = New-BridgeConfiguration -BaseUrl "https://${baseHost}:8443/dioriga" -OCRApiUrl "https://${baseHost}:8443/vision-top-error" -LogDirectory '/tmp/bw-logs'
+    $threw = $false
+    try {
+        $null = & $mod {
+            param($c, $h)
+            Invoke-BridgeOCRGoogleCloud -Configuration $c -ApiKey 'k' -ImageUri "https://${h}:8443/dioriga/good.php"
+        } $cfg $baseHost
+    } catch {
+        $threw = $true
+    }
+    if (-not $threw) { throw 'Top-level Vision API error returned silently without throwing' }
+}
+PWSH
+
+  local run_out
+  run_out=$(docker run --rm --pull=never --name "$APP" --network "$NET" \
+    --read-only --tmpfs /tmp:rw,noexec,nosuid --cap-drop ALL --security-opt no-new-privileges \
+    -e PARITY_HOST="$host" \
+    -e SSL_CERT_FILE=/e2e/ca/ca.pem -e SSL_CERT_DIR=/e2e/ca-empty \
+    -e BRIDGEWATCHER_PENDING_DIR=/tmp/bw-checkpoints \
+    -v "$WORK/ca/ca.pem:/e2e/ca/ca.pem:ro" \
+    -v "$WORK/ca-empty:/e2e/ca-empty:ro" \
+    -v "$ROOT/BridgeWatcher:/home/appuser/scripts/modules/BridgeWatcher:ro" \
+    -v "$ROOT/run.ps1:/home/appuser/scripts/run.ps1:ro" \
+    --entrypoint pwsh "$IMAGE_TAG" \
+    -NoLogo -NoProfile -NonInteractive -Command "$pwsh_checks" 2>&1) || true
+
+  local line status name detail found=0
+  while IFS= read -r line; do
+    if [[ "$line" == PASS\|* ]]; then
+      found=1
+      name="${line#PASS|}"
+      record_result 0 "$name"
+    elif [[ "$line" == FAIL\|* ]]; then
+      found=1
+      status="${line#FAIL|}"
+      name="${status%%|*}"
+      detail="${status#*|}"
+      record_result 1 "$name" "$detail"
+    fi
+  done <<< "$run_out"
+
+  if [[ "$found" -eq 0 ]]; then
+    record_result 1 "BridgeWatcher container parity execution" "$run_out"
+  fi
+}
+
+case "$MODE" in
+  all)
+    run_filebeat_parity
+    run_bridgewatcher_parity
+    ;;
+  filebeat)
+    run_filebeat_parity
+    ;;
+  bridgewatcher)
+    run_bridgewatcher_parity
+    ;;
+  *)
+    echo "usage: run-contract-parity.sh [all|filebeat|bridgewatcher]" >&2
+    exit 2
+    ;;
+esac
+
+echo "Contract parity summary: $PASS_COUNT passed, $FAIL_COUNT failed."
+[[ "$FAIL_COUNT" -eq 0 ]]

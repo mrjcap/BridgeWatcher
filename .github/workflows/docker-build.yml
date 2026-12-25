@@ -96,6 +96,7 @@ jobs:
             -e ELASTICSEARCH_HOST=es.example.com -e ELASTICSEARCH_API_KEY="$(openssl rand -hex 8)" \
             -v "$(pwd)/Docker/filebeat.elasticsearch.yml:/usr/share/filebeat/filebeat.yml:ro" \
             "$FILEBEAT_IMAGE" test config -c /usr/share/filebeat/filebeat.yml --strict.perms=false
+          bash Tests/E2E/run-contract-parity.sh filebeat
 
       - name: Validate compose configuration for the siem profile and syslog override
         run: |

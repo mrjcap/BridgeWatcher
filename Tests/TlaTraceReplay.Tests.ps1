@@ -995,27 +995,35 @@ Describe -Name 'TLA+ Execution-Path Trace Replay' -Fixture {
         }
     }
 
-    Context -Name 'Optional external TLA+ trace manifest validation' -Fixture {
-        It -Name 'Validates exported trace manifest structure when BRIDGEWATCHER_TLA_TRACES_PATH is supplied' -Test {
-            if (-not [string]::IsNullOrWhiteSpace($env:BRIDGEWATCHER_TLA_TRACES_PATH) -and (Test-Path -LiteralPath $env:BRIDGEWATCHER_TLA_TRACES_PATH -PathType Leaf)) {
-                $manifest = Get-Content -LiteralPath $env:BRIDGEWATCHER_TLA_TRACES_PATH -Raw -Encoding utf8 | ConvertFrom-Json
-                @($manifest.scenarios).Count | Should -BeGreaterOrEqual -ExpectedValue 20
-                $allSpecs = @(
-                    'BridgeStatusLifecycle',
-                    'TwoBridgeCheckpoint',
-                    'TwoBridgeObservationJournal',
-                    'DaemonOperations',
-                    'ReleasePipeline',
-                    'CrossProcessLocking',
-                    'HttpRetryAndFailFast',
-                    'HtmlOcrDstPipeline'
-                )
-                foreach ($specKey in $allSpecs) {
-                    $specSummary = $manifest.specs.$specKey
-                    $specSummary.coveredEdges | Should -Be -ExpectedValue $specSummary.edgeCount
-                }
-            } else {
-                $true | Should -BeTrue
+    Context -Name 'Tracked TLA+ specification suite validation' -Fixture {
+        It -Name 'Tracks all formal TLA+ specifications, configs, statechart views, verify.mjs, and SYNC_COMMIT in spec/' -Test {
+            $repoRoot = [System.IO.Path]::GetFullPath((Join-Path -Path $PSScriptRoot -ChildPath '..'))
+            $specDir = Join-Path -Path $repoRoot -ChildPath 'spec'
+            Test-Path -LiteralPath $specDir -PathType Container | Should -BeTrue
+            Test-Path -LiteralPath (Join-Path -Path $specDir -ChildPath 'verify.mjs') -PathType Leaf | Should -BeTrue
+            Test-Path -LiteralPath (Join-Path -Path $specDir -ChildPath 'SYNC_COMMIT') -PathType Leaf | Should -BeTrue
+            $syncHash = (Get-Content -LiteralPath (Join-Path -Path $specDir -ChildPath 'SYNC_COMMIT') -Raw -Encoding utf8).Trim()
+            $syncHash | Should -Match -RegularExpression '^[0-9a-f]{7,40}$'
+
+            $trackedSpecs = @(
+                'BridgeStatusLifecycle',
+                'TwoBridgeCheckpointJournal',
+                'PushoverAndOcrFailStop',
+                'CrossProcessLockingAndLogs',
+                'DaemonAndConfigSafety'
+            )
+            foreach ($specName in $trackedSpecs) {
+                $tlaPath = Join-Path -Path $specDir -ChildPath "$specName.tla"
+                $cfgPath = Join-Path -Path $specDir -ChildPath "$specName.cfg"
+                $viewPath = Join-Path -Path $specDir -ChildPath "$specName.view.mjs"
+                Test-Path -LiteralPath $tlaPath -PathType Leaf | Should -BeTrue
+                Test-Path -LiteralPath $cfgPath -PathType Leaf | Should -BeTrue
+                Test-Path -LiteralPath $viewPath -PathType Leaf | Should -BeTrue
+                $cfgContent = Get-Content -LiteralPath $cfgPath -Raw -Encoding utf8
+                $cfgContent | Should -Match -RegularExpression '(?m)^SPECIFICATION\s+Spec\s*$'
+                $cfgContent | Should -Not -Match -RegularExpression 'CHECK_DEADLOCK\s+FALSE'
+                $tlaContent = Get-Content -LiteralPath $tlaPath -Raw -Encoding utf8
+                $tlaContent | Should -Match -RegularExpression 'WF_vars'
             }
         }
     }
