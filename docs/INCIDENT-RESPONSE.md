@@ -1,6 +1,6 @@
 # BridgeWatcher incident response runbook
 
-> Last updated: 2026-06-26
+> Last updated: 2026-12-25
 
 ## 1. Purpose and scope
 
@@ -59,15 +59,17 @@ docker stop bridgewatcher
 
 ```powershell
 # If using docker run with env vars:
-docker run -d --name bridgewatcher \
-  -e GOOGLE_API_KEY="<new-key>" \
-  -e PUSHOVER_TOKEN="<new-token>" \
-  -e PUSHOVER_USER="<user-key>" \
-  bridgewatcher:latest
+docker run -d --name bridgewatcher `
+  --security-opt=no-new-privileges:true --cap-drop=ALL --read-only `
+  -e API_KEY="<new-key>" `
+  -e POAPI_KEY="<new-token>" `
+  -e POUSER_KEY="<user-key>" `
+  mrjcap/bridgewatcher:latest
 
-# If using Docker secrets:
-echo "<new-key>" | docker secret create google_api_key -
+# If using Docker secrets (matched by run.ps1 under /run/secrets/):
+echo "<new-key>" | docker secret create api_key -
 echo "<new-token>" | docker secret create pushover_token -
+echo "<user-key>" | docker secret create pushover_user -
 ```
 
 1. Verify the new keys work before going live:
@@ -119,8 +121,9 @@ docker logs bridgewatcher --tail 50 --timestamps
 # Check container health
 docker inspect bridgewatcher --format='{{.State.Health}}'
 
-# Test API connectivity from host
-Invoke-RestMethod -Uri "https://vision.googleapis.com/v1/images:annotate?key=$env:GOOGLE_API_KEY" `
+# Test API connectivity from host (pass API key via header, never in the URL)
+Invoke-RestMethod -Uri 'https://vision.googleapis.com/v1/images:annotate' `
+  -Headers @{ 'X-Goog-Api-Key' = $env:API_KEY } `
   -Method POST -Body '{}' -ContentType 'application/json'
 ```
 
@@ -138,12 +141,8 @@ Invoke-RestMethod -Uri "https://vision.googleapis.com/v1/images:annotate?key=$en
 # Restart existing container
 docker restart bridgewatcher
 
-# Or redeploy from image
-docker rm -f bridgewatcher
-docker run -d --name bridgewatcher \
-  --restart unless-stopped \
-  --env-file .env \
-  bridgewatcher:latest
+# Or redeploy via Compose (preserves log-data and checkpoint-data volumes)
+docker compose up -d --force-recreate bridgewatcher
 ```
 
 ### 4.3 Verification
@@ -178,7 +177,7 @@ docker export bridgewatcher > bridgewatcher-forensic.tar
 | --- | --- |
 | Preserve container logs | `docker logs bridgewatcher > compromise.log 2>&1` |
 | Check for unexpected processes | Review forensic tar for added binaries |
-| Review Trivy scan results | Run `trivy image bridgewatcher:latest` |
+| Review Trivy scan results | Run `trivy image mrjcap/bridgewatcher:latest` |
 | Check image integrity | Compare `docker image inspect` hash against known-good build |
 | Review Docker daemon logs | Check systemd journal or Docker Desktop logs |
 
@@ -189,10 +188,10 @@ docker export bridgewatcher > bridgewatcher-forensic.tar
 docker rm -f bridgewatcher
 
 # Pull or rebuild a clean image
-docker build --no-cache -t bridgewatcher:latest .
+docker build --no-cache -f Docker/Dockerfile -t mrjcap/bridgewatcher:latest .
 
 # Scan the new image
-docker run --rm aquasec/trivy image bridgewatcher:latest
+docker run --rm aquasec/trivy image mrjcap/bridgewatcher:latest
 ```
 
 ### 5.4 Credential rotation

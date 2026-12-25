@@ -15,7 +15,7 @@ upstream website and publishes results via JSON snapshots and Pushover alerts.
 | R-1 | API key exposure via logs | Low (mitigated) | High | MEDIUM | Mitigated: moved to HTTP header |
 | R-2 | Upstream website serves unexpected content | Low | Medium | LOW | Accepted |
 | R-3 | Supply chain compromise | Low | High | MEDIUM | Mitigated: SHA-pinned dependencies |
-| R-4 | Container escape | Very Low | High | LOW | Mitigated: non-root, setuid removed |
+| R-4 | Container escape | Very Low | High | LOW | Mitigated: UID 99, read-only rootfs, cap-drop ALL |
 | R-5 | API quota exhaustion | Low | Medium | LOW | Accepted: natural polling throttle |
 
 ### Risk scoring method

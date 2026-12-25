@@ -14,11 +14,28 @@ pwsh -NoProfile -File ./gate.ps1
 
 Confirm both exit code `0` and `GATE PASSED`.
 
+`gate.ps1` runs AST parse and manifest validation, `PSScriptAnalyzer`, the `0/0` code comment ratchet
+(`scripts/Test-NoCodeComments.ps1`), optional external linters (`shellcheck`, `hadolint`, `ruff`,
+`markdownlint-cli2`), and two-phase Pester execution: Coverage unit tests with 100% command coverage
+enforcement followed by Static and Review tests with coverage disabled.
+
 The gate writes JUnit test results only when you ask for them. Pass `-ExportTestResults` to write `testResults.xml`:
 
 ```powershell
 pwsh -NoProfile -File ./gate.ps1 -ExportTestResults
 ```
+
+### Fast Local Affected-Test Selection
+
+For quick pre-push feedback while iterating locally, `scripts/Select-AffectedTests.ps1` maps changed files
+through an AST reverse-dependency graph and falls back to the full suite whenever shared helpers, workflows,
+or test infrastructure change:
+
+```powershell
+pwsh -NoProfile -File ./scripts/Select-AffectedTests.ps1 -BaseRef origin/main
+```
+
+This selector is strictly for local early feedback and never narrows CI or merge-queue verification.
 
 ### Explicit Integration Verification
 
@@ -52,14 +69,26 @@ pwsh -NoProfile -File ./scripts/Invoke-TestSuite.ps1 -ShardCount 2 -RunAllShards
 ```
 
 Each shard runs in an isolated child `pwsh` process with dedicated `TMPDIR`/`TEMP`/`TMP` directories.
-The merger checks that every shard reports the same command denominator across `BridgeWatcher/Public/*.ps1` and
-`BridgeWatcher/Private/*.ps1`, then enforces 100% command coverage.
+In CI (`.github/workflows/ci.yml`), the unit suite is partitioned via `-TestPartition` into 7 parallel
+shards: 4 `Coverage` shards (measuring coverage across `BridgeWatcher/Public/*.ps1` and
+`BridgeWatcher/Private/*.ps1`) and 3 `Static` shards (`-SkipCoverage` for linter, AST review, and
+workflow checks), alongside a dedicated `Integration` job. The aggregator verifies that every Coverage
+shard reports the same command denominator, merges all 7 shards, and enforces 100% command coverage.
 
 ### Historical Per-File Timings
 
-Successful `main` CI runs record per-file durations (`test-timings.json`) to balance shards using
-longest-processing-time-first (LPT) scheduling. Unmeasured and new test files use a default weight (`0.5s`).
-The shard inventory check ensures no tracked test is omitted or duplicated.
+`Tests/test-timings.seed.json` stores per-file CI durations so `scripts/Invoke-TestSuite.ps1` balances
+shards using longest-processing-time-first (LPT) scheduling, and CI records fresh `test-timings.json`
+artifacts on each run. Unmeasured and new test files use a default weight (`0.5s`). The shard inventory
+check ensures no tracked test is omitted or duplicated.
+
+### Hermetic Docker E2E Verification
+
+Container changes are verified end-to-end by `Tests/E2E/run-image-e2e.sh` against the built image on an
+`--internal` Docker network using an ephemeral ECDSA CA and local HTTPS fixture server across three modes:
+`happy` (full poll, OCR, Pushover, and snapshot write), `pushover-reject` (negative control confirming the
+snapshot stays unchanged on notification failure), and `readonly-locks` (concurrent `Wait-BridgePathLock`
+serialization under `--read-only`).
 
 ## CI Timing Reports
 
