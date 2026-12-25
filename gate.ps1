@@ -126,15 +126,48 @@ if ($staticFailures.Count -gt 0) {
 
 Write-Output -InputObject 'Running Pester...'
 $pesterSw = [System.Diagnostics.Stopwatch]::StartNew()
+. (Join-Path -Path $repoRoot -ChildPath 'scripts/Invoke-TestSuite.ps1')
+$inventory = Get-TrackedTestInventory -Root $repoRoot
 Import-Module -Name './BridgeWatcher/BridgeWatcher.psd1' -Force
-$config = New-PesterConfiguration -Hashtable (Import-PowerShellDataFile -Path './Tests/PesterConfiguration.psd1')
-$config.TestResult.Enabled = $ExportTestResults.IsPresent
-$r = Invoke-Pester -Configuration $config
+
+$covConfigData = Import-PowerShellDataFile -LiteralPath './Tests/PesterConfiguration.psd1'
+$junitFinalPath = $covConfigData.TestResult.OutputPath
+$coverageJunitPath = $null
+$staticJunitPath = $null
+try {
+    $covConfigData.Run.Path = @($inventory.CoverageUnitFiles | ForEach-Object -Process { [System.Management.Automation.WildcardPattern]::Escape($_) })
+    $covConfigData.TestResult.Enabled = $ExportTestResults.IsPresent
+    if ($ExportTestResults.IsPresent) {
+        $coverageJunitPath = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ('bw-gate-cov-' + [guid]::NewGuid().ToString('N') + '.xml')
+        $covConfigData.TestResult.OutputPath = $coverageJunitPath
+    }
+    $covResult = Invoke-Pester -Configuration (New-PesterConfiguration -Hashtable $covConfigData)
+
+    $staticConfigData = Import-PowerShellDataFile -LiteralPath './Tests/PesterConfiguration.psd1'
+    $staticConfigData.Run.Path = @($inventory.StaticUnitFiles | ForEach-Object -Process { [System.Management.Automation.WildcardPattern]::Escape($_) })
+    $staticConfigData.CodeCoverage.Enabled = $false
+    $staticConfigData.TestResult.Enabled = $ExportTestResults.IsPresent
+    if ($ExportTestResults.IsPresent) {
+        $staticJunitPath = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ('bw-gate-static-' + [guid]::NewGuid().ToString('N') + '.xml')
+        $staticConfigData.TestResult.OutputPath = $staticJunitPath
+    }
+    $staticResult = Invoke-Pester -Configuration (New-PesterConfiguration -Hashtable $staticConfigData)
+
+    if ($ExportTestResults.IsPresent) {
+        Merge-ShardJUnitXml -InputFiles @($coverageJunitPath, $staticJunitPath) -OutputPath $junitFinalPath
+    }
+} finally {
+    foreach ($tmpFile in @($coverageJunitPath, $staticJunitPath)) {
+        if (-not [string]::IsNullOrWhiteSpace($tmpFile) -and (Test-Path -LiteralPath $tmpFile)) {
+            Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 $pesterSw.Stop()
 Write-Output -InputObject ("Pester: {0:N2}s" -f $pesterSw.Elapsed.TotalSeconds)
 
-if ($r.Result -ne 'Passed') { throw 'GATE FAILED: Tests did not pass.' }
-if ($r.CodeCoverage.CoveragePercent -lt 100) { throw 'GATE FAILED: Coverage < 100%.' }
+if ($covResult.Result -ne 'Passed' -or $staticResult.Result -ne 'Passed') { throw 'GATE FAILED: Tests did not pass.' }
+if ($covResult.CodeCoverage.CoveragePercent -lt 100) { throw 'GATE FAILED: Coverage < 100%.' }
 
 $totalSw.Stop()
 Write-Output -InputObject ("Gate total: {0:N2}s" -f $totalSw.Elapsed.TotalSeconds)

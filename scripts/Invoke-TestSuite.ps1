@@ -71,6 +71,9 @@ Optional directory path to export per-shard manifest, summary, JUnit XML, covera
 
 .PARAMETER MergeShardArtifactsDirectory
 Optional directory containing shard-* subdirectories exported by matrix CI jobs to verify inventory completeness and merge JUnit, coverage, and timings.
+
+.PARAMETER TestPartition
+Optional unit test partition to execute: All (default), Coverage (module-exercising tests), or Static (pure static/review/tooling tests).
 #>
 [CmdletBinding()]
 param(
@@ -140,7 +143,11 @@ param(
     [string]$EmitShardArtifactsDirectory = '',
 
     [Parameter()]
-    [string]$MergeShardArtifactsDirectory = ''
+    [string]$MergeShardArtifactsDirectory = '',
+
+    [Parameter()]
+    [ValidateSet('All', 'Coverage', 'Static')]
+    [string]$TestPartition = 'All'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -222,9 +229,14 @@ function Test-IsIntegrationTestFile {
         [string]$FilePath
     )
 
+    $content = [System.IO.File]::ReadAllText($FilePath)
+    if ($content.IndexOf('Integration', [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        return $false
+    }
+
     $tokens = $null
     $errors = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile($FilePath, [ref]$tokens, [ref]$errors)
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($content, $FilePath, [ref]$tokens, [ref]$errors)
     if ($errors -and $errors.Count -gt 0) {
         $messages = ($errors | ForEach-Object -Process { $_.Message }) -join '; '
         throw "PowerShell syntax error in '$FilePath': $messages"
@@ -246,10 +258,53 @@ function Test-IsIntegrationTestFile {
 
 <#
 .SYNOPSIS
+Determines whether a repository-relative unit test path is a pure static, review, workflow, or tooling check that does not execute BridgeWatcher module code.
+
+.DESCRIPTION
+Returns true for static AST/review guardrails and workflow or script tooling test suites so CI can run them without Pester code coverage profiling while keeping new test files coverage-enabled by default.
+.PARAMETER RelativePath
+Repository-relative path to a .Tests.ps1 file.
+#>
+function Test-IsStaticNonCoverageTestFile {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)]
+        [string]$RelativePath
+    )
+
+    $normalized = $RelativePath.Replace('\', '/')
+    if ($normalized -match '^Tests/Review/.*\.Tests\.ps1$') {
+        $runtimeReviewTests = @(
+            'Tests/Review/LoopFailureContract.Tests.ps1',
+            'Tests/Review/RetryJitter.Tests.ps1',
+            'Tests/Review/UrlRedaction.Tests.ps1'
+        )
+        return ($runtimeReviewTests -notcontains $normalized)
+    }
+
+    $staticToolingTests = @(
+        'Tests/ArchitectureConstraints.Tests.ps1',
+        'Tests/DockerBuildWorkflow.Tests.ps1',
+        'Tests/Format-PlatyPSMarkdown.Tests.ps1',
+        'Tests/Get-GitCommitsSinceLastRelease.Tests.ps1',
+        'Tests/LinterCompliance.Tests.ps1',
+        'Tests/PowerShellDocsWorkflow.Tests.ps1',
+        'Tests/PublishWorkflow.Tests.ps1',
+        'Tests/ReleaseAutomation.Tests.ps1',
+        'Tests/Select-AffectedTests.Tests.ps1',
+        'Tests/Test-ModuleFunctionName.Tests.ps1',
+        'Tests/TestSuiteOrchestrator.Tests.ps1'
+    )
+    return ($staticToolingTests -contains $normalized)
+}
+
+<#
+.SYNOPSIS
 Discovers all tracked test files under Tests/ and classifies unit versus Integration-tagged files.
 
 .DESCRIPTION
-Lists test files in deterministic order and builds separate lists for unit and integration runs.
+Lists test files in deterministic order and builds separate lists for unit, coverage-enabled unit, static non-coverage unit, and integration runs.
 .PARAMETER Root
 Repository root directory.
 #>
@@ -267,6 +322,8 @@ function Get-TrackedTestInventory {
     )
 
     $unitFiles = [System.Collections.Generic.List[string]]::new()
+    $coverageUnitFiles = [System.Collections.Generic.List[string]]::new()
+    $staticUnitFiles = [System.Collections.Generic.List[string]]::new()
     $integrationFiles = [System.Collections.Generic.List[string]]::new()
 
     foreach ($file in $all) {
@@ -274,13 +331,21 @@ function Get-TrackedTestInventory {
             $integrationFiles.Add($file.FullName)
         } else {
             $unitFiles.Add($file.FullName)
+            $relPath = ConvertTo-RepoRelativePath -Path $file.FullName -Root $Root
+            if (Test-IsStaticNonCoverageTestFile -RelativePath $relPath) {
+                $staticUnitFiles.Add($file.FullName)
+            } else {
+                $coverageUnitFiles.Add($file.FullName)
+            }
         }
     }
 
     return [pscustomobject]@{
-        AllFiles         = @($all.FullName)
-        UnitFiles        = @($unitFiles)
-        IntegrationFiles = @($integrationFiles)
+        AllFiles          = @($all.FullName)
+        UnitFiles         = @($unitFiles)
+        CoverageUnitFiles = @($coverageUnitFiles)
+        StaticUnitFiles   = @($staticUnitFiles)
+        IntegrationFiles  = @($integrationFiles)
     }
 }
 
@@ -1294,10 +1359,12 @@ function Write-ShardArtifactBundle {
     }
 
     $relFiles = @($AssignedFiles | ForEach-Object -Process { ConvertTo-RepoRelativePath -Path $_ -Root $Root })
+    $hasCoverage = Test-Path -LiteralPath (Join-Path -Path $SourceDir -ChildPath 'coverage-commands.json')
     $manifest = [pscustomobject]@{
-        ShardIndex = $ShardIndex
-        ShardCount = $ShardCount
-        Files      = $relFiles
+        ShardIndex      = $ShardIndex
+        ShardCount      = $ShardCount
+        CoverageEnabled = $hasCoverage
+        Files           = $relFiles
     }
     ConvertTo-Json -InputObject $manifest -Depth 3 | Set-Content -LiteralPath (Join-Path -Path $DestinationDir -ChildPath 'manifest.json') -Encoding utf8
 }
@@ -1345,12 +1412,15 @@ function Read-ShardArtifactBundle {
 
         $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
         $summary = Get-Content -LiteralPath $summaryPath -Raw | ConvertFrom-Json
+        $covProp = $manifest.PSObject.Properties['CoverageEnabled']
+        $coverageEnabled = if ($null -ne $covProp) { [bool]$covProp.Value } else { $true }
         $bundles.Add([pscustomobject]@{
-            Index    = $i
-            Dir      = $sDir
-            Manifest = $manifest
-            Summary  = $summary
-            Files    = @($manifest.Files)
+            Index           = $i
+            Dir             = $sDir
+            Manifest        = $manifest
+            Summary         = $summary
+            CoverageEnabled = $coverageEnabled
+            Files           = @($manifest.Files)
         })
     }
 
@@ -1457,6 +1527,35 @@ function Export-ValidatedMergedCoverage {
 
 <#
 .SYNOPSIS
+Returns coverage-commands.json paths for all coverage-enabled shard bundles.
+
+.DESCRIPTION
+Collects coverage files only from shards whose manifest enabled coverage, failing loudly if no coverage-enabled shard exists.
+.PARAMETER Bundles
+Array of loaded shard bundle objects from Read-ShardArtifactBundle.
+#>
+function Get-CoverageShardFileList {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory)]
+        [object[]]$Bundles
+    )
+
+    $covFiles = [System.Collections.Generic.List[string]]::new()
+    foreach ($bundle in $Bundles) {
+        if ($bundle.CoverageEnabled) {
+            $covFiles.Add((Join-Path -Path $bundle.Dir -ChildPath 'coverage-commands.json'))
+        }
+    }
+    if ($covFiles.Count -eq 0) {
+        throw 'No coverage-enabled shard bundles were found to merge.'
+    }
+    return $covFiles.ToArray()
+}
+
+<#
+.SYNOPSIS
 Merges matrix CI shard artifact bundles, verifying complete inventory, test pass status, and coverage threshold.
 
 .DESCRIPTION
@@ -1521,7 +1620,6 @@ function Invoke-ShardArtifactMerge {
     $maxDurationMs = [long]0
     $failedShards = [System.Collections.Generic.List[string]]::new()
     $junitFiles = [System.Collections.Generic.List[string]]::new()
-    $covFiles = [System.Collections.Generic.List[string]]::new()
     $timingFiles = [System.Collections.Generic.List[string]]::new()
 
     foreach ($b in $bundles) {
@@ -1531,13 +1629,12 @@ function Invoke-ShardArtifactMerge {
         $totalSkipped += [int]$s.SkippedCount
         $totalNotRun += [int]$s.NotRunCount
         $maxDurationMs = [Math]::Max($maxDurationMs, [long]$s.DurationMs)
-        Write-Information -MessageData ("Shard {0}: Result={1} Passed={2} Failed={3} Skipped={4} Files={5} Duration={6:N2}s" -f $b.Index, $s.Result, $s.PassedCount, $s.FailedCount, $s.SkippedCount, $s.FilesExecuted, ($s.DurationMs / 1000.0)) -InformationAction Continue
+        Write-Information -MessageData ("Shard {0}: Result={1} Passed={2} Failed={3} Skipped={4} Files={5} Coverage={6} Duration={7:N2}s" -f $b.Index, $s.Result, $s.PassedCount, $s.FailedCount, $s.SkippedCount, $s.FilesExecuted, $b.CoverageEnabled, ($s.DurationMs / 1000.0)) -InformationAction Continue
 
         if ($s.Result -ne 'Passed' -or [int]$s.FailedCount -gt 0) {
             $failedShards.Add("Shard $($b.Index) failed ($($s.FailedCount) failed tests).")
         }
         $junitFiles.Add((Join-Path -Path $b.Dir -ChildPath 'junit.xml'))
-        $covFiles.Add((Join-Path -Path $b.Dir -ChildPath 'coverage-commands.json'))
         $timingFiles.Add((Join-Path -Path $b.Dir -ChildPath 'timings.json'))
     }
 
@@ -1550,8 +1647,9 @@ function Invoke-ShardArtifactMerge {
 
     $covResult = $null
     if (-not $SkipCoverage) {
+        $covFiles = @(Get-CoverageShardFileList -Bundles $bundles)
         $covResult = Export-ValidatedMergedCoverage `
-            -CoverageFiles @($covFiles) `
+            -CoverageFiles $covFiles `
             -Root $Root `
             -CoverageOutputPath $CoverageOutputPath `
             -CoverageThreshold $CoverageThreshold `
@@ -1611,6 +1709,10 @@ $targetFiles = if ($TestFiles.Count -gt 0) {
     @($inventory.IntegrationFiles)
 } elseif ($IncludeIntegration) {
     @($inventory.UnitFiles) + @($inventory.IntegrationFiles)
+} elseif ($TestPartition -eq 'Coverage') {
+    @($inventory.CoverageUnitFiles)
+} elseif ($TestPartition -eq 'Static') {
+    @($inventory.StaticUnitFiles)
 } else {
     @($inventory.UnitFiles)
 }

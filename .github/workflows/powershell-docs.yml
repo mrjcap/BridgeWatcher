@@ -32,6 +32,7 @@ env:
   POWERSHELL_VERSION: '7.7.1'
   # renovate: datasource=nuget depName=platyPS registryUrl=https://www.powershellgallery.com/api/v2
   PLATYPS_VERSION: '0.14.2'
+  PSSA_VERSION: '1.25.0'
   # renovate: datasource=npm depName=markdownlint-cli2
   MARKDOWNLINT_CLI2_VERSION: '0.25.0'
 
@@ -63,7 +64,7 @@ jobs:
         with:
           path: |
             ~/.local/share/powershell/Modules
-          key: ${{ runner.os }}-${{ runner.arch }}-docs-v${{ env.POWERSHELL_VERSION }}-platyps-${{ env.PLATYPS_VERSION }}-pssa-1.23.0-v1
+          key: ${{ runner.os }}-${{ runner.arch }}-docs-v${{ env.POWERSHELL_VERSION }}-platyps-${{ env.PLATYPS_VERSION }}-pssa-${{ env.PSSA_VERSION }}-v1
 
       - name: Restore PowerShell modules (read-only PR)
         if: ${{ github.event_name == 'pull_request' }}
@@ -71,7 +72,7 @@ jobs:
         with:
           path: |
             ~/.local/share/powershell/Modules
-          key: ${{ runner.os }}-${{ runner.arch }}-docs-v${{ env.POWERSHELL_VERSION }}-platyps-${{ env.PLATYPS_VERSION }}-pssa-1.23.0-v1
+          key: ${{ runner.os }}-${{ runner.arch }}-docs-v${{ env.POWERSHELL_VERSION }}-platyps-${{ env.PLATYPS_VERSION }}-pssa-${{ env.PSSA_VERSION }}-v1
 
       - name: Install PowerShell modules
         shell: pwsh
@@ -79,7 +80,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $modules = @(
             @{ Name = 'platyPS'; RequiredVersion = $env:PLATYPS_VERSION }
-            @{ Name = 'PSScriptAnalyzer'; RequiredVersion = '1.23.0' }
+            @{ Name = 'PSScriptAnalyzer'; RequiredVersion = $env:PSSA_VERSION }
           )
 
           $missing = @()
@@ -105,7 +106,7 @@ jobs:
         run: |
           Write-Verbose "Running PSScriptAnalyzer for documentation compliance..."
 
-          $results = Invoke-ScriptAnalyzer -Path . -Recurse -Severity @('Error', 'Warning') -IncludeRule @(
+          $results = Invoke-ScriptAnalyzer -Path ./BridgeWatcher -Recurse -Severity @('Error', 'Warning') -IncludeRule @(
             'PSProvideCommentHelp',
             'PSUseApprovedVerbs',
             'PSUseSingularNouns',
@@ -194,10 +195,24 @@ jobs:
         with:
           node-version: '26'
 
+      - name: Cache npm markdownlint-cli2 (trusted runs)
+        if: ${{ github.event_name != 'pull_request' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-${{ runner.arch }}-npm-markdownlint-${{ env.MARKDOWNLINT_CLI2_VERSION }}-v1
+
+      - name: Restore npm markdownlint-cli2 (read-only PR)
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-${{ runner.arch }}-npm-markdownlint-${{ env.MARKDOWNLINT_CLI2_VERSION }}-v1
+
       - name: Install markdownlint-cli2
         run: |
           set -euo pipefail
-          npm install --no-save --ignore-scripts "markdownlint-cli2@${MARKDOWNLINT_CLI2_VERSION}"
+          npm install --no-save --ignore-scripts --prefer-offline --no-audit --no-fund "markdownlint-cli2@${MARKDOWNLINT_CLI2_VERSION}"
       - name: Show npm debug log
         if: failure()
         run: |

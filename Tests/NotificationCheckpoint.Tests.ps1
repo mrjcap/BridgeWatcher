@@ -587,7 +587,10 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
                 Test-BridgeOwnedPrivatePath -Path $ReparsePath | Should -BeFalse
 
                 $savedIsWin = $script:IsWindowsPlatform
+                $savedUseNative = $script:UseNativeUnixFileMode
                 try {
+                    $script:UnixToolSourceCache.Clear()
+                    $script:UnixCurrentUid = $null
                     $script:IsWindowsPlatform = $true
                     Mock -CommandName Get-Command -MockWith { throw 'Should not resolve Unix tools on Windows' } -ParameterFilter { $Name -in @('stat', 'id', 'chmod') }
                     Get-BridgeUnixPathMeta -Path $ProbeDir | Should -BeNullOrEmpty
@@ -595,6 +598,18 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
                     [System.IO.File]::ReadAllText($ChmodProbeFile).Trim() | Should -BeExactly -ExpectedValue ''
 
                     $script:IsWindowsPlatform = $false
+                    if ($null -ne $script:UnixFileModeType) {
+                        $script:UseNativeUnixFileMode = $true
+                        Set-BridgePrivatePathMode -Path $ChmodProbeFile -Mode '600'
+                        Set-BridgePrivatePathMode -Path $ProbeDir -Mode '700'
+                        Set-BridgePrivatePathMode -Path (Join-Path -Path $RootDir -ChildPath 'missing-mode-target') -Mode '600'
+                        ([int][System.IO.File]::GetUnixFileMode($ChmodProbeFile) -band 0x1FF) | Should -Be -ExpectedValue 0x180
+                        ([int][System.IO.File]::GetUnixFileMode($ProbeDir) -band 0x1FF) | Should -Be -ExpectedValue 0x1C0
+                    }
+
+                    $script:UseNativeUnixFileMode = $false
+                    $script:UnixToolSourceCache.Clear()
+                    $script:UnixCurrentUid = $null
                     Mock -CommandName Get-Command -MockWith { $null } -ParameterFilter { $Name -in @('stat', 'id', 'chmod') }
                     Get-BridgeUnixPathMeta -Path $ProbeDir | Should -BeNullOrEmpty
                     Set-BridgePrivatePathMode -Path $ProbeDir -Mode '700'
@@ -610,6 +625,11 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
                     $gnuMeta.CurrentUid | Should -Be -ExpectedValue 1000
                     $gnuMeta.Mode | Should -Be -ExpectedValue 0x1C0
 
+                    $cachedMeta = Get-BridgeUnixPathMeta -Path $ProbeDir
+                    $cachedMeta.CurrentUid | Should -Be -ExpectedValue 1000
+                    Should -Invoke -CommandName Get-Command -Times 2 -Exactly -Scope It -ParameterFilter { $Name -eq 'stat' }
+
+                    $script:UnixToolSourceCache.Clear()
                     Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'stat' } -MockWith {
                         [pscustomobject]@{ Source = { if ($args[0] -eq '-f') { '1000:600' } else { '' } } }
                     }
@@ -617,12 +637,33 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
                     $bsdMeta.OwnerUid | Should -Be -ExpectedValue 1000
                     $bsdMeta.Mode | Should -Be -ExpectedValue 0x180
 
+                    $script:UnixToolSourceCache.Clear()
                     Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'stat' } -MockWith {
                         [pscustomobject]@{ Source = { '' } }
                     }
                     $invalidMeta = Get-BridgeUnixPathMeta -Path $ProbeDir
                     $invalidMeta.OwnerUid | Should -Be -ExpectedValue -1
                     $invalidMeta.Mode | Should -Be -ExpectedValue 0x1FF
+
+                    $script:UnixToolSourceCache.Clear()
+                    $script:UnixCurrentUid = $null
+                    Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'id' } -MockWith {
+                        [pscustomobject]@{ Source = { 'not-a-uid' } }
+                    }
+                    Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'stat' } -MockWith {
+                        [pscustomobject]@{ Source = { '1000:600' } }
+                    }
+                    $invalidUidMeta = Get-BridgeUnixPathMeta -Path $ProbeDir
+                    $invalidUidMeta.OwnerUid | Should -Be -ExpectedValue -1
+                    $invalidUidMeta.Mode | Should -Be -ExpectedValue 0x1FF
+
+                    $script:UnixToolSourceCache.Remove('id')
+                    Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'id' } -MockWith {
+                        [pscustomobject]@{ Source = { '1000' } }
+                    }
+                    $recoveredUidMeta = Get-BridgeUnixPathMeta -Path $ProbeDir
+                    $recoveredUidMeta.OwnerUid | Should -Be -ExpectedValue 1000
+                    $recoveredUidMeta.CurrentUid | Should -Be -ExpectedValue 1000
 
                     Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'chmod' } -MockWith {
                         [pscustomobject]@{ Source = { param($ModeArg, $PathArg) Set-Content -LiteralPath $PathArg -Value $ModeArg -Encoding utf8 } }
@@ -631,6 +672,9 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
                     (Get-Content -LiteralPath $ChmodProbeFile -Raw).Trim() | Should -Be -ExpectedValue '600'
                 } finally {
                     $script:IsWindowsPlatform = $savedIsWin
+                    $script:UseNativeUnixFileMode = $savedUseNative
+                    $script:UnixToolSourceCache.Clear()
+                    $script:UnixCurrentUid = $null
                 }
 
                 Mock -CommandName Get-BridgeUnixPathMeta -MockWith { [pscustomobject]@{ OwnerUid = 99999; CurrentUid = 1001; Mode = 0x180 } }
@@ -1134,12 +1178,16 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
 
                 $savedWin = $script:IsWindowsPlatform
                 try {
+                    $script:UnixToolSourceCache.Clear()
+                    $script:UnixCurrentUid = $null
                     $script:IsWindowsPlatform = $false
                     Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'stat' } -MockWith { [pscustomobject]@{ Source = { '1000:700' } } }
                     Mock -CommandName Get-Command -ParameterFilter { $Name -eq 'id' } -MockWith { $null }
                     Get-BridgeUnixPathMeta -Path $Dir | Should -BeNullOrEmpty
                 } finally {
                     $script:IsWindowsPlatform = $savedWin
+                    $script:UnixToolSourceCache.Clear()
+                    $script:UnixCurrentUid = $null
                 }
             }
         } finally {
