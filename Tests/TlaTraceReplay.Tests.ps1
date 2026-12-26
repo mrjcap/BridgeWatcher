@@ -1025,6 +1025,11 @@ Describe -Name 'TLA+ Execution-Path Trace Replay' -Fixture {
                 $tlaContent = Get-Content -LiteralPath $tlaPath -Raw -Encoding utf8
                 $tlaContent | Should -Match -RegularExpression 'WF_vars'
             }
+            $fairnessCfgPath = Join-Path -Path $specDir -ChildPath 'CrossProcessLockingFairness.cfg'
+            Test-Path -LiteralPath $fairnessCfgPath -PathType Leaf | Should -BeTrue
+            $fairnessCfg = Get-Content -LiteralPath $fairnessCfgPath -Raw -Encoding utf8
+            $fairnessCfg | Should -Match -RegularExpression '(?m)^SPECIFICATION\s+SpecWithJitterFairness\s*$'
+            $fairnessCfg | Should -Match -RegularExpression 'NoWorkerStarvation'
         }
     }
 }

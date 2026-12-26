@@ -22,7 +22,8 @@ subsystems.
 - **`CrossProcessLockingAndLogs.tla`**: Cross-process `Wait-BridgePathLock`, parent vs. temp lock
   domain separation, atomic snapshot backup/restore rollback, and daily log BOM/retention safety
   (`MutualExclusion`, `NoSplitBrainLockDomain`, `SnapshotNeverLost`, `SingleBomOnDailyLog`,
-  `ActiveLockNeverPruned`, `SystemLockProgress`, `HolderAlwaysReleases`).
+  `ActiveLockNeverPruned`, `SystemLockProgress`, `HolderAlwaysReleases`), plus
+  `CrossProcessLockingFairness.cfg` proving `NoWorkerStarvation` under `SF_vars` jitter fairness.
 - **`DaemonAndConfigSafety.tla`**: `Get-BridgeStatusMonitor` outage tolerance / fast-fail on
   `ParameterBindingException`, strict `ConfigurationPath` top-level JSON schema, and Filebeat
   HTTPS endpoint guard (`NoSilentUnknownConfigKey`, `NoPlaintextConfigStart`,

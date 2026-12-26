@@ -213,7 +213,19 @@ Fairness ==
         /\ WF_vars(RestoreBackupSnapshot(w))
         /\ WF_vars(ReleaseLock(w))
 
+FairnessWithJitter ==
+    /\ \A w \in Workers :
+        /\ SF_vars(CreateMissingParentAndAcquire(w))
+        /\ SF_vars(AcquireParentLock(w))
+        /\ SF_vars(FallbackTempLockWhenBlocked(w))
+        /\ WF_vars(StageTempSnapshot(w))
+        /\ WF_vars(AtomicReplaceSuccess(w))
+        /\ WF_vars(RestoreBackupSnapshot(w))
+        /\ WF_vars(ReleaseLock(w))
+
 Spec == Init /\ [][Next]_vars /\ Fairness
+
+SpecWithJitterFairness == Init /\ [][Next]_vars /\ FairnessWithJitter
 
 MutualExclusion ==
     ~(pc["w1"] \in {"CS", "WritingTmp", "Restoring", "Done"} /\
@@ -237,4 +249,7 @@ SystemLockProgress ==
 
 HolderAlwaysReleases ==
     \A w \in Workers : (pc[w] = "CS") ~> (pc[w] = "Idle")
+
+NoWorkerStarvation ==
+    \A w \in Workers : (pc[w] = "Acquiring") ~> (pc[w] = "CS")
 =============================================================================

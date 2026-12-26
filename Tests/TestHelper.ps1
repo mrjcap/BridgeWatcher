@@ -727,3 +727,283 @@ function global:Clear-BridgeLoopbackRequestLog {
     }
     return $drained.ToArray()
 }
+
+<#
+.SYNOPSIS
+Creates an ephemeral P-256 CA certificate and leaf server certificate for 127.0.0.1.
+
+.DESCRIPTION
+Generates an isolated certificate authority and leaf certificate with IP SAN 127.0.0.1 using .NET CertificateRequest, writes the CA PEM to a temporary directory, and creates an empty directory for SSL_CERT_DIR isolation.
+#>
+function global:New-BridgeLoopbackTlsMaterial {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Test helper generating ephemeral loopback TLS certificates in temp directory')]
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param()
+
+    $certDir = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ('bw-tls-' + [guid]::NewGuid().ToString('N'))
+    $emptyDir = Join-Path -Path $certDir -ChildPath 'empty-ca'
+    $null = New-Item -ItemType Directory -Path $emptyDir -Force
+    $caPath = Join-Path -Path $certDir -ChildPath 'ca.pem'
+    $now = [DateTimeOffset]::UtcNow
+    $caKey = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+    $srvKey = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+    $caCert = $null
+    $srvLeaf = $null
+    try {
+        $caReq = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+            'CN=BridgeWatcher Sandbox CA',
+            $caKey,
+            [System.Security.Cryptography.HashAlgorithmName]::SHA256
+        )
+        $caReq.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($true, $false, 0, $true))
+        $caReq.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
+            [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::KeyCertSign -bor [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::CrlSign,
+            $true
+        ))
+        $caCert = $caReq.CreateSelfSigned($now.AddMinutes(-5), $now.AddDays(1))
+        [System.IO.File]::WriteAllText($caPath, $caCert.ExportCertificatePem(), [System.Text.UTF8Encoding]::new($false))
+
+        $srvReq = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+            'CN=127.0.0.1',
+            $srvKey,
+            [System.Security.Cryptography.HashAlgorithmName]::SHA256
+        )
+        $srvReq.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($false, $false, 0, $true))
+        $san = [System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
+        $san.AddIpAddress([System.Net.IPAddress]::Loopback)
+        $srvReq.CertificateExtensions.Add($san.Build())
+        $serial = [byte[]]::new(8)
+        [System.Security.Cryptography.RandomNumberGenerator]::Fill($serial)
+        $serial[0] = $serial[0] -band 0x7F
+        $srvLeaf = $srvReq.Create($caCert, $now.AddMinutes(-5), $now.AddDays(1), $serial)
+        $srvCert = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::CopyWithPrivateKey($srvLeaf, $srvKey)
+    } finally {
+        if ($null -ne $srvLeaf) { $srvLeaf.Dispose() }
+        if ($null -ne $caCert) { $caCert.Dispose() }
+        $srvKey.Dispose()
+        $caKey.Dispose()
+    }
+    return @{
+        CertDir           = $certDir
+        CaCertPath        = $caPath
+        EmptyCertDir      = $emptyDir
+        ServerCertificate = $srvCert
+    }
+}
+
+<#
+.SYNOPSIS
+Starts a background loopback TLS 1.2+ HTTPS server serving scripted cassettes and default routes.
+
+.DESCRIPTION
+Binds a loopback TcpListener with an ephemeral CA-signed TLS 1.2+/1.3 certificate for 127.0.0.1 inside a dedicated PowerShell runspace so sandbox tests exercise real unmodified HTTPS and origin validation without monkey-patching.
+
+.PARAMETER Port
+Optional loopback TCP port to bind; allocates a free ephemeral port when omitted or zero.
+#>
+function global:Start-BridgeLoopbackHttpsServer {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Test helper starting an isolated loopback HTTPS server')]
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter()][int]$Port = 0
+    )
+
+    $tlsMaterial = New-BridgeLoopbackTlsMaterial
+    $routes = [System.Collections.Concurrent.ConcurrentDictionary[string, System.Collections.Concurrent.ConcurrentQueue[hashtable]]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $defaultRoutes = [System.Collections.Concurrent.ConcurrentDictionary[string, hashtable]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $requests = [System.Collections.Concurrent.ConcurrentQueue[hashtable]]::new()
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
+    $listener.Start()
+    $boundPort = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+
+    $runspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+    $runspace.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $runspace
+    $null = $ps.AddScript({
+        param($TcpListener, $ServerCert, $RouteMap, $DefaultMap, $RequestLog)
+        $tlsProtocols = [System.Security.Authentication.SslProtocols]::Tls12 -bor [System.Security.Authentication.SslProtocols]::Tls13
+        $crlf2 = [byte[]]@(13, 10, 13, 10)
+        while ($true) {
+            $client = $null
+            try {
+                $client = $TcpListener.AcceptTcpClient()
+            } catch {
+                break
+            }
+            $ssl = $null
+            $ms = $null
+            try {
+                $client.ReceiveTimeout = 10000
+                $client.SendTimeout = 10000
+                $ssl = [System.Net.Security.SslStream]::new($client.GetStream(), $false)
+                $ssl.AuthenticateAsServer($ServerCert, $false, $tlsProtocols, $false)
+                $ms = [System.IO.MemoryStream]::new()
+                $buf = [byte[]]::new(4096)
+                $headerEnd = -1
+                while ($headerEnd -lt 0) {
+                    $read = $ssl.Read($buf, 0, $buf.Length)
+                    if ($read -le 0) { break }
+                    $ms.Write($buf, 0, $read)
+                    $arr = $ms.ToArray()
+                    for ($idx = 0; $idx -le ($arr.Length - 4); $idx++) {
+                        if ($arr[$idx] -eq $crlf2[0] -and $arr[$idx + 1] -eq $crlf2[1] -and $arr[$idx + 2] -eq $crlf2[2] -and $arr[$idx + 3] -eq $crlf2[3]) {
+                            $headerEnd = $idx
+                            break
+                        }
+                    }
+                }
+                if ($headerEnd -lt 0) { continue }
+                $rawAll = $ms.ToArray()
+                $headerText = [System.Text.Encoding]::ASCII.GetString($rawAll, 0, $headerEnd)
+                $headerLines = $headerText -split "`r`n"
+                $reqParts = $headerLines[0] -split ' '
+                $method = $reqParts[0]
+                $target = if ($reqParts.Length -gt 1) { $reqParts[1] } else { '/' }
+                $qIndex = $target.IndexOf('?')
+                $pathKey = if ($qIndex -ge 0) { $target.Substring(0, $qIndex) } else { $target }
+                $query = if ($qIndex -ge 0) { $target.Substring($qIndex) } else { '' }
+                $contentLength = 0
+                $apiKey = ''
+                for ($h = 1; $h -lt $headerLines.Length; $h++) {
+                    $colon = $headerLines[$h].IndexOf(':')
+                    if ($colon -gt 0) {
+                        $hName = $headerLines[$h].Substring(0, $colon).Trim()
+                        $hVal = $headerLines[$h].Substring($colon + 1).Trim()
+                        if ($hName.Equals('Content-Length', [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $null = [int]::TryParse($hVal, [ref]$contentLength)
+                        } elseif ($hName.Equals('X-Goog-Api-Key', [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $apiKey = $hVal
+                        }
+                    }
+                }
+                $bodyStart = $headerEnd + 4
+                while (($ms.Length - $bodyStart) -lt $contentLength) {
+                    $read = $ssl.Read($buf, 0, $buf.Length)
+                    if ($read -le 0) { break }
+                    $ms.Write($buf, 0, $read)
+                }
+                $finalRaw = $ms.ToArray()
+                $bodyLen = [Math]::Max(0, [Math]::Min($contentLength, $finalRaw.Length - $bodyStart))
+                $bodyText = if ($bodyLen -gt 0) { [System.Text.Encoding]::UTF8.GetString($finalRaw, $bodyStart, $bodyLen) } else { '' }
+                $RequestLog.Enqueue(@{
+                    Method = $method
+                    Path   = $pathKey
+                    Query  = $query
+                    ApiKey = $apiKey
+                    Body   = $bodyText
+                })
+
+                $queue = $null
+                $cassette = $null
+                if ($RouteMap.TryGetValue($pathKey, [ref]$queue)) {
+                    $null = $queue.TryDequeue([ref]$cassette)
+                }
+                if ($null -eq $cassette) {
+                    $null = $DefaultMap.TryGetValue($pathKey, [ref]$cassette)
+                }
+                if ($null -eq $cassette) {
+                    foreach ($entry in $DefaultMap.GetEnumerator()) {
+                        if ($entry.Key.Contains('*') -and $pathKey -like $entry.Key) {
+                            $cassette = $entry.Value
+                            break
+                        }
+                    }
+                }
+                if ($null -eq $cassette) {
+                    $cassette = @{
+                        StatusCode  = 404
+                        ContentType = 'text/plain; charset=utf-8'
+                        BodyBytes   = [System.Text.Encoding]::UTF8.GetBytes('no cassette queued')
+                        Headers     = @{}
+                    }
+                }
+                [byte[]]$outBytes = if ($cassette.ContainsKey('BodyBytes') -and $null -ne $cassette.BodyBytes) {
+                    [byte[]]$cassette.BodyBytes
+                } else {
+                    [byte[]]@()
+                }
+                $ctype = if ($cassette.ContainsKey('ContentType') -and -not [string]::IsNullOrWhiteSpace([string]$cassette.ContentType)) {
+                    [string]$cassette.ContentType
+                } else {
+                    'application/octet-stream'
+                }
+                $sb = [System.Text.StringBuilder]::new()
+                $null = $sb.Append("HTTP/1.1 $([int]$cassette.StatusCode) Status`r`n")
+                $null = $sb.Append("Content-Type: $ctype`r`n")
+                $null = $sb.Append("Content-Length: $($outBytes.Length)`r`n")
+                if ($cassette.ContainsKey('Headers') -and $null -ne $cassette.Headers) {
+                    foreach ($hk in $cassette.Headers.Keys) {
+                        $null = $sb.Append("${hk}: $([string]$cassette.Headers[$hk])`r`n")
+                    }
+                }
+                $null = $sb.Append("Connection: close`r`n`r`n")
+                $hdrBytes = [System.Text.Encoding]::ASCII.GetBytes($sb.ToString())
+                $ssl.Write($hdrBytes, 0, $hdrBytes.Length)
+                if ($outBytes.Length -gt 0) {
+                    $ssl.Write($outBytes, 0, $outBytes.Length)
+                }
+                $ssl.Flush()
+            } catch {
+                $null = $_
+            } finally {
+                if ($null -ne $ms) { $ms.Dispose() }
+                if ($null -ne $ssl) { $ssl.Dispose() }
+                if ($null -ne $client) { $client.Dispose() }
+            }
+        }
+    }).AddArgument($listener).AddArgument($tlsMaterial.ServerCertificate).AddArgument($routes).AddArgument($defaultRoutes).AddArgument($requests)
+    $asyncHandle = $ps.BeginInvoke()
+
+    return @{
+        BaseUrl           = "https://127.0.0.1:$boundPort"
+        Port              = $boundPort
+        Listener          = $listener
+        Runspace          = $runspace
+        PowerShell        = $ps
+        AsyncHandle       = $asyncHandle
+        Routes            = $routes
+        DefaultRoutes     = $defaultRoutes
+        Requests          = $requests
+        CertDir           = $tlsMaterial.CertDir
+        CaCertPath        = $tlsMaterial.CaCertPath
+        EmptyCertDir      = $tlsMaterial.EmptyCertDir
+        ServerCertificate = $tlsMaterial.ServerCertificate
+    }
+}
+
+<#
+.SYNOPSIS
+Stops and disposes a background loopback HTTPS test server and removes its ephemeral certificates.
+
+.DESCRIPTION
+Stops the TcpListener, disposes the background PowerShell runspace and TLS certificate, and removes the temporary CA directory cleanly.
+
+.PARAMETER Server
+Hashtable handle returned by Start-BridgeLoopbackHttpsServer.
+#>
+function global:Stop-BridgeLoopbackHttpsServer {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Test helper stopping an isolated loopback HTTPS server')]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Server
+    )
+
+    try { $Server.Listener.Stop() } catch { $null = $_ }
+    try { $Server.PowerShell.Stop() } catch { $null = $_ }
+    try { $Server.PowerShell.Dispose() } catch { $null = $_ }
+    try { $Server.Runspace.Close() } catch { $null = $_ }
+    try { $Server.Runspace.Dispose() } catch { $null = $_ }
+    try {
+        if ($null -ne $Server.ServerCertificate) {
+            $Server.ServerCertificate.Dispose()
+        }
+    } catch {
+        $null = $_
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Server.CertDir)) {
+        Remove-Item -LiteralPath $Server.CertDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}

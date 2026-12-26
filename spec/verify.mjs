@@ -11,11 +11,12 @@ const REPO_ROOT = resolve(SPEC_DIR, '..');
 const EXPECTED_TLC_SHA256 = '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88';
 
 const SPECS = [
-  'BridgeStatusLifecycle',
-  'TwoBridgeCheckpointJournal',
-  'PushoverAndOcrFailStop',
-  'CrossProcessLockingAndLogs',
-  'DaemonAndConfigSafety'
+  { name: 'BridgeStatusLifecycle', tla: 'BridgeStatusLifecycle.tla', cfg: 'BridgeStatusLifecycle.cfg' },
+  { name: 'TwoBridgeCheckpointJournal', tla: 'TwoBridgeCheckpointJournal.tla', cfg: 'TwoBridgeCheckpointJournal.cfg' },
+  { name: 'PushoverAndOcrFailStop', tla: 'PushoverAndOcrFailStop.tla', cfg: 'PushoverAndOcrFailStop.cfg' },
+  { name: 'CrossProcessLockingAndLogs', tla: 'CrossProcessLockingAndLogs.tla', cfg: 'CrossProcessLockingAndLogs.cfg' },
+  { name: 'CrossProcessLockingFairness', tla: 'CrossProcessLockingAndLogs.tla', cfg: 'CrossProcessLockingFairness.cfg' },
+  { name: 'DaemonAndConfigSafety', tla: 'DaemonAndConfigSafety.tla', cfg: 'DaemonAndConfigSafety.cfg' }
 ];
 
 const COVERED_PATHS = [
@@ -64,9 +65,10 @@ function runTlc() {
   let failed = 0;
   const results = [];
   try {
-    for (const name of SPECS) {
-      const tlaFile = join(SPEC_DIR, `${name}.tla`);
-      const cfgFile = join(SPEC_DIR, `${name}.cfg`);
+    for (const specEntry of SPECS) {
+      const { name, tla, cfg } = specEntry;
+      const tlaFile = join(SPEC_DIR, tla);
+      const cfgFile = join(SPEC_DIR, cfg);
       const metaDir = join(metaBase, name);
       mkdirSync(metaDir, { recursive: true });
       try {
@@ -232,6 +234,26 @@ function runVerifyCode() {
       test: (src) =>
         /\$stream\.Flush\(\$true\)/.test(src) &&
         /Failed to restore snapshot backup/.test(src)
+    },
+    {
+      id: 'G09-OcrDstNormalization',
+      spec: 'BridgeStatusLifecycle',
+      file: 'BridgeWatcher/Private/ConvertFrom-BridgeOCRResult.ps1',
+      desc: 'Normalize spring-forward invalid DST wall times before persisting schedule bounds',
+      test: (src) =>
+        /\$TimeZone\.IsInvalidTime\(\$candidate\)/.test(src) &&
+        /\$zone\.IsInvalidTime\(.+\)\s*\)\s*\{\s*\$To\.AddHours\(1\)/.test(src)
+    },
+    {
+      id: 'G10-DaemonSandboxNoMonkeyPatch',
+      spec: 'DaemonAndConfigSafety',
+      file: 'Tests/DaemonSandboxE2E.Tests.ps1',
+      desc: 'Run unmodified run.ps1 over real TLS 1.2+ without monkey-patching URL or origin validators',
+      test: (src) =>
+        /Start-BridgeLoopbackHttpsServer/.test(src) &&
+        /SSL_CERT_FILE/.test(src) &&
+        !/function\s+script:Test-BridgeHttpsUrl/.test(src) &&
+        !/function\s+script:Resolve-BridgeTrustedImageUrl/.test(src)
     }
   ];
 
