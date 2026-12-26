@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(pwd)"
 IMAGE_TAG="${IMAGE_TAG:-mrjcap/bridgewatcher:local-e2e}"
-E2E_FIXTURE_IMAGE="${E2E_FIXTURE_IMAGE:-public.ecr.aws/docker/library/python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e}"
+E2E_FIXTURE_IMAGE="${E2E_FIXTURE_IMAGE:-ghcr.io/astral-sh/uv:python3.13-alpine@sha256:e7bf1edaf7135c675040863f5c6a42bf7322992c0169623455eef570d6a40a10}"
 FILEBEAT_IMAGE="${FILEBEAT_IMAGE:-$(grep -E 'image:\s*docker\.elastic\.co/beats/filebeat:' "$ROOT/docker-compose.yml" | awk '{print $2}')}"
 MODE="${1:-all}"
 
