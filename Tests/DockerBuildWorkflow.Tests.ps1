@@ -40,7 +40,22 @@
 
     It -Name 'Runs the hermetic first-poll E2E test and its negative control against the built image' -Test {
         $script:content | Should -Match -RegularExpression "(?s)-\s*name:\s*Test Docker image\s+id:\s*e2e\s.*?bash Tests/E2E/run-image-e2e\.sh happy\s+bash Tests/E2E/run-image-e2e\.sh pushover-reject\s+bash Tests/E2E/run-image-e2e\.sh readonly-locks"
-        $script:content | Should -Match -RegularExpression 'E2E_FIXTURE_IMAGE:\s*public\.ecr\.aws/docker/library/python:[^@\s]+@sha256:[0-9a-f]{64}'
+        $script:content | Should -Match -RegularExpression 'E2E_FIXTURE_IMAGE:\s*ghcr\.io/astral-sh/uv:python[^@\s]+@sha256:[0-9a-f]{64}'
+        $script:content | Should -Not -Match -RegularExpression 'public\.ecr\.aws'
+        $formalPath = [System.IO.Path]::GetFullPath((Join-Path -Path $PSScriptRoot -ChildPath '../.github/workflows/formal-verification.yml'))
+        $formalContent = [System.IO.File]::ReadAllText($formalPath)
+        $formalContent | Should -Match -RegularExpression 'E2E_FIXTURE_IMAGE:\s*ghcr\.io/astral-sh/uv:python[^@\s]+@sha256:[0-9a-f]{64}'
+        $formalContent | Should -Not -Match -RegularExpression 'public\.ecr\.aws'
+        $parityPath = [System.IO.Path]::GetFullPath((Join-Path -Path $PSScriptRoot -ChildPath 'E2E/run-contract-parity.sh'))
+        $parityContent = [System.IO.File]::ReadAllText($parityPath)
+        $parityContent | Should -Match -RegularExpression 'E2E_FIXTURE_IMAGE="\$\{E2E_FIXTURE_IMAGE:-ghcr\.io/astral-sh/uv:python[^@\s]+@sha256:[0-9a-f]{64}\}"'
+        $parityContent | Should -Not -Match -RegularExpression 'public\.ecr\.aws'
+        $dockerFixtureMatch = [regex]::Match($script:content, 'E2E_FIXTURE_IMAGE:\s*(ghcr\.io/\S+)')
+        $formalFixtureMatch = [regex]::Match($formalContent, 'E2E_FIXTURE_IMAGE:\s*(ghcr\.io/\S+)')
+        $parityFixtureMatch = [regex]::Match($parityContent, 'E2E_FIXTURE_IMAGE="\$\{E2E_FIXTURE_IMAGE:-(ghcr\.io/[^}]+)\}"')
+        $dockerFixtureMatch.Success | Should -BeTrue
+        $formalFixtureMatch.Groups[1].Value | Should -Be -ExpectedValue $dockerFixtureMatch.Groups[1].Value
+        $parityFixtureMatch.Groups[1].Value | Should -Be -ExpectedValue $dockerFixtureMatch.Groups[1].Value
         $script:content | Should -Match -RegularExpression "(?s)-\s*name:\s*Upload E2E evidence\s+if:\s*always\(\)\s*&&\s*steps\.e2e\.outcome\s*==\s*'failure'"
         $e2ePath = [System.IO.Path]::GetFullPath((Join-Path -Path $PSScriptRoot -ChildPath 'E2E/run-image-e2e.sh'))
         $e2eContent = [System.IO.File]::ReadAllText($e2ePath)
