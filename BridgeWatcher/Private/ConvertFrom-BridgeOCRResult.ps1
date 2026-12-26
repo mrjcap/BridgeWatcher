@@ -147,6 +147,7 @@ function ConvertFrom-BridgeOCRResult {
     Enter-BridgeLogBatch
     try {
     $textAnnotations = @()
+    $topLevelError = Get-BridgeOptionalProperty -InputObject $ApiResponse -PropertyName 'error'
     $imageError = $null
     $responses = @(Get-BridgeOptionalProperty -InputObject $ApiResponse -PropertyName 'responses')
     if ($responses.Count -gt 0 -and $null -ne $responses[0]) {
@@ -168,8 +169,8 @@ function ConvertFrom-BridgeOCRResult {
         }
     }
     if (-not $timeRange) {
-        if ($null -ne $imageError) {
-            throw 'Google Vision reported an image error without a readable schedule.'
+        if ($null -ne $topLevelError -or $null -ne $imageError) {
+            throw 'Google Vision reported an API or image error without a readable schedule.'
         }
         Write-BridgeLogSafe -Stage 'Σφάλμα' -Message $warningMessage -Level 'Warning' -Configuration $Configuration -WarningPrefix 'Empty OCR warning log write failed'
         return $null

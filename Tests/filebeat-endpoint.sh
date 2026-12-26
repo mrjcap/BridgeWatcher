@@ -2,6 +2,7 @@
 set -euo pipefail
 
 guard="${BASH_SOURCE[0]%/*}/../Docker/check-endpoint.sh"
+readonly ERR_HTTPS='Elasticsearch requires HTTPS.'
 unset ELASTICSEARCH_HOST ELASTICSEARCH_PORT ELASTICSEARCH_PROTOCOL
 [[ $(bash "$guard" printf started) == started ]]
 for host in es.example.com '[2001:db8::1]'; do
@@ -24,7 +25,7 @@ for host in https://es.example.com es.example.com/path es.example.com:9200; do
   assert_rejected "ELASTICSEARCH_HOST=$host" 'Set ELASTICSEARCH_HOST to a bare host without a scheme, port, or path.'
 done
 for protocol in http ''; do
-  assert_rejected "ELASTICSEARCH_PROTOCOL=$protocol" 'Elasticsearch requires HTTPS.'
+  assert_rejected "ELASTICSEARCH_PROTOCOL=$protocol" "$ERR_HTTPS"
 done
 for port in '' 0 -1 65536 9200/path; do
   assert_rejected "ELASTICSEARCH_PORT=$port" 'Set ELASTICSEARCH_PORT to a number between 1 and 65535.'
@@ -34,11 +35,11 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cat > "$tmp/filebeat" <<'EOF'
 #!/usr/bin/env bash
-if [[ $* == 'export config' ]]; then
+if [[ $* == 'export config --strict.perms=false' ]]; then
   [[ ${EXPORT_FAIL-} != 1 ]] || exit 1
   cat "$EXPORTED_CONFIG"
 else
-  [[ $* == '--environment container' ]] || exit 1
+  [[ $* == '--environment container --strict.perms=false' ]] || exit 1
   printf started
 fi
 EOF
@@ -65,7 +66,74 @@ if output=$(ELASTICSEARCH_PROTOCOL=http bash "$start"); then exit 1; fi
 cat > "$EXPORTED_CONFIG" <<'EOF'
 output:
   elasticsearch:
+    hosts:
+    - http://plain.example.test:9200
+EOF
+if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
+[[ $output == "$ERR_HTTPS" ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
+    protocol: HTTP
+    hosts: [elasticsearch:9200]
+EOF
+if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
+[[ $output == "$ERR_HTTPS" ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
+    hosts:
+    - HTTP://plain.example.test:9200
+EOF
+if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
+[[ $output == "$ERR_HTTPS" ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
+    hosts:
+    - plain.example.test:9200
+EOF
+if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
+[[ $output == "$ERR_HTTPS" ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
+    hosts:
+    - https://es1.example.test:9200
+    - es2.example.test:9200
+EOF
+if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
+[[ $output == "$ERR_HTTPS" ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
+    protocol: https
+    hosts:
+    - http://plain.example.test:9200
+EOF
+if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
+[[ $output == "$ERR_HTTPS" ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
+    protocol: https
+    hosts:
+    - es.example.test:9200
+EOF
+[[ $(ELASTICSEARCH_PROTOCOL=https bash "$start") == started ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
     enabled: false
+    hosts:
+    - http://disabled.example.test:9200
   logstash:
     hosts: [logstash:5044]
 EOF

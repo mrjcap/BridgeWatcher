@@ -570,6 +570,29 @@ Describe -Name 'Invoke-BridgeClosedNotification' -Fixture {
             $c4.Message | Should -Not -Match -RegularExpression 'Σημείωση:'
         }
 
+        It -Name 'Redacts URL credentials, queries, and fragments in diagnostic logs and warnings during OCR failure' -Test {
+            $captured = [System.Collections.Generic.List[string]]::new()
+            Mock -CommandName Write-BridgeLog -MockWith { param($Message) $captured.Add([string]$Message) }
+            Mock -CommandName Write-Warning -MockWith { param($Message) $captured.Add([string]$Message) }
+            Mock -CommandName Send-BridgePushover -MockWith {}
+            Mock -CommandName Invoke-BridgeOCRGoogleCloud -MockWith {
+                throw 'Request failed for https://user:secret99@www.topvision.gr/dioriga/schedule.php?token=LEAK123#frag'
+            }
+
+            $entry = [pscustomobject]@{
+                GefyraName   = 'Ισθμία'
+                GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
+                Timestamp    = '2026-12-25T10:00:00Z'
+                ImageUrl     = 'https://user:secret99@www.topvision.gr/dioriga/schedule.php?token=LEAK123#frag'
+                ImageHash    = 'REDACTHASH'
+            }
+            Invoke-BridgeClosedNotification -Configuration $script:Config -CurrentState @($entry) -ApiKey 'x' -PoUserKey 'u' -PoApiKey 'p'
+
+            $combined = $captured -join "`n"
+            $combined | Should -Match -RegularExpression 'https://www\.topvision\.gr/dioriga/schedule\.php'
+            $combined | Should -Not -Match -RegularExpression 'secret99|LEAK123|#frag'
+        }
+
     }
 
 }

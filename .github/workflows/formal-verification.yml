@@ -1,0 +1,102 @@
+name: Formal Verification and Contract Parity
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  TLA2TOOLS_VERSION: 'v1.7.4'
+  TLA2TOOLS_SHA256: '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88'
+
+jobs:
+  formal-tla:
+    name: Formal TLA+ Model Checking, Guards, Replays and Drift
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository with history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Setup PowerShell
+        uses: milliewalky/setup-pwsh@111b66da66b9e4c068052ed1ae34fcbeb9adcf36 # v1
+
+      - name: Restore pinned tla2tools.jar cache
+        id: tlc_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/tla/tla2tools-v1.7.4.jar
+          key: tla2tools-${{ env.TLA2TOOLS_VERSION }}-${{ env.TLA2TOOLS_SHA256 }}
+
+      - name: Download and verify pinned tla2tools.jar
+        if: steps.tlc_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/share/tla"
+          curl --proto '=https' --tlsv1.2 --fail --show-error --silent --location \
+            "https://github.com/tlaplus/tlaplus/releases/download/${TLA2TOOLS_VERSION}/tla2tools.jar" \
+            -o "$HOME/.local/share/tla/tla2tools-v1.7.4.jar"
+          printf '%s  %s\n' "$TLA2TOOLS_SHA256" "$HOME/.local/share/tla/tla2tools-v1.7.4.jar" | sha256sum -c -
+
+      - name: Run formal TLA+ verification suite
+        env:
+          TLA2TOOLS_JAR: /home/runner/.local/share/tla/tla2tools-v1.7.4.jar
+        run: |
+          set -euo pipefail
+          node spec/verify.mjs --all
+
+  contract-parity:
+    name: Real-Container Contract Parity
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push' ||
+      contains(github.event.pull_request.labels.*.name, 'contract-parity')
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Build local BridgeWatcher image for contract parity
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Docker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: mrjcap/bridgewatcher:contract-parity
+
+      - name: Run real-container contract parity harness
+        env:
+          IMAGE_TAG: mrjcap/bridgewatcher:contract-parity
+          E2E_FIXTURE_IMAGE: public.ecr.aws/docker/library/python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+        run: |
+          set -euo pipefail
+          bash Tests/E2E/run-contract-parity.sh all

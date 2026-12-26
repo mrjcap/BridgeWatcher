@@ -18,9 +18,9 @@ control A.8.26 (Application Security Requirements).
 | Requirement | Implementation |
 | --- | --- |
 | All API calls must use `try/catch` blocks | Implemented in all HTTP-calling functions |
-| Errors must use structured `ErrorRecord` objects | `New-BridgeResult` pattern with error codes |
+| Errors must use structured `ErrorRecord` objects | `ThrowTerminatingError` with typed error IDs |
 | API failures must not expose credentials | Untrusted URLs pass through `Get-BridgeSanitizedDisplayUrl` |
-| Errors must be logged with severity level | `Write-BridgeLog` with Warning/Error levels |
+| Errors must be logged with severity level | `Write-BridgeLog` with Warning/Verbose/Debug levels |
 
 ## 3. Credential handling
 
@@ -36,7 +36,7 @@ control A.8.26 (Application Security Requirements).
 | Requirement | Implementation |
 | --- | --- |
 | External API calls must use HTTPS | Configuration and request validation reject plaintext URLs |
-| TLS version must be 1.2 or higher | `[Net.ServicePointManager]::SecurityProtocol` |
+| TLS version must be 1.2 or higher | PowerShell 7 / .NET `SocketsHttpHandler` OS TLS defaults |
 | Certificate validation must not be disabled | Default .NET validation preserved |
 
 The HTTPS requirement covers `Source`, `BaseImage`, `OCRApi`, and `PushoverApi`.
@@ -51,7 +51,7 @@ The HTTPS requirement covers `Source`, `BaseImage`, `OCRApi`, and `PushoverApi`.
 
 | Requirement | Implementation |
 | --- | --- |
-| JSON writes must be atomic and serialized | `Wait-BridgePathLock`, temp file with `fsync`, and `File.Replace` |
+| JSON writes must be atomic and serialized | `Wait-BridgePathLock`, `Flush($true)`, `File.Move` / `File.Replace` |
 | Status files must be validated on read | `Test-Path` and JSON parse validation |
 | State must survive restarts and I/O errors | JSON snapshot plus owner-only (`0700`/`0600`) `.pending.json` |
 | Pending checkpoints reject tampered paths | `Test-BridgeOwnedPrivatePath` blocks symlinks and foreign owners |

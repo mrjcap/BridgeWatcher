@@ -163,9 +163,47 @@ function Get-BridgeCachedImageHash {
 
 <#
 .SYNOPSIS
+Extracts non-empty raw image bytes from a web response and disposes the response object.
+
+.DESCRIPTION
+Prefers RawContentStream to preserve binary image payloads even when served with text content types, falls back to byte array or UTF-8 string content, rejects zero-byte bodies with InvalidDataException, and always disposes IDisposable responses.
+
+.PARAMETER Response
+The response object returned by Invoke-WebRequest.
+#>
+function Read-BridgeImageResponseBytes {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Returns a non-empty raw image byte array from an HTTP response.')]
+    [CmdletBinding()]
+    [OutputType([byte[]])]
+    param (
+        [Parameter(Mandatory)][object]$Response
+    )
+
+    try {
+        $rawProp = $Response.PSObject.Properties['RawContentStream']
+        $bytes = if ($null -ne $rawProp -and $rawProp.Value -is [System.IO.MemoryStream] -and $rawProp.Value.Length -gt 0) {
+            [byte[]]($rawProp.Value.ToArray())
+        } elseif ($Response.Content -is [byte[]]) {
+            $Response.Content
+        } else {
+            [System.Text.Encoding]::UTF8.GetBytes([string]$Response.Content)
+        }
+        if ($null -eq $bytes -or $bytes.Length -eq 0) {
+            throw [System.IO.InvalidDataException]::new('Schedule image response body was empty.')
+        }
+        $PSCmdlet.WriteObject($bytes, $false)
+    } finally {
+        if ($Response -is [System.IDisposable]) {
+            $Response.Dispose()
+        }
+    }
+}
+
+<#
+.SYNOPSIS
 Λήψη δεδομένων εικόνας.
 .DESCRIPTION
-Κατεβάζει την εικόνα και επιστρέφει τα bytes της.
+Κατεβάζει την εικόνα και επιστρέφει τα bytes της, απορρίπτοντας κενές αποκρίσεις.
 
 .PARAMETER Url
 Η διεύθυνση της εικόνας προς λήψη.
@@ -185,32 +223,17 @@ function Get-BridgeImageBuffer {
     }
     $fatalCodes = @(300, 301, 302, 303, 307, 308, 400, 401, 403, 404)
     $maxRetries = 3
-    $response = $null
     for ($attempt = 1; $attempt -le $maxRetries; $attempt++) {
         try {
             $response = Invoke-WebRequest -Uri $Url -TimeoutSec $TimeoutSec -UseBasicParsing -MaximumRedirection 0 -ErrorAction Stop -Method Get
-            break
+            [byte[]]$imageBytes = Read-BridgeImageResponseBytes -Response $response
+            $PSCmdlet.WriteObject($imageBytes, $false)
+            return
         } catch {
             $errInfo = Get-BridgeHttpExceptionInfo -Exception $_.Exception -FatalStatusCodes $fatalCodes
             if ($errInfo.Response -is [System.IDisposable]) { $errInfo.Response.Dispose() }
             if ($errInfo.IsFatal -or $attempt -eq $maxRetries -or $_.Exception.Message -match '\((30[012378]|40[0134])\)') { throw }
             Start-Sleep -Milliseconds ((200 * $attempt) + (Get-Random -Minimum 25 -Maximum 125))
-        }
-    }
-    try {
-        $rawProp = $response.PSObject.Properties['RawContentStream']
-        if ($null -ne $rawProp -and $rawProp.Value -is [System.IO.MemoryStream] -and $rawProp.Value.Length -gt 0) {
-            $PSCmdlet.WriteObject([byte[]]($rawProp.Value.ToArray()), $false)
-            return
-        }
-        if ($response.Content -is [byte[]]) {
-            $PSCmdlet.WriteObject($response.Content, $false)
-            return
-        }
-        $PSCmdlet.WriteObject([System.Text.Encoding]::UTF8.GetBytes([string]$response.Content), $false)
-    } finally {
-        if ($response -is [System.IDisposable]) {
-            $response.Dispose()
         }
     }
 }

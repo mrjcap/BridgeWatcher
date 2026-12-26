@@ -141,5 +141,34 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
         $script:CapturedSleeps[0] | Should -Be -ExpectedValue 4
         $script:CapturedSleeps[1] | Should -Be -ExpectedValue 6
     }
+
+    It -Name 'Fails fast without retrying when Pushover returns HTTP 200 with status=0 (<Case>)' -ForEach @(
+        @{ Case = 'with errors array'; Body = [pscustomobject]@{ status = 0; errors = @('application token is invalid') }; Expected = '*application token is invalid*' }
+        @{ Case = 'without errors field'; Body = @{ status = 0 }; Expected = '*unknown rejection*' }
+    ) -Test {
+        Mock -CommandName Invoke-RestMethod -MockWith { return $Body }.GetNewClosure()
+        Mock -CommandName Write-BridgeLog -MockWith { }
+        Mock -CommandName Start-Sleep -MockWith { }
+
+        { Send-BridgePushoverRequest -Payload @{ message = 'status0' } -Configuration $script:Config } | Should -Throw -ExpectedMessage $Expected
+        Should -Invoke -CommandName Invoke-RestMethod -Times 1 -Exactly -Scope It
+        Should -Not -Invoke -CommandName Start-Sleep -Scope It
+    }
+
+    It -Name 'Retries and throws PushoverSendFailure when HTTP 200 payload is <Case>' -ForEach @(
+        @{ Case = 'null'; Body = $null; Expected = '*empty response payload*' }
+        @{ Case = 'missing status'; Body = @{ request = 'abc' }; Expected = '*invalid status*' }
+        @{ Case = 'non-numeric status'; Body = @{ status = 'ok' }; Expected = '*invalid status*' }
+        @{ Case = 'boolean status'; Body = @{ status = $true }; Expected = '*invalid status*' }
+        @{ Case = 'unexpected status 2'; Body = @{ status = 2 }; Expected = '*unexpected status*' }
+    ) -Test {
+        Mock -CommandName Invoke-RestMethod -MockWith { return $Body }.GetNewClosure()
+        Mock -CommandName Write-BridgeLog -MockWith { }
+        Mock -CommandName Start-Sleep -MockWith { }
+
+        { Send-BridgePushoverRequest -Payload @{ message = 'bad-body' } -Configuration $script:Config } | Should -Throw -ExpectedMessage $Expected
+        Should -Invoke -CommandName Invoke-RestMethod -Times 3 -Exactly -Scope It
+        Should -Invoke -CommandName Start-Sleep -Times 2 -Exactly -Scope It
+    }
 }
 }

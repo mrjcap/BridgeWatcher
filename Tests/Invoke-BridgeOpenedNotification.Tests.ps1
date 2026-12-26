@@ -11,6 +11,7 @@ Describe -Name 'Invoke-BridgeOpenedNotification' -Fixture {
         . "$PSScriptRoot/../BridgeWatcher/Private/Get-BridgeOptionalProperty.ps1"
 
         . "$PSScriptRoot/../BridgeWatcher/Private/Write-BridgeLog.ps1"
+        . "$PSScriptRoot/../BridgeWatcher/Private/Get-BridgeStatusObject.ps1"
 
         . "$PSScriptRoot/../BridgeWatcher/Private/Send-BridgeNotification.ps1"
         . "$PSScriptRoot/../BridgeWatcher/Private/Invoke-BridgeOpenedNotification.ps1"

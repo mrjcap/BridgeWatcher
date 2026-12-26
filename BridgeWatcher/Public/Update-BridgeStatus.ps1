@@ -587,10 +587,81 @@ function Read-BridgePendingCheckpointFile {
 
 <#
 .SYNOPSIS
+Stores an entry in the bounded 16-entry in-memory pending checkpoint cache tagged with its durable journal path.
+
+.DESCRIPTION
+Clears the in-memory pending checkpoint table before inserting a new key when 16 distinct keys are already cached, and records Stamp, JournalStamp, JournalPath, and Data together so cache hits cannot bleed across PendingCheckpointDirectory settings.
+
+.PARAMETER Key
+Canonical full path of the snapshot file.
+
+.PARAMETER Stamp
+Primary snapshot file stamp recorded at checkpoint time.
+
+.PARAMETER JournalStamp
+Durable journal file stamp recorded at checkpoint time.
+
+.PARAMETER JournalPath
+Canonical full path of the durable pending journal file associated with this entry.
+
+.PARAMETER Data
+Copied bridge status records stored in memory.
+#>
+function Set-BridgePendingCheckpointCacheEntry {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Updates the bounded in-memory pending checkpoint cache only.')]
+    param (
+        [Parameter(Mandatory)][string]$Key,
+        [Parameter(Mandatory)][string]$Stamp,
+        [Parameter(Mandatory)][string]$JournalStamp,
+        [Parameter(Mandatory)][string]$JournalPath,
+        [Parameter(Mandatory)][object[]]$Data
+    )
+    if ($script:PendingCheckpointBySnapshot.Count -ge 16 -and -not $script:PendingCheckpointBySnapshot.ContainsKey($Key)) {
+        $script:PendingCheckpointBySnapshot.Clear()
+    }
+    $script:PendingCheckpointBySnapshot[$Key] = @{
+        Stamp        = $Stamp
+        JournalStamp = $JournalStamp
+        JournalPath  = $JournalPath
+        Data         = $Data
+    }
+}
+
+<#
+.SYNOPSIS
+Retrieves an in-memory pending checkpoint entry only when it belongs to the active journal path.
+
+.DESCRIPTION
+Looks up Key in $script:PendingCheckpointBySnapshot and returns the entry only if its tagged JournalPath matches JournalPath (or is absent for legacy test fixtures).
+
+.PARAMETER Key
+Canonical full path of the snapshot file.
+
+.PARAMETER JournalPath
+Canonical full path of the active durable journal file for the current configuration.
+#>
+function Get-BridgeMatchingPendingCacheEntry {
+    param (
+        [Parameter(Mandatory)][string]$Key,
+        [Parameter(Mandatory)][string]$JournalPath
+    )
+    $pending = $null
+    if (-not $script:PendingCheckpointBySnapshot.TryGetValue($Key, [ref]$pending)) {
+        return $null
+    }
+    $pendingJournalPath = if ($pending.ContainsKey('JournalPath')) { $pending['JournalPath'] } else { $null }
+    if ($null -ne $pendingJournalPath -and $pendingJournalPath -cne $JournalPath) {
+        return $null
+    }
+    return $pending
+}
+
+<#
+.SYNOPSIS
 Saves an unpersisted post-delivery checkpoint in memory and to a durable journal so retries and restarts do not replay alerts.
 
 .DESCRIPTION
-Snapshots the current on-disk file stamp, stores copied bridge records in a bounded in-memory table keyed by canonical snapshot path, and persists a stamp-verified durable journal file.
+Snapshots the current on-disk file stamp, stores copied bridge records in a bounded in-memory table tagged with the active durable journal path, and persists a stamp-verified durable journal file.
 
 .PARAMETER ResolvedSnapshot
 The resolved filesystem path of the snapshot file.
@@ -612,18 +683,11 @@ function Save-BridgePendingSnapshot {
     $script:PendingClearedByLastExport = $null
     $key = [System.IO.Path]::GetFullPath($ResolvedSnapshot)
     $stamp = Get-BridgeSnapshotFileStamp -Path $key
-    if ($script:PendingCheckpointBySnapshot.Count -ge 16 -and -not $script:PendingCheckpointBySnapshot.ContainsKey($key)) {
-        $script:PendingCheckpointBySnapshot.Clear()
-    }
     $copied = @($CheckpointState | ForEach-Object -Process { $_.PSObject.Copy() })
     $journalPath = Get-BridgePendingCheckpointPath -ResolvedSnapshot $key -Configuration $Configuration
     Write-BridgePendingCheckpointFile -JournalPath $journalPath -Stamp $stamp -CheckpointState $copied
     $journalStamp = Get-BridgeJournalFileStamp -Path $journalPath
-    $script:PendingCheckpointBySnapshot[$key] = @{
-        Stamp        = $stamp
-        JournalStamp = $journalStamp
-        Data         = $copied
-    }
+    Set-BridgePendingCheckpointCacheEntry -Key $key -Stamp $stamp -JournalStamp $journalStamp -JournalPath $journalPath -Data $copied
 }
 
 <#
@@ -631,7 +695,7 @@ function Save-BridgePendingSnapshot {
 Removes any pending in-memory and durable checkpoint for a snapshot path after disk persistence succeeds.
 
 .DESCRIPTION
-Deletes the cached pending checkpoint entry and durable journal file for the canonical snapshot path once Export-BridgeStatusJson writes successfully.
+Deletes the cached pending checkpoint entry (when it belongs to the active journal path) and durable journal file for the canonical snapshot path once Export-BridgeStatusJson writes successfully.
 
 .PARAMETER ResolvedSnapshot
 The resolved filesystem path of the snapshot file.
@@ -645,8 +709,11 @@ function Clear-BridgePendingSnapshot {
         [PSCustomObject]$Configuration = $null
     )
     $key = [System.IO.Path]::GetFullPath($ResolvedSnapshot)
-    $null = $script:PendingCheckpointBySnapshot.Remove($key)
     $journalPath = Get-BridgePendingCheckpointPath -ResolvedSnapshot $key -Configuration $Configuration
+    $matching = Get-BridgeMatchingPendingCacheEntry -Key $key -JournalPath $journalPath
+    if ($null -ne $matching) {
+        $null = $script:PendingCheckpointBySnapshot.Remove($key)
+    }
     if ([System.IO.File]::Exists($journalPath)) {
         Remove-BridgePendingCheckpointFile -JournalPath $journalPath
     }
@@ -657,7 +724,7 @@ function Clear-BridgePendingSnapshot {
 Loads the previous bridge state from an intact pending checkpoint (memory or durable journal) or the on-disk snapshot file.
 
 .DESCRIPTION
-Returns copied records from a primary-valid in-memory pending checkpoint when the shared journal is unchanged, missing, unreadable, or cannot be recovered; reloads newer readable trusted journals when changed; and evicts local memory when the primary snapshot changes on disk.
+Returns copied records from a primary-valid in-memory pending checkpoint matching the active journal path when the shared journal is unchanged, missing, unreadable, or cannot be recovered; reloads newer readable trusted journals into the bounded cache when changed; and evicts local memory when the primary snapshot changes on disk.
 
 .PARAMETER OutputFile
 The caller-supplied snapshot path passed to Test-Path and Get-BridgePreviousStatus.
@@ -676,8 +743,8 @@ function Resolve-BridgePreviousSnapshot {
     )
     $key = [System.IO.Path]::GetFullPath($ResolvedSnapshot)
     $journalPath = Get-BridgePendingCheckpointPath -ResolvedSnapshot $key -Configuration $Configuration
-    $pending = $null
-    $hasInMemPending = $script:PendingCheckpointBySnapshot.TryGetValue($key, [ref]$pending)
+    $pending = Get-BridgeMatchingPendingCacheEntry -Key $key -JournalPath $journalPath
+    $hasInMemPending = $null -ne $pending
     if (-not $hasInMemPending -and -not [System.IO.File]::Exists($journalPath)) {
         return (Read-BridgeDiskSnapshot -OutputFile $OutputFile -Configuration $Configuration)
     }
@@ -697,11 +764,7 @@ function Resolve-BridgePreviousSnapshot {
     $durable = Read-BridgePendingCheckpointFile -JournalPath $journalPath -CurrentStamp $currentStamp
     if ($null -ne $durable) {
         $copied = @($durable | ForEach-Object -Process { $_.PSObject.Copy() })
-        $script:PendingCheckpointBySnapshot[$key] = @{
-            Stamp        = $currentStamp
-            JournalStamp = $currentJournalStamp
-            Data         = $copied
-        }
+        Set-BridgePendingCheckpointCacheEntry -Key $key -Stamp $currentStamp -JournalStamp $currentJournalStamp -JournalPath $journalPath -Data $copied
         return @($copied | ForEach-Object -Process { $_.PSObject.Copy() })
     }
     if ($hasPrimaryValidPending) {

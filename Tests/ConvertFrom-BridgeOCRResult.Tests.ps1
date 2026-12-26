@@ -434,6 +434,16 @@ Describe -Name 'ConvertFrom-BridgeOCRResult - Καταγραφή σφάλματ�
         $exactRes.ScheduleState | Should -BeExactly -ExpectedValue 'Active'
     }
 
+    It -Name 'Throws fail-stop when top-level Google Vision API error is present without a readable schedule' -Test {
+        $topErr = [pscustomobject]@{
+            error = [pscustomobject]@{
+                code    = 403
+                message = 'API key expired'
+            }
+        }
+        { ConvertFrom-BridgeOCRResult -ApiResponse $topErr -Configuration $script:Config } | Should -Throw -ExpectedMessage '*Google Vision*'
+    }
+
 }
 }
 

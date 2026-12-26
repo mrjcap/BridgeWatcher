@@ -89,6 +89,14 @@ Describe -Name 'Format-PlatyPSMarkdown' -Fixture {
             Format-PlatyPSMarkdownContent -Content $once | Should -BeExactly -ExpectedValue $once
         }
 
+        It -Name 'Replaces the unfilled ProgressAction placeholder idempotently' -Test {
+            $content = @('### -ProgressAction', '{{ Fill ProgressAction Description }}') -join "`n"
+            $once = Format-PlatyPSMarkdownContent -Content $content
+            $once | Should -Not -Match -RegularExpression '\{\{.*?\}\}'
+            $once | Should -Match -RegularExpression 'Determines how PowerShell responds to progress updates'
+            Format-PlatyPSMarkdownContent -Content $once | Should -BeExactly -ExpectedValue $once
+        }
+
         It -Name 'Accepts an empty document' -Test {
             Format-PlatyPSMarkdownContent -Content '' | Should -BeExactly -ExpectedValue ''
         }

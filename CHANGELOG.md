@@ -1,4 +1,4 @@
-﻿# Αρχείο Αλλαγών
+# Αρχείο Αλλαγών
 
 Όλες οι σημαντικές αλλαγές σε αυτό το έργο θα καταγράφονται σε αυτό το αρχείο.
 
@@ -9,11 +9,33 @@
 
 ### ✨ Χαρακτηριστικά
 
+- Προσθήκη τυπικών προδιαγραφών TLA+ υπό έλεγχο έκδοσης (`spec/`), εργαλείου επαλήθευσης (`spec/verify.mjs`),
+  δοκιμών συμβολαίου με πραγματικά containers (`Tests/E2E/run-contract-parity.sh`) και ροής CI
+  (`.github/workflows/formal-verification.yml`).
+
 ### 🐛 Διορθώσεις
+
+- Αυστηρός έλεγχος απόκρισης Pushover (`status == 1`) με άμεση αποτυχία σε `status == 0` ή κενή/άκυρη απάντηση HTTP
+  200 (`Send-BridgePushoverRequest`), αποτρέποντας σιωπηλή απώλεια ειδοποιήσεων.
+- Απόρριψη κενών (0-byte) εικόνων προγράμματος με επανάληψη και σφάλμα `InvalidDataException` (`Get-BridgeImageBuffer`),
+  καθώς και τερματικό σφάλμα σε top-level σφάλματα του Google Cloud Vision API (`ConvertFrom-BridgeOCRResult`).
+- Απομόνωση της προσωρινής μνήμης εκκρεμών checkpoints ανά `JournalPath` και επιβολή του ορίου 16 εγγραφών και κατά τη
+  φόρτωση ανθεκτικών ημερολογίων (`Update-BridgeStatus`).
+- Διόρθωση του `Docker/start-filebeat.sh` με `--strict.perms=false` για read-only bind mounts μη-root χρηστών στο
+  πραγματικό container `filebeat:9.6.0`.
+- Απόρριψη άγνωστων top-level κλειδιών σε εξωτερικά αρχεία JSON ρυθμίσεων (`New-BridgeConfiguration`).
 
 ### 🔒 Ασφάλεια
 
+- Απόκρυψη διαπιστευτηρίων, query strings και fragments από URLs εικόνων στα διαγνωστικά αρχεία καταγραφής των
+  ειδοποιήσεων ανοίγματος/κλεισίματος και επέκταση του ελέγχου `UrlRedaction.Tests.ps1`.
+- Απόρριψη μη-κρυπτογραφημένων `http://` hosts ή `protocol: http` στο εξαγόμενο YAML του `output.elasticsearch` στο
+  `Docker/start-filebeat.sh`.
+
 ### 🔄 Αλλαγές
+
+- Αφαίρεση ανεπεξέργαστων placeholders `{{ Fill ProgressAction Description }}` από όλα τα `docs/cmdlets/*.md`,
+  αυστηρή αποτυχία στο `powershell-docs.yml` και ευθυγράμμιση τεκμηρίωσης (`README.md`, `docs/*.md`, `about_BridgeWatcher.md`).
 
 ## [1.0.106] - 2026-12-16
 

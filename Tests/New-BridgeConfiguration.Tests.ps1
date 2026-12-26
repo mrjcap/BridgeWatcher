@@ -183,6 +183,8 @@ non-http scheme in Urls.PushoverApi|{"Urls":{"PushoverApi":"ftp://api.pushover.n
 empty TimezoneIds|{"Defaults":{"TimezoneIds":[]}}|*TimezoneIds*
 blank TimezoneIds entry|{"Defaults":{"TimezoneIds":["UTC","   "]}}|*TimezoneIds*
 unresolvable TimezoneIds|{"Defaults":{"TimezoneIds":["Invalid/Zone"]}}|*TimezoneIds*
+unknown top-level Url typo|{"Url":{"Source":"https://staging.example.com/"}}|*Unsupported top-level configuration section*
+unknown top-level Default typo|{"Default":{"IntervalSeconds":60}}|*Unsupported top-level configuration section*
 '@ -split '\r?\n' | Where-Object -FilterScript { $_ } | ForEach-Object -Process {
                 $parts = $_ -split '\|', 3
                 @{ Case = $parts[0]; Json = $parts[1]; Expected = $parts[2] }

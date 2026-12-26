@@ -37,10 +37,11 @@ Every change to polling, comparison, OCR, notifications, or persistence must pre
    parse an updated schedule image (new `ImageHash`), BridgeWatcher sends a deduplicated Greek fallback alert
    keyed by exact image hash and preserves the prior schedule's end time as `MinimumTo` so reopening is never
    announced before the previously published window ends.
-5. **Zero silent state loss:** Snapshot writes use atomic temp-file creation, `fsync`, and `File.Replace`
-   serialized behind OS path locks (`Wait-BridgePathLock`). If the primary snapshot write fails after an alert
-   is sent, state is persisted to the private `.pending.json` checkpoint journal (`BRIDGEWATCHER_PENDING_DIR`)
-   and automatically recovered on the next poll or container restart.
+5. **Zero silent state loss:** Snapshot writes use atomic temp-file creation, `FileStream.Flush($true)`, and
+   `File.Move(..., overwrite: $true)` on PowerShell 7+ (`File.Replace` on legacy PowerShell `< 7`), serialized
+   behind OS path locks (`Wait-BridgePathLock`). If the primary snapshot write fails after an alert is sent, state
+   is persisted to the private `.pending.json` checkpoint journal (`BRIDGEWATCHER_PENDING_DIR`) and automatically
+   recovered on the next poll or container restart.
 
 ## 3. Architecture and engineering principles
 

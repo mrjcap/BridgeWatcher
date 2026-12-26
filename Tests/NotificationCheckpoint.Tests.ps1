@@ -1217,4 +1217,39 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
         $null = Update-BridgeStatus -OutputFile $snapFile -ApiKey 'a' -PoUserKey 'u' -PoApiKey 'k' -Configuration $cfgNoDef
         Should -Invoke -ModuleName BridgeWatcher -CommandName Resolve-BridgeDeferredSnapshot -Times 0 -Exactly -Scope It
     }
+
+    It -Name 'Isolates in-memory pending checkpoints across PendingCheckpointDirectory values and bounds durable reload cache at 16 entries' -Test {
+        $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $caseDir -Force
+        $dirA = Join-Path -Path $caseDir -ChildPath 'pending-a'
+        $dirB = Join-Path -Path $caseDir -ChildPath 'pending-b'
+        $snap = Join-Path -Path $caseDir -ChildPath 'shared-snap.json'
+        $cfgA = New-BridgeConfiguration -LogDirectory $caseDir
+        $cfgA.Defaults.PendingCheckpointDirectory = $dirA
+        $cfgB = New-BridgeConfiguration -LogDirectory $caseDir
+        $cfgB.Defaults.PendingCheckpointDirectory = $dirB
+
+        InModuleScope -ModuleName BridgeWatcher -Parameters @{ Dir = $caseDir; Snap = $snap; CfgA = $cfgA; CfgB = $cfgB } -ScriptBlock {
+            $script:PendingCheckpointBySnapshot.Clear()
+            $rec = [pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = $CfgA.Statuses.Open; ImageHash = $null }
+            try {
+                Save-BridgePendingSnapshot -ResolvedSnapshot $Snap -CheckpointState @($rec) -Configuration $CfgA
+                @(Resolve-BridgePreviousSnapshot -OutputFile $Snap -ResolvedSnapshot $Snap -Configuration $CfgB).Count | Should -Be -ExpectedValue 0
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $Snap -Configuration $CfgB
+                @(Resolve-BridgePreviousSnapshot -OutputFile $Snap -ResolvedSnapshot $Snap -Configuration $CfgA).Count | Should -Be -ExpectedValue 1
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $Snap -Configuration $CfgA
+
+                $script:PendingCheckpointBySnapshot.Clear()
+                for ($i = 1; $i -le 20; $i++) {
+                    $s = Join-Path -Path $Dir -ChildPath "reload-cap-$i.json"
+                    $jp = Get-BridgePendingCheckpointPath -ResolvedSnapshot $s -Configuration $CfgA
+                    Write-BridgePendingCheckpointFile -JournalPath $jp -Stamp 'MISSING' -CheckpointState @($rec)
+                    $null = Resolve-BridgePreviousSnapshot -OutputFile $s -ResolvedSnapshot $s -Configuration $CfgA
+                }
+                $script:PendingCheckpointBySnapshot.Count | Should -BeLessOrEqual -ExpectedValue 16
+            } finally {
+                $script:PendingCheckpointBySnapshot.Clear()
+            }
+        }
+    }
 }

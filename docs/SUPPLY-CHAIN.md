@@ -9,17 +9,18 @@ To prevent dependency confusion, typosquatting, and malicious package injection,
 
 ### 1.1 Docker base images
 
-- All base images must be sourced from official registries (such as the Docker Hub official Alpine image).
+- All base images must be sourced from official registries (such as Microsoft Container Registry or Docker Hub).
 - Images must specify an exact version tag and be pinned by their cryptographic SHA256 digest to ensure builds
   are reproducible and immutable.
-- Example: `alpine:3.23@sha256:57a4d1f2e4...`
+- Example: `mcr.microsoft.com/dotnet/runtime:11.0.1-alpine3.25-amd64@sha256:ca49a10fe2a3...`
 
 ### 1.2 GitHub Actions workflows
 
 - All third-party GitHub Actions must be pinned to a full 40-character git commit SHA rather than a mutable
   branch or version tag.
-- Version tags may be added as end-of-line comments for readability and tool updates (such as Dependabot).
-- Example: `uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2`
+- Version tags may be added as end-of-line comments for readability and tool updates (such as Renovate via
+  `renovate.json`).
+- Example: `uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1`
 
 ### 1.3 PowerShell modules
 
@@ -43,4 +44,4 @@ To prevent dependency confusion, typosquatting, and malicious package injection,
 
 ---
 
-Last reviewed: 2026-06-26. Review frequency: annually.
+Last reviewed: 2026-12-25. Review frequency: annually.
