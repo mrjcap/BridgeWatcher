@@ -247,11 +247,11 @@ jobs:
           foreach ($file in $markdownFiles) {
             $content = Get-Content $file.FullName -Raw
 
-            if ($content -match '\{\{ Fill .+ Description \}\}') {
+            if ($content -match '\{\{[^}]+\}\}') {
               $issues += "File $($file.Name) contains unfilled placeholders"
             }
 
-            if ($content -notmatch '^# ') {
+            if ($content -notmatch '(?m)^# ') {
               $issues += "File $($file.Name) missing main heading"
             }
           }

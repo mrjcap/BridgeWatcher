@@ -7,6 +7,21 @@ export const colors = {
   ocr_retry: 'yellow'
 };
 
+const STEP_LABELS = {
+  ResetCycle: null,
+  DetectScheduledClosure: 'closure schedule detected',
+  DetectMaintenanceClosure: 'maintenance closure detected',
+  DetectOcrFailureFirstFallback: 'OCR fails, send fallback',
+  GuardAbortDuplicateFallback: 'same failed image suppressed',
+  RecoverOcrOnRetry: 'OCR recovers on retry',
+  ObserveStrayScheduleImage: 'stray schedule image resets count',
+  ClearStrayScheduleImage: 'stray image clears',
+  GuardAbortUnexpiredOpenPoll: 'unexpired open poll ignored',
+  AccumulateOpenConfirmation: 'open poll confirmed',
+  ConfirmScheduledReopening: 'reopening confirmed, notify',
+  ReopenFromMaintenance: 'maintenance ended, notify'
+};
+
 export const state = (v) => {
   if (v.bridgeStatus === 'Open') return 'Open';
   if (v.bridgeStatus === 'ClosedMaint') return 'Closed for Maintenance';
@@ -25,21 +40,12 @@ export const group = (v) => {
   return 'closed';
 };
 
-export const step = (action, from, to) => {
-  if (action === 'ResetCycle') return null;
-  if (action === 'DetectScheduledClosure') return 'closure schedule detected';
-  if (action === 'DetectMaintenanceClosure') return 'maintenance closure detected';
-  if (action === 'DetectOcrFailureFirstFallback') return 'OCR fails, send fallback';
-  if (action === 'GuardAbortDuplicateFallback') return 'same failed image suppressed';
-  if (action === 'RecoverOcrOnRetry') return 'OCR recovers on retry';
+export const step = (action, _from, to) => {
   if (action === 'AdvanceScheduleBound') {
     return to.scheduleBound === 'Active' ? 'closure window starts' : 'closure window expires';
   }
-  if (action === 'ObserveStrayScheduleImage') return 'stray schedule image resets count';
-  if (action === 'ClearStrayScheduleImage') return 'stray image clears';
-  if (action === 'GuardAbortUnexpiredOpenPoll') return 'unexpired open poll ignored';
-  if (action === 'AccumulateOpenConfirmation') return 'open poll confirmed';
-  if (action === 'ConfirmScheduledReopening') return 'reopening confirmed, notify';
-  if (action === 'ReopenFromMaintenance') return 'maintenance ended, notify';
+  if (Object.hasOwn(STEP_LABELS, action)) {
+    return STEP_LABELS[action];
+  }
   return action;
 };

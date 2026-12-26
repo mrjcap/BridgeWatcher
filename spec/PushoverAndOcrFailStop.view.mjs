@@ -7,6 +7,32 @@ export const colors = {
   abort: 'orange'
 };
 
+const PUSHOVER_OUTCOMES = {
+  Delivered: 'HTTP 200 with status=1',
+  FailStop: 'redirect, 4xx, or status=0 rejected'
+};
+
+const IMAGE_OUTCOMES = {
+  Hashed: 'non-empty image hashed',
+  FailStop: 'redirect, 4xx, or 0-byte body rejected'
+};
+
+const VISION_OUTCOMES = {
+  Parsed: 'schedule parsed',
+  EmptyFallback: 'unreadable text triggers fallback',
+  FailStop: 'API or image error rejected'
+};
+
+const STEP_HANDLERS = {
+  ResetRequest: () => null,
+  StartRequest: (to) => `start ${to.channel.toLowerCase()} request`,
+  GuardRejectUrl: () => 'reject non-HTTPS or credentialed URL',
+  GuardRejectUntrustedImageOrigin: () => 'reject untrusted image origin',
+  DispatchPushover: (to) => PUSHOVER_OUTCOMES[to.outcome] || 'retry transient failure',
+  DispatchImage: (to) => IMAGE_OUTCOMES[to.outcome] || 'retry transient or empty body',
+  DispatchVision: (to) => VISION_OUTCOMES[to.outcome] || 'retry transient error'
+};
+
 export const state = (v) => {
   if (v.outcome === 'Idle') return 'Idle';
   if (v.outcome === 'Pending') return `${v.channel} In Flight`;
@@ -21,26 +47,6 @@ export const group = (v) => {
   return 'ok';
 };
 
-export const step = (action, _from, to) => {
-  if (action === 'ResetRequest') return null;
-  if (action === 'StartRequest') return `start ${to.channel.toLowerCase()} request`;
-  if (action === 'GuardRejectUrl') return 'reject non-HTTPS or credentialed URL';
-  if (action === 'GuardRejectUntrustedImageOrigin') return 'reject untrusted image origin';
-  if (action === 'DispatchPushover') {
-    if (to.outcome === 'Delivered') return 'HTTP 200 with status=1';
-    if (to.outcome === 'FailStop') return 'redirect, 4xx, or status=0 rejected';
-    return 'retry transient failure';
-  }
-  if (action === 'DispatchImage') {
-    if (to.outcome === 'Hashed') return 'non-empty image hashed';
-    if (to.outcome === 'FailStop') return 'redirect, 4xx, or 0-byte body rejected';
-    return 'retry transient or empty body';
-  }
-  if (action === 'DispatchVision') {
-    if (to.outcome === 'Parsed') return 'schedule parsed';
-    if (to.outcome === 'EmptyFallback') return 'unreadable text triggers fallback';
-    if (to.outcome === 'FailStop') return 'API or image error rejected';
-    return 'retry transient error';
-  }
-  return action;
-};
+export const step = (action, _from, to) => (
+  Object.hasOwn(STEP_HANDLERS, action) ? STEP_HANDLERS[action](to) : action
+);

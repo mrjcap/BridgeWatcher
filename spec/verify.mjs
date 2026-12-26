@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SPEC_DIR = dirname(fileURLToPath(import.meta.url));
@@ -39,6 +39,54 @@ const COVERED_PATHS = [
   'run.ps1'
 ];
 
+function resolveExecutable(name, candidates) {
+  for (const candidate of candidates) {
+    if (candidate && isAbsolute(candidate) && existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(`Could not locate fixed executable '${name}' in expected locations.`);
+}
+
+function getJavaBin() {
+  return resolveExecutable('java', [
+    process.env.JAVA_HOME ? join(process.env.JAVA_HOME, 'bin', 'java') : null,
+    '/usr/bin/java',
+    '/usr/local/bin/java',
+    '/opt/homebrew/opt/openjdk/bin/java'
+  ]);
+}
+
+function getPwshBin() {
+  return resolveExecutable('pwsh', [
+    process.env.PWSH_BIN,
+    '/home/runner/work/_temp/pwsh/pwsh',
+    join(homedir(), '.local', 'bin', 'pwsh'),
+    '/usr/bin/pwsh',
+    '/usr/local/bin/pwsh',
+    '/opt/microsoft/powershell/7/pwsh',
+    '/opt/homebrew/bin/pwsh'
+  ]);
+}
+
+function getBashBin() {
+  return resolveExecutable('bash', [
+    '/usr/bin/bash',
+    '/bin/bash',
+    '/usr/local/bin/bash',
+    '/opt/homebrew/bin/bash'
+  ]);
+}
+
+function getGitBin() {
+  return resolveExecutable('git', [
+    '/usr/bin/git',
+    '/usr/local/bin/git',
+    '/bin/git',
+    '/opt/homebrew/bin/git'
+  ]);
+}
+
 function resolveTlcJar() {
   const candidates = [
     process.env.TLA2TOOLS_JAR,
@@ -58,68 +106,109 @@ function resolveTlcJar() {
   throw new Error('Could not find pinned tla2tools-v1.7.4.jar. Set TLA2TOOLS_JAR or install to ~/.local/share/tla/tla2tools-v1.7.4.jar.');
 }
 
+function parseTlcCounts(out) {
+  let generated = 0;
+  let distinct = 0;
+  let depth = 0;
+  const genToken = ' states generated, ';
+  const distToken = ' distinct states found';
+  const depthToken = 'depth of the complete state graph search is ';
+
+  for (const rawLine of out.split('\n')) {
+    const line = rawLine.trim();
+    if (line.includes(genToken) && line.includes(distToken)) {
+      const genParts = line.split(genToken);
+      const distPart = genParts[1].split(distToken)[0];
+      generated = Number(genParts[0].replaceAll(',', ''));
+      distinct = Number(distPart.replaceAll(',', ''));
+    } else if (line.includes(depthToken)) {
+      const depthText = line.split(depthToken)[1].replaceAll('.', '').trim();
+      depth = Number(depthText);
+    }
+  }
+  return { generated, distinct, depth };
+}
+
+function findDeadTlcActions(out) {
+  const deadActions = [];
+  for (const rawLine of out.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (!line.startsWith('<')) {
+      continue;
+    }
+    const closeIdx = line.indexOf('>:');
+    if (closeIdx < 0) {
+      continue;
+    }
+    const headerParts = line.slice(1, closeIdx).split(' ').filter(Boolean);
+    if (headerParts.length < 3 || headerParts[1] !== 'line') {
+      continue;
+    }
+    const countParts = line.slice(closeIdx + 2).trim().split(':');
+    if (countParts.length === 2 && Number(countParts[1]) === 0) {
+      deadActions.push(headerParts[0]);
+    }
+  }
+  return deadActions;
+}
+
+function runSingleTlcSpec(javaBin, jarPath, metaBase, specEntry) {
+  const { name, tla, cfg } = specEntry;
+  const tlaFile = join(SPEC_DIR, tla);
+  const cfgFile = join(SPEC_DIR, cfg);
+  const metaDir = join(metaBase, name);
+  mkdirSync(metaDir, { recursive: true });
+  try {
+    const out = execFileSync(
+      javaBin,
+      [
+        '-XX:+UseParallelGC',
+        '-cp',
+        jarPath,
+        'tlc2.TLC',
+        '-workers',
+        '1',
+        '-fp',
+        '0',
+        '-lncheck',
+        'final',
+        '-coverage',
+        '1',
+        '-cleanup',
+        '-metadir',
+        metaDir,
+        '-config',
+        cfgFile,
+        tlaFile
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    const { generated, distinct, depth } = parseTlcCounts(out);
+    const deadActions = findDeadTlcActions(out);
+    if (deadActions.length > 0) {
+      throw new Error(`Zero-hit dead TLA+ action(s) in ${name}: ${deadActions.join(', ')}`);
+    }
+    console.log(`  PASS  [TLC] ${name}: ${generated} states (${distinct} distinct, depth ${depth}, 0 dead actions)`);
+    return true;
+  } catch (err) {
+    const parts = [err.message, err.stdout, err.stderr].filter(Boolean).map(String);
+    console.error(`  FAIL  [TLC] ${name}`);
+    console.error(parts.join('\n').slice(0, 1500));
+    return false;
+  }
+}
+
 function runTlc() {
+  const javaBin = getJavaBin();
   const jarPath = resolveTlcJar();
   const metaBase = mkdtempSync(join(tmpdir(), 'bw-tlc-'));
   let passed = 0;
   let failed = 0;
-  const results = [];
   try {
     for (const specEntry of SPECS) {
-      const { name, tla, cfg } = specEntry;
-      const tlaFile = join(SPEC_DIR, tla);
-      const cfgFile = join(SPEC_DIR, cfg);
-      const metaDir = join(metaBase, name);
-      mkdirSync(metaDir, { recursive: true });
-      try {
-        const out = execFileSync(
-          'java',
-          [
-            '-XX:+UseParallelGC',
-            '-cp',
-            jarPath,
-            'tlc2.TLC',
-            '-workers',
-            '1',
-            '-fp',
-            '0',
-            '-lncheck',
-            'final',
-            '-coverage',
-            '1',
-            '-cleanup',
-            '-metadir',
-            metaDir,
-            '-config',
-            cfgFile,
-            tlaFile
-          ],
-          { cwd: REPO_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
-        );
-        const stateMatch = out.match(/([\d,]+)\s+states generated,\s+([\d,]+)\s+distinct states found/);
-        const generated = stateMatch ? Number(stateMatch[1].replace(/,/g, '')) : 0;
-        const distinct = stateMatch ? Number(stateMatch[2].replace(/,/g, '')) : 0;
-        const depthMatch = out.match(/depth of the complete state graph search is (\d+)/);
-        const depth = depthMatch ? Number(depthMatch[1]) : 0;
-        const deadActions = [];
-        for (const match of out.matchAll(/^<([A-Za-z0-9_]+)\s+line\s+\d+[^>]*>:\s*(\d+):(\d+)\s*$/gm)) {
-          if (Number(match[3]) === 0) {
-            deadActions.push(match[1]);
-          }
-        }
-        if (deadActions.length > 0) {
-          throw new Error(`Zero-hit dead TLA+ action(s) in ${name}: ${deadActions.join(', ')}`);
-        }
-        console.log(`  PASS  [TLC] ${name}: ${generated} states (${distinct} distinct, depth ${depth}, 0 dead actions)`);
-        results.push({ name, ok: true, generated, distinct, depth });
+      if (runSingleTlcSpec(javaBin, jarPath, metaBase, specEntry)) {
         passed++;
-      } catch (err) {
-        const stderr = err.stderr ? String(err.stderr) : '';
-        const stdout = err.stdout ? String(err.stdout) : '';
-        const msg = err.message ? String(err.message) : '';
-        console.error(`  FAIL  [TLC] ${name}`);
-        console.error((msg + '\n' + stdout + '\n' + stderr).slice(0, 1500));
-        results.push({ name, ok: false });
+      } else {
         failed++;
       }
     }
@@ -274,10 +363,28 @@ function runVerifyCode() {
   return failed === 0;
 }
 
+function runExecToStdout(binPath, execArgs) {
+  try {
+    const out = execFileSync(binPath, execArgs, {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    process.stdout.write(out);
+    return true;
+  } catch (err) {
+    if (err.stdout) process.stdout.write(String(err.stdout));
+    if (err.stderr) process.stderr.write(String(err.stderr));
+    return false;
+  }
+}
+
 function runReplayBug() {
+  const pwshBin = getPwshBin();
+  const bashBin = getBashBin();
   const pwshScript = `
 $ErrorActionPreference = 'Stop'
-Import-Module -Name '${join(REPO_ROOT, 'BridgeWatcher', 'BridgeWatcher.psd1').replace(/'/g, "''")}' -Force
+Import-Module -Name '${join(REPO_ROOT, 'BridgeWatcher', 'BridgeWatcher.psd1').replaceAll("'", "''")}' -Force
 $mod = Get-Module -Name 'BridgeWatcher'
 $failures = [System.Collections.Generic.List[string]]::new()
 $passes = [System.Collections.Generic.List[string]]::new()
@@ -460,19 +567,7 @@ Write-Output ("Replay summary: " + $passes.Count + "/" + ($passes.Count + $failu
 if ($failures.Count -gt 0) { exit 1 }
 `;
 
-  let pwshOk = true;
-  try {
-    const out = execFileSync('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', pwshScript], {
-      cwd: REPO_ROOT,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
-    process.stdout.write(out);
-  } catch (err) {
-    if (err.stdout) process.stdout.write(String(err.stdout));
-    if (err.stderr) process.stderr.write(String(err.stderr));
-    pwshOk = false;
-  }
+  const pwshOk = runExecToStdout(pwshBin, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', pwshScript]);
 
   let filebeatOk = true;
   const tmpDir = mkdtempSync(join(tmpdir(), 'bw-replay-fb-'));
@@ -521,21 +616,22 @@ if [[ "$out" != "STARTED_OK" ]]; then
 fi
 echo "  PASS  [REPLAY] BUG-06-FilebeatPlaintextAndPerms"
 `;
-    const fbOut = execFileSync('bash', ['-c', fbCheckScript], {
-      cwd: REPO_ROOT,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
-    process.stdout.write(fbOut);
-  } catch (err) {
-    if (err.stdout) process.stdout.write(String(err.stdout));
-    if (err.stderr) process.stderr.write(String(err.stderr));
-    filebeatOk = false;
+    filebeatOk = runExecToStdout(bashBin, ['-c', fbCheckScript]);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
 
   return pwshOk && filebeatOk;
+}
+
+function collectGitDiffPaths(gitBin, gitArgs, changed) {
+  const diffOutput = execFileSync(gitBin, gitArgs, { encoding: 'utf8' });
+  for (const line of diffOutput.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed) {
+      changed.add(trimmed);
+    }
+  }
 }
 
 function runDrift() {
@@ -549,26 +645,13 @@ function runDrift() {
     console.error(`  FAIL  [DRIFT] Invalid commit hash in spec/SYNC_COMMIT: '${syncCommit}'`);
     return false;
   }
+  const gitBin = getGitBin();
   const changed = new Set();
-  const committedDiff = execFileSync(
-    'git',
-    ['-C', REPO_ROOT, 'diff', '--name-only', `${syncCommit}..HEAD`, '--', ...COVERED_PATHS],
-    { encoding: 'utf8' }
-  );
-  for (const line of committedDiff.split(/\r?\n/)) {
-    if (line.trim()) changed.add(line.trim());
-  }
-  const workingDiff = execFileSync(
-    'git',
-    ['-C', REPO_ROOT, 'diff', '--name-only', 'HEAD', '--', ...COVERED_PATHS],
-    { encoding: 'utf8' }
-  );
-  for (const line of workingDiff.split(/\r?\n/)) {
-    if (line.trim()) changed.add(line.trim());
-  }
+  collectGitDiffPaths(gitBin, ['-C', REPO_ROOT, 'diff', '--name-only', `${syncCommit}..HEAD`, '--', ...COVERED_PATHS], changed);
+  collectGitDiffPaths(gitBin, ['-C', REPO_ROOT, 'diff', '--name-only', 'HEAD', '--', ...COVERED_PATHS], changed);
   if (changed.size > 0) {
     console.error(`  FAIL  [DRIFT] DRIFT DETECTED since ${syncCommit}:`);
-    for (const p of [...changed].sort()) {
+    for (const p of [...changed].sort((a, b) => a.localeCompare(b))) {
       console.error(`        - ${p}`);
     }
     return false;

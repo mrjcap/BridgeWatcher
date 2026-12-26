@@ -2,6 +2,7 @@
 set -euo pipefail
 
 guard="${BASH_SOURCE[0]%/*}/../Docker/check-endpoint.sh"
+readonly ERR_HTTPS='Elasticsearch requires HTTPS.'
 unset ELASTICSEARCH_HOST ELASTICSEARCH_PORT ELASTICSEARCH_PROTOCOL
 [[ $(bash "$guard" printf started) == started ]]
 for host in es.example.com '[2001:db8::1]'; do
@@ -24,7 +25,7 @@ for host in https://es.example.com es.example.com/path es.example.com:9200; do
   assert_rejected "ELASTICSEARCH_HOST=$host" 'Set ELASTICSEARCH_HOST to a bare host without a scheme, port, or path.'
 done
 for protocol in http ''; do
-  assert_rejected "ELASTICSEARCH_PROTOCOL=$protocol" 'Elasticsearch requires HTTPS.'
+  assert_rejected "ELASTICSEARCH_PROTOCOL=$protocol" "$ERR_HTTPS"
 done
 for port in '' 0 -1 65536 9200/path; do
   assert_rejected "ELASTICSEARCH_PORT=$port" 'Set ELASTICSEARCH_PORT to a number between 1 and 65535.'
@@ -69,7 +70,7 @@ output:
     - http://plain.example.test:9200
 EOF
 if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
-[[ $output == 'Elasticsearch requires HTTPS.' ]]
+[[ $output == "$ERR_HTTPS" ]]
 
 cat > "$EXPORTED_CONFIG" <<'EOF'
 output:
@@ -78,7 +79,7 @@ output:
     hosts: [elasticsearch:9200]
 EOF
 if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
-[[ $output == 'Elasticsearch requires HTTPS.' ]]
+[[ $output == "$ERR_HTTPS" ]]
 
 cat > "$EXPORTED_CONFIG" <<'EOF'
 output:
@@ -87,7 +88,7 @@ output:
     - HTTP://plain.example.test:9200
 EOF
 if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
-[[ $output == 'Elasticsearch requires HTTPS.' ]]
+[[ $output == "$ERR_HTTPS" ]]
 
 cat > "$EXPORTED_CONFIG" <<'EOF'
 output:
@@ -96,7 +97,7 @@ output:
     - plain.example.test:9200
 EOF
 if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
-[[ $output == 'Elasticsearch requires HTTPS.' ]]
+[[ $output == "$ERR_HTTPS" ]]
 
 cat > "$EXPORTED_CONFIG" <<'EOF'
 output:
@@ -106,7 +107,7 @@ output:
     - es2.example.test:9200
 EOF
 if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
-[[ $output == 'Elasticsearch requires HTTPS.' ]]
+[[ $output == "$ERR_HTTPS" ]]
 
 cat > "$EXPORTED_CONFIG" <<'EOF'
 output:
@@ -116,7 +117,7 @@ output:
     - http://plain.example.test:9200
 EOF
 if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
-[[ $output == 'Elasticsearch requires HTTPS.' ]]
+[[ $output == "$ERR_HTTPS" ]]
 
 cat > "$EXPORTED_CONFIG" <<'EOF'
 output:

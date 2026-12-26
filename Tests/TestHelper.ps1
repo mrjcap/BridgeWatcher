@@ -794,6 +794,331 @@ function global:New-BridgeLoopbackTlsMaterial {
 
 <#
 .SYNOPSIS
+Locates the CRLF-CRLF boundary terminating HTTP request headers in a byte buffer.
+
+.DESCRIPTION
+Scans a raw byte array sequentially for the 4-byte CRLF-CRLF sequence and returns its zero-based starting offset, or -1 if not yet present.
+
+.PARAMETER Buffer
+Byte array containing accumulated request bytes.
+#>
+function global:Find-BridgeHttpHeaderEnd {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param(
+        [Parameter(Mandatory)][byte[]]$Buffer
+    )
+
+    for ($idx = 0; $idx -le ($Buffer.Length - 4); $idx++) {
+        $isBoundary = ($Buffer[$idx] -eq 13) -and ($Buffer[$idx + 1] -eq 10) -and ($Buffer[$idx + 2] -eq 13) -and ($Buffer[$idx + 3] -eq 10)
+        if ($isBoundary) {
+            return $idx
+        }
+    }
+    return -1
+}
+
+<#
+.SYNOPSIS
+Reads bytes from a TLS stream until the HTTP request header terminator is received.
+
+.DESCRIPTION
+Reads chunks from an authenticated SslStream into a MemoryStream until the CRLF-CRLF header delimiter appears or the remote peer closes the stream.
+
+.PARAMETER SslStream
+Authenticated TLS stream for the accepted client connection.
+
+.PARAMETER BufferStream
+MemoryStream accumulating raw incoming request bytes.
+#>
+function global:Read-BridgeHttpsRequestHeader {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param(
+        [Parameter(Mandatory)][System.Net.Security.SslStream]$SslStream,
+        [Parameter(Mandatory)][System.IO.MemoryStream]$BufferStream
+    )
+
+    $chunk = [byte[]]::new(4096)
+    while ($true) {
+        $read = $SslStream.Read($chunk, 0, $chunk.Length)
+        if ($read -le 0) {
+            return -1
+        }
+        $BufferStream.Write($chunk, 0, $read)
+        $headerEnd = Find-BridgeHttpHeaderEnd -Buffer ($BufferStream.ToArray())
+        if ($headerEnd -ge 0) {
+            return $headerEnd
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+Parses HTTP request line and relevant headers from raw ASCII header bytes.
+
+.DESCRIPTION
+Extracts HTTP method, path, query string, Content-Length, and X-Goog-Api-Key from the header prefix of a raw HTTP/1.1 request buffer.
+
+.PARAMETER RawBytes
+Byte buffer containing the HTTP request bytes.
+
+.PARAMETER HeaderEnd
+Byte offset where the CRLF-CRLF header terminator begins.
+#>
+function global:ConvertFrom-BridgeHttpsHeader {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory)][byte[]]$RawBytes,
+        [Parameter(Mandatory)][int]$HeaderEnd
+    )
+
+    $headerText = [System.Text.Encoding]::ASCII.GetString($RawBytes, 0, $HeaderEnd)
+    $headerLines = $headerText -split "`r`n"
+    $reqParts = $headerLines[0] -split ' '
+    $target = '/'
+    if ($reqParts.Length -gt 1) {
+        $target = $reqParts[1]
+    }
+    $pathKey = $target
+    $query = ''
+    $qIndex = $target.IndexOf('?')
+    if ($qIndex -ge 0) {
+        $pathKey = $target.Substring(0, $qIndex)
+        $query = $target.Substring($qIndex)
+    }
+    $contentLength = 0
+    $apiKey = ''
+    for ($h = 1; $h -lt $headerLines.Length; $h++) {
+        $colon = $headerLines[$h].IndexOf(':')
+        if ($colon -le 0) {
+            continue
+        }
+        $hName = $headerLines[$h].Substring(0, $colon).Trim()
+        $hVal = $headerLines[$h].Substring($colon + 1).Trim()
+        if ($hName.Equals('Content-Length', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $null = [int]::TryParse($hVal, [ref]$contentLength)
+        } elseif ($hName.Equals('X-Goog-Api-Key', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $apiKey = $hVal
+        }
+    }
+    return @{
+        Method        = $reqParts[0]
+        Path          = $pathKey
+        Query         = $query
+        ContentLength = $contentLength
+        ApiKey        = $apiKey
+    }
+}
+
+<#
+.SYNOPSIS
+Reads the remaining HTTP request body bytes from a TLS stream and decodes them as UTF-8.
+
+.DESCRIPTION
+Continues reading from an SslStream into the shared MemoryStream until ContentLength body bytes have been buffered after BodyStart, then decodes the body text.
+
+.PARAMETER SslStream
+Authenticated TLS stream for the accepted client connection.
+
+.PARAMETER BufferStream
+MemoryStream containing header bytes and any already-buffered body prefix.
+
+.PARAMETER BodyStart
+Byte offset where the HTTP body begins immediately after CRLF-CRLF.
+
+.PARAMETER ContentLength
+Declared Content-Length in bytes.
+#>
+function global:Read-BridgeHttpsRequestBody {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][System.Net.Security.SslStream]$SslStream,
+        [Parameter(Mandatory)][System.IO.MemoryStream]$BufferStream,
+        [Parameter(Mandatory)][int]$BodyStart,
+        [Parameter(Mandatory)][int]$ContentLength
+    )
+
+    if ($ContentLength -le 0) {
+        return ''
+    }
+    $chunk = [byte[]]::new(4096)
+    while (($BufferStream.Length - $BodyStart) -lt $ContentLength) {
+        $read = $SslStream.Read($chunk, 0, $chunk.Length)
+        if ($read -le 0) {
+            break
+        }
+        $BufferStream.Write($chunk, 0, $read)
+    }
+    $finalRaw = $BufferStream.ToArray()
+    $bodyLen = [Math]::Max(0, [Math]::Min($ContentLength, $finalRaw.Length - $BodyStart))
+    if ($bodyLen -le 0) {
+        return ''
+    }
+    return [System.Text.Encoding]::UTF8.GetString($finalRaw, $BodyStart, $bodyLen)
+}
+
+<#
+.SYNOPSIS
+Resolves the response cassette for an incoming loopback HTTPS request path.
+
+.DESCRIPTION
+Checks queued one-shot cassettes first, then exact default routes, then wildcard default routes, returning a synthetic 404 cassette if no route matches.
+
+.PARAMETER PathKey
+Normalized request path without query string.
+
+.PARAMETER RouteMap
+Concurrent dictionary of queued one-shot cassette responses keyed by path.
+
+.PARAMETER DefaultMap
+Concurrent dictionary of persistent default cassette responses keyed by path or wildcard pattern.
+#>
+function global:Resolve-BridgeLoopbackCassette {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory)][string]$PathKey,
+        [Parameter(Mandatory)][object]$RouteMap,
+        [Parameter(Mandatory)][object]$DefaultMap
+    )
+
+    $queue = $null
+    $cassette = $null
+    if ($RouteMap.TryGetValue($PathKey, [ref]$queue) -and $queue.TryDequeue([ref]$cassette)) {
+        return $cassette
+    }
+    if ($DefaultMap.TryGetValue($PathKey, [ref]$cassette)) {
+        return $cassette
+    }
+    foreach ($entry in $DefaultMap.GetEnumerator()) {
+        if ($entry.Key.Contains('*') -and $PathKey -like $entry.Key) {
+            return $entry.Value
+        }
+    }
+    return @{
+        StatusCode  = 404
+        ContentType = 'text/plain; charset=utf-8'
+        BodyBytes   = [System.Text.Encoding]::UTF8.GetBytes('no cassette queued')
+        Headers     = @{}
+    }
+}
+
+<#
+.SYNOPSIS
+Writes an HTTP/1.1 response from a cassette hashtable to an authenticated TLS stream.
+
+.DESCRIPTION
+Formats HTTP/1.1 status line, Content-Type, Content-Length, optional custom headers, and Connection: close header, writes header and body bytes, and flushes the stream.
+
+.PARAMETER SslStream
+Authenticated TLS stream for the accepted client connection.
+
+.PARAMETER Cassette
+Response cassette hashtable containing StatusCode, ContentType, BodyBytes, and optional Headers.
+#>
+function global:Write-BridgeHttpsResponse {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.Net.Security.SslStream]$SslStream,
+        [Parameter(Mandatory)][hashtable]$Cassette
+    )
+
+    [byte[]]$outBytes = [byte[]]@()
+    if ($Cassette.ContainsKey('BodyBytes') -and $null -ne $Cassette.BodyBytes) {
+        $outBytes = [byte[]]$Cassette.BodyBytes
+    }
+    $ctype = 'application/octet-stream'
+    if ($Cassette.ContainsKey('ContentType') -and -not [string]::IsNullOrWhiteSpace([string]$Cassette.ContentType)) {
+        $ctype = [string]$Cassette.ContentType
+    }
+    $sb = [System.Text.StringBuilder]::new()
+    $null = $sb.Append("HTTP/1.1 $([int]$Cassette.StatusCode) Status`r`n")
+    $null = $sb.Append("Content-Type: $ctype`r`n")
+    $null = $sb.Append("Content-Length: $($outBytes.Length)`r`n")
+    if ($Cassette.ContainsKey('Headers') -and $null -ne $Cassette.Headers) {
+        foreach ($hk in $Cassette.Headers.Keys) {
+            $null = $sb.Append("${hk}: $([string]$Cassette.Headers[$hk])`r`n")
+        }
+    }
+    $null = $sb.Append("Connection: close`r`n`r`n")
+    $hdrBytes = [System.Text.Encoding]::ASCII.GetBytes($sb.ToString())
+    $SslStream.Write($hdrBytes, 0, $hdrBytes.Length)
+    if ($outBytes.Length -gt 0) {
+        $SslStream.Write($outBytes, 0, $outBytes.Length)
+    }
+    $SslStream.Flush()
+}
+
+<#
+.SYNOPSIS
+Handles a single accepted TLS client connection for the loopback HTTPS test server.
+
+.DESCRIPTION
+Completes server-side TLS 1.2+/1.3 authentication, parses the HTTP request, records it to RequestLog, resolves the matching cassette, writes the response, and disposes all streams.
+
+.PARAMETER Client
+Accepted TcpClient instance.
+
+.PARAMETER ServerCert
+X509Certificate2 with private key presented during TLS handshake.
+
+.PARAMETER RouteMap
+Concurrent dictionary of queued one-shot response cassettes.
+
+.PARAMETER DefaultMap
+Concurrent dictionary of persistent default response cassettes.
+
+.PARAMETER RequestLog
+Concurrent queue capturing observed request summaries.
+#>
+function global:Invoke-BridgeLoopbackHttpsClient {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.Net.Sockets.TcpClient]$Client,
+        [Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$ServerCert,
+        [Parameter(Mandatory)][object]$RouteMap,
+        [Parameter(Mandatory)][object]$DefaultMap,
+        [Parameter(Mandatory)][object]$RequestLog
+    )
+
+    $tlsProtocols = [System.Security.Authentication.SslProtocols]::Tls12 -bor [System.Security.Authentication.SslProtocols]::Tls13
+    $ssl = $null
+    $ms = $null
+    try {
+        $Client.ReceiveTimeout = 10000
+        $Client.SendTimeout = 10000
+        $ssl = [System.Net.Security.SslStream]::new($Client.GetStream(), $false)
+        $ssl.AuthenticateAsServer($ServerCert, $false, $tlsProtocols, $false)
+        $ms = [System.IO.MemoryStream]::new()
+        $headerEnd = Read-BridgeHttpsRequestHeader -SslStream $ssl -BufferStream $ms
+        if ($headerEnd -lt 0) {
+            return
+        }
+        $parsed = ConvertFrom-BridgeHttpsHeader -RawBytes ($ms.ToArray()) -HeaderEnd $headerEnd
+        $bodyText = Read-BridgeHttpsRequestBody -SslStream $ssl -BufferStream $ms -BodyStart ($headerEnd + 4) -ContentLength $parsed.ContentLength
+        $RequestLog.Enqueue(@{
+            Method = $parsed.Method
+            Path   = $parsed.Path
+            Query  = $parsed.Query
+            ApiKey = $parsed.ApiKey
+            Body   = $bodyText
+        })
+        $cassette = Resolve-BridgeLoopbackCassette -PathKey $parsed.Path -RouteMap $RouteMap -DefaultMap $DefaultMap
+        Write-BridgeHttpsResponse -SslStream $ssl -Cassette $cassette
+    } catch {
+        $null = $_
+    } finally {
+        if ($null -ne $ms) { $ms.Dispose() }
+        if ($null -ne $ssl) { $ssl.Dispose() }
+        $Client.Dispose()
+    }
+}
+
+<#
+.SYNOPSIS
 Starts a background loopback TLS 1.2+ HTTPS server serving scripted cassettes and default routes.
 
 .DESCRIPTION
@@ -818,141 +1143,34 @@ function global:Start-BridgeLoopbackHttpsServer {
     $listener.Start()
     $boundPort = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
 
-    $runspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+    $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $helperNames = @(
+        'Find-BridgeHttpHeaderEnd',
+        'Read-BridgeHttpsRequestHeader',
+        'ConvertFrom-BridgeHttpsHeader',
+        'Read-BridgeHttpsRequestBody',
+        'Resolve-BridgeLoopbackCassette',
+        'Write-BridgeHttpsResponse',
+        'Invoke-BridgeLoopbackHttpsClient'
+    )
+    foreach ($helperName in $helperNames) {
+        $fnDef = (Get-Command -Name $helperName -CommandType Function).Definition
+        $iss.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new($helperName, $fnDef))
+    }
+
+    $runspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
     $runspace.Open()
     $ps = [powershell]::Create()
     $ps.Runspace = $runspace
     $null = $ps.AddScript({
         param($TcpListener, $ServerCert, $RouteMap, $DefaultMap, $RequestLog)
-        $tlsProtocols = [System.Security.Authentication.SslProtocols]::Tls12 -bor [System.Security.Authentication.SslProtocols]::Tls13
-        $crlf2 = [byte[]]@(13, 10, 13, 10)
         while ($true) {
-            $client = $null
             try {
                 $client = $TcpListener.AcceptTcpClient()
             } catch {
                 break
             }
-            $ssl = $null
-            $ms = $null
-            try {
-                $client.ReceiveTimeout = 10000
-                $client.SendTimeout = 10000
-                $ssl = [System.Net.Security.SslStream]::new($client.GetStream(), $false)
-                $ssl.AuthenticateAsServer($ServerCert, $false, $tlsProtocols, $false)
-                $ms = [System.IO.MemoryStream]::new()
-                $buf = [byte[]]::new(4096)
-                $headerEnd = -1
-                while ($headerEnd -lt 0) {
-                    $read = $ssl.Read($buf, 0, $buf.Length)
-                    if ($read -le 0) { break }
-                    $ms.Write($buf, 0, $read)
-                    $arr = $ms.ToArray()
-                    for ($idx = 0; $idx -le ($arr.Length - 4); $idx++) {
-                        if ($arr[$idx] -eq $crlf2[0] -and $arr[$idx + 1] -eq $crlf2[1] -and $arr[$idx + 2] -eq $crlf2[2] -and $arr[$idx + 3] -eq $crlf2[3]) {
-                            $headerEnd = $idx
-                            break
-                        }
-                    }
-                }
-                if ($headerEnd -lt 0) { continue }
-                $rawAll = $ms.ToArray()
-                $headerText = [System.Text.Encoding]::ASCII.GetString($rawAll, 0, $headerEnd)
-                $headerLines = $headerText -split "`r`n"
-                $reqParts = $headerLines[0] -split ' '
-                $method = $reqParts[0]
-                $target = if ($reqParts.Length -gt 1) { $reqParts[1] } else { '/' }
-                $qIndex = $target.IndexOf('?')
-                $pathKey = if ($qIndex -ge 0) { $target.Substring(0, $qIndex) } else { $target }
-                $query = if ($qIndex -ge 0) { $target.Substring($qIndex) } else { '' }
-                $contentLength = 0
-                $apiKey = ''
-                for ($h = 1; $h -lt $headerLines.Length; $h++) {
-                    $colon = $headerLines[$h].IndexOf(':')
-                    if ($colon -gt 0) {
-                        $hName = $headerLines[$h].Substring(0, $colon).Trim()
-                        $hVal = $headerLines[$h].Substring($colon + 1).Trim()
-                        if ($hName.Equals('Content-Length', [System.StringComparison]::OrdinalIgnoreCase)) {
-                            $null = [int]::TryParse($hVal, [ref]$contentLength)
-                        } elseif ($hName.Equals('X-Goog-Api-Key', [System.StringComparison]::OrdinalIgnoreCase)) {
-                            $apiKey = $hVal
-                        }
-                    }
-                }
-                $bodyStart = $headerEnd + 4
-                while (($ms.Length - $bodyStart) -lt $contentLength) {
-                    $read = $ssl.Read($buf, 0, $buf.Length)
-                    if ($read -le 0) { break }
-                    $ms.Write($buf, 0, $read)
-                }
-                $finalRaw = $ms.ToArray()
-                $bodyLen = [Math]::Max(0, [Math]::Min($contentLength, $finalRaw.Length - $bodyStart))
-                $bodyText = if ($bodyLen -gt 0) { [System.Text.Encoding]::UTF8.GetString($finalRaw, $bodyStart, $bodyLen) } else { '' }
-                $RequestLog.Enqueue(@{
-                    Method = $method
-                    Path   = $pathKey
-                    Query  = $query
-                    ApiKey = $apiKey
-                    Body   = $bodyText
-                })
-
-                $queue = $null
-                $cassette = $null
-                if ($RouteMap.TryGetValue($pathKey, [ref]$queue)) {
-                    $null = $queue.TryDequeue([ref]$cassette)
-                }
-                if ($null -eq $cassette) {
-                    $null = $DefaultMap.TryGetValue($pathKey, [ref]$cassette)
-                }
-                if ($null -eq $cassette) {
-                    foreach ($entry in $DefaultMap.GetEnumerator()) {
-                        if ($entry.Key.Contains('*') -and $pathKey -like $entry.Key) {
-                            $cassette = $entry.Value
-                            break
-                        }
-                    }
-                }
-                if ($null -eq $cassette) {
-                    $cassette = @{
-                        StatusCode  = 404
-                        ContentType = 'text/plain; charset=utf-8'
-                        BodyBytes   = [System.Text.Encoding]::UTF8.GetBytes('no cassette queued')
-                        Headers     = @{}
-                    }
-                }
-                [byte[]]$outBytes = if ($cassette.ContainsKey('BodyBytes') -and $null -ne $cassette.BodyBytes) {
-                    [byte[]]$cassette.BodyBytes
-                } else {
-                    [byte[]]@()
-                }
-                $ctype = if ($cassette.ContainsKey('ContentType') -and -not [string]::IsNullOrWhiteSpace([string]$cassette.ContentType)) {
-                    [string]$cassette.ContentType
-                } else {
-                    'application/octet-stream'
-                }
-                $sb = [System.Text.StringBuilder]::new()
-                $null = $sb.Append("HTTP/1.1 $([int]$cassette.StatusCode) Status`r`n")
-                $null = $sb.Append("Content-Type: $ctype`r`n")
-                $null = $sb.Append("Content-Length: $($outBytes.Length)`r`n")
-                if ($cassette.ContainsKey('Headers') -and $null -ne $cassette.Headers) {
-                    foreach ($hk in $cassette.Headers.Keys) {
-                        $null = $sb.Append("${hk}: $([string]$cassette.Headers[$hk])`r`n")
-                    }
-                }
-                $null = $sb.Append("Connection: close`r`n`r`n")
-                $hdrBytes = [System.Text.Encoding]::ASCII.GetBytes($sb.ToString())
-                $ssl.Write($hdrBytes, 0, $hdrBytes.Length)
-                if ($outBytes.Length -gt 0) {
-                    $ssl.Write($outBytes, 0, $outBytes.Length)
-                }
-                $ssl.Flush()
-            } catch {
-                $null = $_
-            } finally {
-                if ($null -ne $ms) { $ms.Dispose() }
-                if ($null -ne $ssl) { $ssl.Dispose() }
-                if ($null -ne $client) { $client.Dispose() }
-            }
+            Invoke-BridgeLoopbackHttpsClient -Client $client -ServerCert $ServerCert -RouteMap $RouteMap -DefaultMap $DefaultMap -RequestLog $RequestLog
         }
     }).AddArgument($listener).AddArgument($tlsMaterial.ServerCertificate).AddArgument($routes).AddArgument($defaultRoutes).AddArgument($requests)
     $asyncHandle = $ps.BeginInvoke()

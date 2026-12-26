@@ -7,12 +7,33 @@ export const colors = {
   recover: 'orange'
 };
 
+const ACTIVE_LABELS = {
+  Restoring: 'Restoring Snapshot Backup',
+  WritingTmp: 'Staging Temp Snapshot',
+  CS: 'Holding Lock',
+  Done: 'Completed, Releasing Lock'
+};
+
+const STEP_LABELS = {
+  ParentDirRemovedBetweenRuns: null,
+  ParentDirBlockedBetweenRuns: null,
+  RequestLock: 'worker requests lock',
+  CreateMissingParentAndAcquire: 'create parent and lock',
+  AcquireParentLock: 'acquire parent lock',
+  FallbackTempLockWhenBlocked: 'fallback temp lock',
+  StageTempSnapshot: 'write staged temp file',
+  AtomicReplaceSuccess: 'atomic replace succeeds',
+  AtomicReplaceFailLeavingBackup: 'replace fails, backup kept',
+  RestoreBackupSnapshot: 'backup restored',
+  PruneExpiredLogsSafe: 'prune expired logs safely',
+  ReleaseLock: 'release lock'
+};
+
 export const state = (v) => {
   const active = v.lockHolder === 'None' ? null : v.pc[v.lockHolder];
-  if (active === 'Restoring') return 'Restoring Snapshot Backup';
-  if (active === 'WritingTmp') return 'Staging Temp Snapshot';
-  if (active === 'CS') return 'Holding Lock';
-  if (active === 'Done') return 'Completed, Releasing Lock';
+  if (active && Object.hasOwn(ACTIVE_LABELS, active)) {
+    return ACTIVE_LABELS[active];
+  }
   if (v.pc.w1 === 'Acquiring' || v.pc.w2 === 'Acquiring') return 'Waiting For Lock';
   return v.parentDirState === 'Missing' ? 'Idle (Parent Missing)' : 'Idle (Parent Ready)';
 };
@@ -25,17 +46,4 @@ export const group = (v) => {
   return 'idle';
 };
 
-export const step = (action) => {
-  if (action === 'ParentDirRemovedBetweenRuns') return null;
-  if (action === 'RequestLock') return 'worker requests lock';
-  if (action === 'CreateMissingParentAndAcquire') return 'create parent and lock';
-  if (action === 'AcquireParentLock') return 'acquire parent lock';
-  if (action === 'FallbackTempLockWhenBlocked') return 'fallback temp lock';
-  if (action === 'StageTempSnapshot') return 'write staged temp file';
-  if (action === 'AtomicReplaceSuccess') return 'atomic replace succeeds';
-  if (action === 'AtomicReplaceFailLeavingBackup') return 'replace fails, backup kept';
-  if (action === 'RestoreBackupSnapshot') return 'backup restored';
-  if (action === 'PruneExpiredLogsSafe') return 'prune expired logs safely';
-  if (action === 'ReleaseLock') return 'release lock';
-  return action;
-};
+export const step = (action) => (Object.hasOwn(STEP_LABELS, action) ? STEP_LABELS[action] : action);
