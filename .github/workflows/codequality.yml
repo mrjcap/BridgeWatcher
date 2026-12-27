@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 env:
-  CODACY_ANALYSIS_CLI_IMAGE: codacy/codacy-analysis-cli:7.9.25@sha256:339e0103e28804f9d76aff34503e505440e5d5b42f5dd70dae73b592ea87826a
+  CODACY_ANALYSIS_CLI_IMAGE: codacy/codacy-analysis-cli:7.10.7@sha256:638bd36401295c440f3ff4ae550b2a64ddd661a0c94061b611086eda31525b08
 
 jobs:
   codacy-analysis:
