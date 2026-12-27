@@ -70,6 +70,16 @@
         "E2E_FIXTURE_IMAGE:\\s*(?<depName>ghcr\\.io/[^:@\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})",
         "E2E_FIXTURE_IMAGE=\"\\$\\{E2E_FIXTURE_IMAGE:-(?<depName>ghcr\\.io/[^:@}]+):(?<currentValue>[^@}]+)@(?<currentDigest>sha256:[0-9a-f]{64})\\}\""
       ]
+    },
+    {
+      "customType": "regex",
+      "datasourceTemplate": "docker",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/codequality\\.yml$/"
+      ],
+      "matchStrings": [
+        "CODACY_ANALYSIS_CLI_IMAGE:\\s*(?<depName>codacy/codacy-analysis-cli):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})"
+      ]
     }
   ],
   "packageRules": [

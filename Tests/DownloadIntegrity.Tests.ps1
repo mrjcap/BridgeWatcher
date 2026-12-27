@@ -68,5 +68,16 @@ Describe -Name 'Release download integrity checks' -Fixture {
             $groupRule | Should -Not -BeNullOrEmpty
             $groupRule.matchPackageNames | Should -Contain -ExpectedValue 'ghcr.io/astral-sh/uv'
         }
+
+        It -Name 'Pins CODACY_ANALYSIS_CLI_IMAGE by digest in codequality.yml and tracks it in Renovate' -Test {
+            $codeQualityPath = Join-Path -Path $PSScriptRoot -ChildPath '../.github/workflows/codequality.yml'
+            $codeQuality = Get-Content -LiteralPath $codeQualityPath -Raw -Encoding utf8
+            $codeQuality | Should -Not -Match -RegularExpression 'codacy/codacy-analysis-cli-action'
+            $codeQuality | Should -Match -RegularExpression 'CODACY_ANALYSIS_CLI_IMAGE:\s*codacy/codacy-analysis-cli:[^\s@]+@sha256:[0-9a-f]{64}'
+
+            $manager = $script:renovate.customManagers | Where-Object -FilterScript { ($_.matchStrings -join "`n") -match 'CODACY_ANALYSIS_CLI_IMAGE' }
+            $manager | Should -Not -BeNullOrEmpty
+            $codeQuality | Should -Match -RegularExpression $manager.matchStrings[0]
+        }
     }
 }
