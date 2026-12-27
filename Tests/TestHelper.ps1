@@ -271,6 +271,79 @@ function global:Confirm-BridgeMinimumToMonotonicity {
 
 <#
 .SYNOPSIS
+Validates a single deserialized bridge status snapshot entry.
+
+.DESCRIPTION
+Ensures a snapshot record has non-empty GefyraName and GefyraStatus fields and that Open entries carry no stale positive ConsecutiveOpenCount.
+
+.PARAMETER Entry
+Deserialized bridge status entry object.
+
+.PARAMETER OpenStatus
+Localized Open status string.
+
+.PARAMETER StatStore
+Invariant statistics hashtable tracking violation counts.
+#>
+function global:Confirm-BridgeSnapshotEntry {
+    [CmdletBinding()]
+    param(
+        [Parameter()][AllowNull()][object]$Entry,
+        [Parameter(Mandatory)][string]$OpenStatus,
+        [Parameter(Mandatory)][hashtable]$StatStore
+    )
+
+    $name = [string](Get-BridgeInvariantRecordValue -Record $Entry -PropertyName 'GefyraName')
+    $status = [string](Get-BridgeInvariantRecordValue -Record $Entry -PropertyName 'GefyraStatus')
+    if ([string]::IsNullOrWhiteSpace($name) -or [string]::IsNullOrWhiteSpace($status)) {
+        $StatStore.Violations++
+        throw 'Invariant violation (AtomicSnapshotValidity): snapshot entry missing GefyraName or GefyraStatus.'
+    }
+    if ($status -ne $OpenStatus) {
+        return
+    }
+    $obs = Get-BridgeInvariantRecordValue -Record $Entry -PropertyName 'Observation'
+    $obsCount = Get-BridgeInvariantRecordValue -Record $obs -PropertyName 'ConsecutiveOpenCount'
+    if ($null -ne $obsCount -and [int]$obsCount -gt 0) {
+        $StatStore.Violations++
+        throw "Invariant violation (AtomicSnapshotValidity): Open bridge '$name' retained stale Observation.ConsecutiveOpenCount=$obsCount."
+    }
+}
+
+<#
+.SYNOPSIS
+Verifies no leftover atomic staging temp files remain next to SnapshotPath.
+
+.DESCRIPTION
+Scans the parent directory of SnapshotPath for matching *.tmp staging siblings and throws an invariant violation if any exist.
+
+.PARAMETER SnapshotPath
+Filesystem path to the persisted status.json snapshot file.
+
+.PARAMETER StatStore
+Invariant statistics hashtable tracking violation counts.
+#>
+function global:Confirm-BridgeNoStraySnapshotTemp {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$SnapshotPath,
+        [Parameter(Mandatory)][hashtable]$StatStore
+    )
+
+    $parentDir = Split-Path -Path $SnapshotPath -Parent
+    if ([string]::IsNullOrWhiteSpace($parentDir) -or -not (Test-Path -LiteralPath $parentDir -PathType Container)) {
+        return
+    }
+    $leaf = Split-Path -Path $SnapshotPath -Leaf
+    $strayTmps = @(Get-ChildItem -LiteralPath $parentDir -Filter "$leaf.*.tmp" -File -ErrorAction SilentlyContinue)
+    if ($strayTmps.Count -gt 0) {
+        $StatStore.Violations++
+        throw "Invariant violation (AtomicSnapshotValidity): leftover temp file(s) found alongside '$SnapshotPath'."
+    }
+}
+
+<#
+.SYNOPSIS
 Verifies on-disk atomic JSON snapshot integrity and hygiene.
 
 .DESCRIPTION
@@ -312,32 +385,108 @@ function global:Confirm-BridgeAtomicSnapshotValidity {
     }
 
     foreach ($entry in $parsed) {
-        $name = [string](Get-BridgeInvariantRecordValue -Record $entry -PropertyName 'GefyraName')
-        $status = [string](Get-BridgeInvariantRecordValue -Record $entry -PropertyName 'GefyraStatus')
-        if ([string]::IsNullOrWhiteSpace($name) -or [string]::IsNullOrWhiteSpace($status)) {
-            $statStore.Violations++
-            throw "Invariant violation (AtomicSnapshotValidity): snapshot entry missing GefyraName or GefyraStatus."
-        }
-        if ($status -eq $cfg.Statuses.Open) {
-            $obs = Get-BridgeInvariantRecordValue -Record $entry -PropertyName 'Observation'
-            $obsCount = Get-BridgeInvariantRecordValue -Record $obs -PropertyName 'ConsecutiveOpenCount'
-            if ($null -ne $obsCount -and [int]$obsCount -gt 0) {
-                $statStore.Violations++
-                throw "Invariant violation (AtomicSnapshotValidity): Open bridge '$name' retained stale Observation.ConsecutiveOpenCount=$obsCount."
-            }
-        }
+        Confirm-BridgeSnapshotEntry -Entry $entry -OpenStatus $cfg.Statuses.Open -StatStore $statStore
     }
 
-    $parentDir = Split-Path -Path $SnapshotPath -Parent
-    $leaf = Split-Path -Path $SnapshotPath -Leaf
-    if (-not [string]::IsNullOrWhiteSpace($parentDir) -and (Test-Path -LiteralPath $parentDir -PathType Container)) {
-        $strayTmps = @(Get-ChildItem -LiteralPath $parentDir -Filter "$leaf.*.tmp" -File -ErrorAction SilentlyContinue)
-        if ($strayTmps.Count -gt 0) {
-            $statStore.Violations++
-            throw "Invariant violation (AtomicSnapshotValidity): leftover temp file(s) found alongside '$SnapshotPath'."
+    Confirm-BridgeNoStraySnapshotTemp -SnapshotPath $SnapshotPath -StatStore $statStore
+    return $true
+}
+
+<#
+.SYNOPSIS
+Finds the first bridge record matching a given GefyraName.
+
+.DESCRIPTION
+Searches a collection of bridge status records and returns the first non-null record whose GefyraName matches Name, or $null if absent.
+
+.PARAMETER Records
+Collection of bridge status records to search.
+
+.PARAMETER Name
+Localized bridge name to match.
+#>
+function global:Find-BridgeInvariantRecordByName {
+    [CmdletBinding()]
+    [OutputType([object])]
+    param(
+        [Parameter()][AllowEmptyCollection()][object[]]$Records = @(),
+        [Parameter(Mandatory)][string]$Name
+    )
+
+    foreach ($rec in @($Records)) {
+        if ($null -ne $rec -and [string](Get-BridgeInvariantRecordValue -Record $rec -PropertyName 'GefyraName') -eq $Name) {
+            return $rec
         }
     }
-    return $true
+    return $null
+}
+
+<#
+.SYNOPSIS
+Verifies deferred-opening preservation for a single previously scheduled bridge.
+
+.DESCRIPTION
+When a bridge previously in ClosedWithSchedule is observed as Open without an actionable Opened diff, confirms the persisted record remains ClosedWithSchedule and preserves its schedule lower bound.
+
+.PARAMETER PreviousRecord
+Previous bridge status record.
+
+.PARAMETER CurrentState
+Observed current bridge status collection.
+
+.PARAMETER PersistedState
+Resulting persisted snapshot bridge collection.
+
+.PARAMETER DiffResult
+Diff events returned by Invoke-BridgeStatusComparison.
+
+.PARAMETER Configuration
+BridgeWatcher configuration object providing localized status strings.
+
+.PARAMETER StatStore
+Invariant statistics hashtable tracking violation counts.
+#>
+function global:Confirm-BridgeSingleDeferredOpening {
+    [CmdletBinding()]
+    param(
+        [Parameter()][AllowNull()][object]$PreviousRecord,
+        [Parameter()][AllowEmptyCollection()][object[]]$CurrentState = @(),
+        [Parameter()][AllowEmptyCollection()][object[]]$PersistedState = @(),
+        [Parameter()][AllowEmptyCollection()][object[]]$DiffResult = @(),
+        [Parameter(Mandatory)][PSCustomObject]$Configuration,
+        [Parameter(Mandatory)][hashtable]$StatStore
+    )
+
+    if ($null -eq $PreviousRecord) {
+        return
+    }
+    $schedStatus = $Configuration.Statuses.ClosedWithSchedule
+    $prevStatus = [string](Get-BridgeInvariantRecordValue -Record $PreviousRecord -PropertyName 'GefyraStatus')
+    if ($prevStatus -ne $schedStatus) {
+        return
+    }
+    $name = [string](Get-BridgeInvariantRecordValue -Record $PreviousRecord -PropertyName 'GefyraName')
+    $curr = Find-BridgeInvariantRecordByName -Records $CurrentState -Name $name
+    if ($null -eq $curr -or [string]$curr.GefyraStatus -ne $Configuration.Statuses.Open) {
+        return
+    }
+    $openedDiff = @($DiffResult | Where-Object -FilterScript {
+        $null -ne $_ -and $_.BridgeName -eq $name -and $_.Type -eq 'Opened'
+    })
+    if ($openedDiff.Count -gt 0) {
+        return
+    }
+    $persisted = Find-BridgeInvariantRecordByName -Records $PersistedState -Name $name
+    if ($null -eq $persisted) {
+        $StatStore.Violations++
+        throw "Invariant violation (DeferredOpeningPreservation): bridge '$name' missing from persisted state during deferred opening."
+    }
+    $persistedStatus = [string](Get-BridgeInvariantRecordValue -Record $persisted -PropertyName 'GefyraStatus')
+    if ($persistedStatus -ne $schedStatus) {
+        $StatStore.Violations++
+        throw "Invariant violation (DeferredOpeningPreservation): bridge '$name' prematurely flipped to '$persistedStatus' without an actionable Opened diff."
+    }
+    $null = Confirm-BridgeMinimumToMonotonicity -PreviousRecord $PreviousRecord -CurrentRecord $persisted -Configuration $Configuration
 }
 
 <#
@@ -376,36 +525,46 @@ function global:Confirm-BridgeDeferredOpeningPreservation {
     $statStore = Get-BridgeInvariantStatStore
     $statStore.Checks++
     $cfg = if ($null -ne $Configuration) { $Configuration } else { New-BridgeConfiguration }
-    $schedStatus = $cfg.Statuses.ClosedWithSchedule
-    $openStatus = $cfg.Statuses.Open
 
     foreach ($prev in @($PreviousState)) {
-        if ($null -eq $prev) { continue }
-        $name = [string](Get-BridgeInvariantRecordValue -Record $prev -PropertyName 'GefyraName')
-        $prevStatus = [string](Get-BridgeInvariantRecordValue -Record $prev -PropertyName 'GefyraStatus')
-        if ($prevStatus -ne $schedStatus) { continue }
-
-        $curr = @($CurrentState | Where-Object -FilterScript { $null -ne $_ -and $_.GefyraName -eq $name }) | Select-Object -First 1
-        if ($null -eq $curr -or [string]$curr.GefyraStatus -ne $openStatus) { continue }
-
-        $openedDiff = @($DiffResult | Where-Object -FilterScript {
-            $null -ne $_ -and $_.BridgeName -eq $name -and $_.Type -eq 'Opened'
-        })
-        if ($openedDiff.Count -gt 0) { continue }
-
-        $persisted = @($PersistedState | Where-Object -FilterScript { $null -ne $_ -and $_.GefyraName -eq $name }) | Select-Object -First 1
-        if ($null -eq $persisted) {
-            $statStore.Violations++
-            throw "Invariant violation (DeferredOpeningPreservation): bridge '$name' missing from persisted state during deferred opening."
-        }
-        $persistedStatus = [string](Get-BridgeInvariantRecordValue -Record $persisted -PropertyName 'GefyraStatus')
-        if ($persistedStatus -ne $schedStatus) {
-            $statStore.Violations++
-            throw "Invariant violation (DeferredOpeningPreservation): bridge '$name' prematurely flipped to '$persistedStatus' without an actionable Opened diff."
-        }
-        $null = Confirm-BridgeMinimumToMonotonicity -PreviousRecord $prev -CurrentRecord $persisted -Configuration $cfg
+        Confirm-BridgeSingleDeferredOpening -PreviousRecord $prev -CurrentState $CurrentState -PersistedState $PersistedState -DiffResult $DiffResult -Configuration $cfg -StatStore $statStore
     }
     return $true
+}
+
+<#
+.SYNOPSIS
+Resolves the persisted bridge state collection from memory or SnapshotPath.
+
+.DESCRIPTION
+Returns PersistedState when non-empty, otherwise reads and parses JSON from SnapshotPath if it exists on disk.
+
+.PARAMETER PersistedState
+In-memory persisted bridge status collection.
+
+.PARAMETER SnapshotPath
+Optional filesystem path to the persisted status.json snapshot file.
+#>
+function global:Resolve-BridgePersistedInvariantState {
+    [CmdletBinding()]
+    [OutputType([object[]])]
+    param(
+        [Parameter()][AllowEmptyCollection()][object[]]$PersistedState = @(),
+        [Parameter()][AllowEmptyString()][string]$SnapshotPath = ''
+    )
+
+    $effective = @($PersistedState)
+    if ($effective.Count -gt 0 -or [string]::IsNullOrWhiteSpace($SnapshotPath)) {
+        return $effective
+    }
+    if (-not (Test-Path -LiteralPath $SnapshotPath -PathType Leaf)) {
+        return @()
+    }
+    $rawSnap = Get-Content -LiteralPath $SnapshotPath -Raw -Encoding utf8
+    if ([string]::IsNullOrWhiteSpace($rawSnap)) {
+        return @()
+    }
+    return @($rawSnap | ConvertFrom-Json)
 }
 
 <#
@@ -454,13 +613,7 @@ function global:Invoke-BridgeRuntimeInvariantCheck {
     }
 
     $cfg = if ($null -ne $Configuration) { $Configuration } else { New-BridgeConfiguration }
-    $effectivePersisted = @($PersistedState)
-    if ($effectivePersisted.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($SnapshotPath) -and (Test-Path -LiteralPath $SnapshotPath -PathType Leaf)) {
-        $rawSnap = Get-Content -LiteralPath $SnapshotPath -Raw -Encoding utf8
-        if (-not [string]::IsNullOrWhiteSpace($rawSnap)) {
-            $effectivePersisted = @($rawSnap | ConvertFrom-Json)
-        }
-    }
+    $effectivePersisted = @(Resolve-BridgePersistedInvariantState -PersistedState $PersistedState -SnapshotPath $SnapshotPath)
 
     if (-not [string]::IsNullOrWhiteSpace($SnapshotPath)) {
         $null = Confirm-BridgeAtomicSnapshotValidity -SnapshotPath $SnapshotPath -Configuration $cfg
@@ -469,7 +622,7 @@ function global:Invoke-BridgeRuntimeInvariantCheck {
     foreach ($prev in @($PreviousState)) {
         if ($null -eq $prev) { continue }
         $name = [string](Get-BridgeInvariantRecordValue -Record $prev -PropertyName 'GefyraName')
-        $nextRec = @($effectivePersisted | Where-Object -FilterScript { $null -ne $_ -and $_.GefyraName -eq $name }) | Select-Object -First 1
+        $nextRec = Find-BridgeInvariantRecordByName -Records $effectivePersisted -Name $name
         if ($null -ne $nextRec) {
             $null = Confirm-BridgeMinimumToMonotonicity -PreviousRecord $prev -CurrentRecord $nextRec -Configuration $cfg
         }
@@ -504,182 +657,13 @@ function global:Get-BridgeLoopbackPort {
 
 <#
 .SYNOPSIS
-Starts a background loopback HttpListener serving scripted cassettes and default route responses.
-
-.DESCRIPTION
-Launches an HttpListener inside a dedicated PowerShell runspace that pops per-route queued cassettes, falls back to exact or wildcard DefaultRoutes entries, and records every incoming HTTP request.
-
-.PARAMETER Port
-Optional loopback TCP port to bind; allocates a free port when omitted or zero.
-#>
-function global:Start-BridgeLoopbackHttpServer {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Test helper starting an isolated loopback HTTP stub server')]
-    [CmdletBinding()]
-    [OutputType([hashtable])]
-    param(
-        [Parameter()][int]$Port = 0
-    )
-
-    if ($Port -le 0) {
-        $Port = Get-BridgeLoopbackPort
-    }
-
-    $routes = [System.Collections.Concurrent.ConcurrentDictionary[string, System.Collections.Concurrent.ConcurrentQueue[hashtable]]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    $defaultRoutes = [System.Collections.Concurrent.ConcurrentDictionary[string, hashtable]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    $requests = [System.Collections.Concurrent.ConcurrentQueue[hashtable]]::new()
-    $listener = [System.Net.HttpListener]::new()
-    $listener.Prefixes.Add("http://127.0.0.1:$Port/")
-    $listener.Start()
-
-    $runspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
-    $runspace.Open()
-    $ps = [powershell]::Create()
-    $ps.Runspace = $runspace
-    $null = $ps.AddScript({
-        param($ListenerObj, $RouteMap, $DefaultMap, $RequestLog)
-        while ($ListenerObj.IsListening) {
-            $ctx = $null
-            try {
-                $ctx = $ListenerObj.GetContext()
-            } catch {
-                break
-            }
-            try {
-                $req = $ctx.Request
-                $bodyText = ''
-                if ($req.HasEntityBody) {
-                    $reader = [System.IO.StreamReader]::new($req.InputStream, [System.Text.Encoding]::UTF8)
-                    try {
-                        $bodyText = $reader.ReadToEnd()
-                    } finally {
-                        $reader.Dispose()
-                    }
-                }
-                $hdrVal = [string]$req.Headers['X-Goog-Api-Key']
-                $pathKey = $req.Url.AbsolutePath
-                $RequestLog.Enqueue(@{
-                    Method = $req.HttpMethod
-                    Path   = $pathKey
-                    Query  = $req.Url.Query
-                    ApiKey = $hdrVal
-                    Body   = $bodyText
-                })
-
-                $queue = $null
-                $cassette = $null
-                if ($RouteMap.TryGetValue($pathKey, [ref]$queue)) {
-                    $null = $queue.TryDequeue([ref]$cassette)
-                }
-                if ($null -eq $cassette) {
-                    $null = $DefaultMap.TryGetValue($pathKey, [ref]$cassette)
-                }
-                if ($null -eq $cassette) {
-                    foreach ($entry in $DefaultMap.GetEnumerator()) {
-                        if ($entry.Key.Contains('*') -and $pathKey -like $entry.Key) {
-                            $cassette = $entry.Value
-                            break
-                        }
-                    }
-                }
-                if ($null -eq $cassette) {
-                    $cassette = @{
-                        StatusCode  = 404
-                        ContentType = 'text/plain; charset=utf-8'
-                        BodyBytes   = [System.Text.Encoding]::UTF8.GetBytes('no cassette queued')
-                        Headers     = @{}
-                        Truncate    = $false
-                    }
-                }
-
-                $resp = $ctx.Response
-                $resp.StatusCode = [int]$cassette.StatusCode
-                if ($cassette.ContainsKey('ContentType') -and -not [string]::IsNullOrWhiteSpace([string]$cassette.ContentType)) {
-                    $resp.ContentType = [string]$cassette.ContentType
-                }
-                if ($cassette.ContainsKey('Headers') -and $null -ne $cassette.Headers) {
-                    foreach ($hk in $cassette.Headers.Keys) {
-                        $resp.Headers[$hk] = [string]$cassette.Headers[$hk]
-                    }
-                }
-                if ($cassette.ContainsKey('Truncate') -and $cassette.Truncate) {
-                    $resp.ContentLength64 = 1024
-                    $partial = [byte[]]@(0x89, 0x50, 0x4E, 0x47)
-                    $resp.OutputStream.Write($partial, 0, $partial.Length)
-                    $resp.OutputStream.Flush()
-                    $resp.Abort()
-                } else {
-                    [byte[]]$outBytes = if ($cassette.ContainsKey('BodyBytes') -and $null -ne $cassette.BodyBytes) {
-                        [byte[]]$cassette.BodyBytes
-                    } else {
-                        [byte[]]@()
-                    }
-                    $resp.ContentLength64 = $outBytes.Length
-                    if ($outBytes.Length -gt 0) {
-                        $resp.OutputStream.Write($outBytes, 0, $outBytes.Length)
-                    }
-                    $resp.OutputStream.Close()
-                    $resp.Close()
-                }
-            } catch {
-                try { $ctx.Response.Abort() } catch { $null = $_ }
-            }
-        }
-    }).AddArgument($listener).AddArgument($routes).AddArgument($defaultRoutes).AddArgument($requests)
-    $asyncHandle = $ps.BeginInvoke()
-
-    return @{
-        BaseUrl       = "http://127.0.0.1:$Port"
-        Port          = $Port
-        Listener      = $listener
-        Runspace      = $runspace
-        PowerShell    = $ps
-        AsyncHandle   = $asyncHandle
-        Routes        = $routes
-        DefaultRoutes = $defaultRoutes
-        Requests      = $requests
-    }
-}
-
-<#
-.SYNOPSIS
-Stops and disposes a background loopback HttpListener test server.
-
-.DESCRIPTION
-Closes the HttpListener and disposes its background PowerShell and Runspace instances cleanly.
-
-.PARAMETER Server
-Hashtable handle returned by Start-BridgeLoopbackHttpServer.
-#>
-function global:Stop-BridgeLoopbackHttpServer {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Test helper stopping an isolated loopback HTTP stub server')]
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][hashtable]$Server
-    )
-
-    try {
-        if ($Server.Listener.IsListening) {
-            $Server.Listener.Stop()
-        }
-    } catch {
-        $null = $_
-    }
-    try { $Server.Listener.Close() } catch { $null = $_ }
-    try { $Server.PowerShell.Stop() } catch { $null = $_ }
-    try { $Server.PowerShell.Dispose() } catch { $null = $_ }
-    try { $Server.Runspace.Close() } catch { $null = $_ }
-    try { $Server.Runspace.Dispose() } catch { $null = $_ }
-}
-
-<#
-.SYNOPSIS
 Queues one or more scripted HTTP responses for a loopback server route path.
 
 .DESCRIPTION
 Replaces any queued responses on RoutePath with the ordered cassette descriptors provided.
 
 .PARAMETER Server
-Active loopback server handle from Start-BridgeLoopbackHttpServer.
+Active loopback server handle from Start-BridgeLoopbackHttpsServer.
 
 .PARAMETER RoutePath
 Absolute URI path such as /dioriga/ or /1/messages.json.
@@ -688,7 +672,7 @@ Absolute URI path such as /dioriga/ or /1/messages.json.
 Ordered array of cassette response hashtables.
 #>
 function global:Set-BridgeLoopbackRoute {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Test helper configuring routes on an isolated loopback HTTP stub server')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Test helper configuring routes on an isolated loopback HTTPS stub server')]
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Server,
@@ -711,7 +695,7 @@ Drains and returns recorded incoming HTTP requests from a loopback test server.
 Dequeues all recorded HTTP request entries from the server's concurrent queue into an array.
 
 .PARAMETER Server
-Active loopback server handle from Start-BridgeLoopbackHttpServer.
+Active loopback server handle from Start-BridgeLoopbackHttpsServer.
 #>
 function global:Clear-BridgeLoopbackRequestLog {
     [CmdletBinding()]
@@ -1008,6 +992,30 @@ function global:Resolve-BridgeLoopbackCassette {
 
 <#
 .SYNOPSIS
+Writes a truncated HTTP/1.1 PNG response over TLS to simulate mid-body connection loss.
+
+.DESCRIPTION
+Sends HTTP/1.1 200 headers advertising Content-Length 1024 followed by only the 4-byte PNG signature and flushes so the caller's finally block closes the stream mid-body.
+
+.PARAMETER SslStream
+Authenticated TLS stream for the accepted client connection.
+#>
+function global:Write-BridgeTruncatedHttpsResponse {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.Net.Security.SslStream]$SslStream
+    )
+
+    $hdrText = "HTTP/1.1 200 OK`r`nContent-Type: image/png`r`nContent-Length: 1024`r`nConnection: close`r`n`r`n"
+    $hdrBytes = [System.Text.Encoding]::ASCII.GetBytes($hdrText)
+    $partial = [byte[]]@(0x89, 0x50, 0x4E, 0x47)
+    $SslStream.Write($hdrBytes, 0, $hdrBytes.Length)
+    $SslStream.Write($partial, 0, $partial.Length)
+    $SslStream.Flush()
+}
+
+<#
+.SYNOPSIS
 Writes an HTTP/1.1 response from a cassette hashtable to an authenticated TLS stream.
 
 .DESCRIPTION
@@ -1017,7 +1025,7 @@ Formats HTTP/1.1 status line, Content-Type, Content-Length, optional custom head
 Authenticated TLS stream for the accepted client connection.
 
 .PARAMETER Cassette
-Response cassette hashtable containing StatusCode, ContentType, BodyBytes, and optional Headers.
+Response cassette hashtable containing StatusCode, ContentType, BodyBytes, optional Truncate flag, and optional Headers.
 #>
 function global:Write-BridgeHttpsResponse {
     [CmdletBinding()]
@@ -1026,6 +1034,10 @@ function global:Write-BridgeHttpsResponse {
         [Parameter(Mandatory)][hashtable]$Cassette
     )
 
+    if ($Cassette.ContainsKey('Truncate') -and $Cassette.Truncate) {
+        Write-BridgeTruncatedHttpsResponse -SslStream $SslStream
+        return
+    }
     [byte[]]$outBytes = [byte[]]@()
     if ($Cassette.ContainsKey('BodyBytes') -and $null -ne $Cassette.BodyBytes) {
         $outBytes = [byte[]]$Cassette.BodyBytes
@@ -1150,6 +1162,7 @@ function global:Start-BridgeLoopbackHttpsServer {
         'ConvertFrom-BridgeHttpsHeader',
         'Read-BridgeHttpsRequestBody',
         'Resolve-BridgeLoopbackCassette',
+        'Write-BridgeTruncatedHttpsResponse',
         'Write-BridgeHttpsResponse',
         'Invoke-BridgeLoopbackHttpsClient'
     )

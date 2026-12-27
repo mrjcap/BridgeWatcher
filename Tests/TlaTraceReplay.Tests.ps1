@@ -996,14 +996,21 @@ Describe -Name 'TLA+ Execution-Path Trace Replay' -Fixture {
     }
 
     Context -Name 'Tracked TLA+ specification suite validation' -Fixture {
-        It -Name 'Tracks all formal TLA+ specifications, configs, statechart views, verify.mjs, and SYNC_COMMIT in spec/' -Test {
+        It -Name 'Tracks all formal TLA+ specifications, configs, statechart views, verify.mjs, and SYNC_MANIFEST.json in spec/' -Test {
             $repoRoot = [System.IO.Path]::GetFullPath((Join-Path -Path $PSScriptRoot -ChildPath '..'))
             $specDir = Join-Path -Path $repoRoot -ChildPath 'spec'
             Test-Path -LiteralPath $specDir -PathType Container | Should -BeTrue
             Test-Path -LiteralPath (Join-Path -Path $specDir -ChildPath 'verify.mjs') -PathType Leaf | Should -BeTrue
-            Test-Path -LiteralPath (Join-Path -Path $specDir -ChildPath 'SYNC_COMMIT') -PathType Leaf | Should -BeTrue
-            $syncHash = (Get-Content -LiteralPath (Join-Path -Path $specDir -ChildPath 'SYNC_COMMIT') -Raw -Encoding utf8).Trim()
-            $syncHash | Should -Match -RegularExpression '^[0-9a-f]{7,40}$'
+            Test-Path -LiteralPath (Join-Path -Path $specDir -ChildPath 'SYNC_COMMIT') -PathType Leaf | Should -BeFalse
+            $manifestPath = Join-Path -Path $specDir -ChildPath 'SYNC_MANIFEST.json'
+            Test-Path -LiteralPath $manifestPath -PathType Leaf | Should -BeTrue
+            $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding utf8 | ConvertFrom-Json -NoEnumerate
+            $manifest.schemaVersion | Should -Be -ExpectedValue 1
+            $manifestProps = @($manifest.files.PSObject.Properties)
+            $manifestProps.Count | Should -BeGreaterOrEqual -ExpectedValue 28
+            foreach ($prop in $manifestProps) {
+                [string]$prop.Value | Should -Match -RegularExpression '^[0-9a-f]{64}$'
+            }
 
             $trackedSpecs = @(
                 'BridgeStatusLifecycle',

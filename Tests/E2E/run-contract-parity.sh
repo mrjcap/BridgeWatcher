@@ -34,9 +34,22 @@ record_result() {
   fi
 }
 
+pull_image_with_retry() {
+  local attempt
+  for attempt in 1 2 3; do
+    if docker pull --quiet "$@"; then
+      return 0
+    fi
+    if [[ "$attempt" -lt 3 ]]; then
+      sleep $((attempt * 2))
+    fi
+  done
+  return 1
+}
+
 run_filebeat_parity() {
   echo "=== Real Container Contract Parity: Filebeat ($FILEBEAT_IMAGE) ==="
-  docker image inspect "$FILEBEAT_IMAGE" >/dev/null 2>&1 || docker pull --quiet "$FILEBEAT_IMAGE" >/dev/null
+  docker image inspect "$FILEBEAT_IMAGE" >/dev/null 2>&1 || pull_image_with_retry "$FILEBEAT_IMAGE" >/dev/null
 
   local out rc
 
@@ -206,7 +219,7 @@ run_bridgewatcher_parity() {
     record_result 1 "BridgeWatcher image present" "missing image $IMAGE_TAG"
     return
   }
-  docker image inspect "$E2E_FIXTURE_IMAGE" >/dev/null 2>&1 || docker pull --quiet "$E2E_FIXTURE_IMAGE" >/dev/null
+  docker image inspect "$E2E_FIXTURE_IMAGE" >/dev/null 2>&1 || pull_image_with_retry "$E2E_FIXTURE_IMAGE" >/dev/null
 
   local host="parity.bridgewatcher.test"
   mkdir -p "$WORK/tls" "$WORK/ca" "$WORK/ca-empty" "$WORK/records" "$WORK/logs" "$WORK/checkpoints"

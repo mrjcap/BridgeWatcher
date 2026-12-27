@@ -41,5 +41,9 @@ node spec/verify.mjs --tlc
 node spec/verify.mjs --verify-code
 node spec/verify.mjs --replay-bug
 node spec/verify.mjs --drift
+node spec/verify.mjs --write-manifest
 node spec/verify.mjs --all
 ```
+
+Drift verification uses content-addressed SHA-256 digests in `spec/SYNC_MANIFEST.json` across 28 covered production
+paths so checks stay reliable across squash merges, rebases, branch deletion, and shallow checkouts.

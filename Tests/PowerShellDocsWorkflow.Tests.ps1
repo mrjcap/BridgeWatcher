@@ -31,4 +31,8 @@ Describe -Name 'PowerShell documentation workflow' -Fixture {
             $file.BaseName | Should -Match -RegularExpression '^(about_BridgeWatcher|[A-Z][a-z]+-Bridge[A-Za-z]+)$'
         }
     }
+
+    It -Name 'Fails pull requests when generated cmdlet documentation is stale' -Test {
+        $script:workflow | Should -Match -RegularExpression "(?s)-\s*name:\s*Fail pull request on stale cmdlet documentation\s+if:\s*steps\.docs_changes\.outputs\.changes_detected\s*==\s*'true'\s*&&\s*github\.event_name\s*==\s*'pull_request'.*?exit 1"
+    }
 }

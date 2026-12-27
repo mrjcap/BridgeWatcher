@@ -50,9 +50,39 @@
         "# renovate: datasource=(?<datasource>nuget) depName=(?<depName>platyPS) registryUrl=(?<registryUrl>\\S+)\\s+PLATYPS_VERSION:\\s*'(?<currentValue>[^']+)'",
         "# renovate: datasource=(?<datasource>npm) depName=(?<depName>markdownlint-cli2)\\s+MARKDOWNLINT_CLI2_VERSION:\\s*'(?<currentValue>[^']+)'"
       ]
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/(?:ci|powershell-docs|prepare-release)\\.yml$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>nuget) depName=(?<depName>Pester|PSScriptAnalyzer) registryUrl=(?<registryUrl>\\S+)\\s+(?:PESTER|PSSA)_VERSION:\\s*'(?<currentValue>[^']+)'"
+      ]
+    },
+    {
+      "customType": "regex",
+      "datasourceTemplate": "docker",
+      "managerFilePatterns": [
+        "/^(?:\\.github/workflows/(?:docker-build|formal-verification)\\.yml|Tests/E2E/run-contract-parity\\.sh)$/"
+      ],
+      "matchStrings": [
+        "E2E_FIXTURE_IMAGE:\\s*(?<depName>ghcr\\.io/[^:@\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})",
+        "E2E_FIXTURE_IMAGE=\"\\$\\{E2E_FIXTURE_IMAGE:-(?<depName>ghcr\\.io/[^:@}]+):(?<currentValue>[^@}]+)@(?<currentDigest>sha256:[0-9a-f]{64})\\}\""
+      ]
     }
   ],
   "packageRules": [
+    {
+      "description": "Group E2E fixture container image updates across workflows and contract parity script",
+      "groupName": "E2E fixture container image",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "ghcr.io/astral-sh/uv"
+      ]
+    },
     {
       "description": "Automerge non-major dependency updates after checks pass",
       "matchUpdateTypes": ["patch", "minor", "digest"],
