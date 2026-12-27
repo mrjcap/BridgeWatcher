@@ -1148,7 +1148,7 @@
                                 <td>SUID/SGID permissions not removed in container build</td>
                                 <td><span class="badge badge-warning">High</span></td>
                                 <td>CIS Docker 4.8</td>
-                                <td>Added <code>chmod a-s</code> commands in <code>Dockerfile</code> prior to dropping root privileges</td>
+                                <td>Dropped Linux capabilities (<code>cap_drop: ALL</code>), enabled <code>no-new-privileges</code>, read-only rootfs, and non-root <code>appuser</code> (UID 99)</td>
                                 <td><span class="status-pill pass">Closed</span></td>
                             </tr>
                             <tr data-priority="high">
@@ -1389,7 +1389,7 @@
                                 <td><strong>A.8.25</strong></td>
                                 <td>Secure development lifecycle</td>
                                 <td><span class="status-pill pass">Conforming</span></td>
-                                <td>GitHub Actions scanning (Trivy, Semgrep, Codacy)</td>
+                                <td>Automated PR scanning (Trivy in GitHub Actions; Semgrep and Codacy GitHub Apps)</td>
                             </tr>
                             <tr>
                                 <td><strong>A.8.26</strong></td>

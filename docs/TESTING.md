@@ -102,7 +102,8 @@ IMAGE_TAG=mrjcap/bridgewatcher:local-e2e bash Tests/E2E/run-contract-parity.sh a
 ```
 
 `.github/workflows/formal-verification.yml` gates TLC model checking, real-code conformance guards (`--verify-code`),
-deterministic counterexample replays (`--replay-bug`), and `SYNC_COMMIT` drift detection (`--drift`) on every push
+deterministic counterexample replays (`--replay-bug`), and content-addressed `SYNC_MANIFEST.json` SHA-256 drift
+detection (`--drift`, refreshed via `--write-manifest`) across 28 covered production paths on every push
 and pull request, and runs real-container contract parity against `docker.elastic.co/beats/filebeat:9.6.0` and the
 hardened BridgeWatcher image on schedule, `workflow_dispatch`, pushes to `main`, and PRs labeled `contract-parity`.
 

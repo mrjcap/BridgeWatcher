@@ -784,9 +784,54 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
         <#
         .SYNOPSIS
+        Checks workflow YAML content for curl invocations missing strict HTTPS and TLS 1.2+ flags.
+        .DESCRIPTION
+        Joins backslash-continued shell lines inside workflow steps, ignores comment lines, and reports [M6.9] for any curl invocation missing --proto '=https' (or "=https") or --tlsv1.2.
+        .PARAMETER Content
+        Raw workflow YAML text.
+        .PARAMETER Path
+        Display path for violation messages.
+        #>
+        function Get-WorkflowCurlTlsViolation {
+            [CmdletBinding()]
+            [OutputType([string[]])]
+            param (
+                [Parameter(Mandatory)][AllowEmptyString()][string]$Content,
+                [Parameter(Mandatory)][string]$Path
+            )
+            $violations = [System.Collections.Generic.List[string]]::new()
+            $lines = $Content -split '\r?\n'
+            $i = 0
+            while ($i -lt $lines.Length) {
+                $line = $lines[$i]
+                $startLine = $i + 1
+                if ($line -match '^\s*#') {
+                    $i++
+                    continue
+                }
+                $combined = $line
+                while ($lines[$i] -match '\\\s*$' -and ($i + 1) -lt $lines.Length) {
+                    $i++
+                    $combined = ($combined -replace '\\\s*$', ' ') + $lines[$i].Trim()
+                }
+                $i++
+                if ($combined -notmatch '(^|[;|&]\s*|\s)curl\s+') {
+                    continue
+                }
+                $hasProto = ($combined -match "--proto\s+'=https'" -or $combined -match '--proto\s+"=https"' -or $combined -match '--proto\s+=https\b')
+                $hasTls12 = ($combined -match '--tlsv1\.2\b')
+                if (-not $hasProto -or -not $hasTls12) {
+                    $violations.Add("${Path}:${startLine} [M6.9] Workflow curl invocation must include --proto '=https' and --tlsv1.2.")
+                }
+            }
+            return $violations.ToArray()
+        }
+
+        <#
+        .SYNOPSIS
         Checks GitHub Actions workflow content for all M6 workflow hygiene rules.
         .DESCRIPTION
-        Combines per-step rules (M6.2, M6.4, M6.5) and document-level rules (M6.5, M6.6).
+        Combines per-step rules (M6.2, M6.4, M6.5), document-level rules (M6.5, M6.6), and curl TLS enforcement (M6.9).
         .PARAMETER Content
         Raw workflow YAML text.
         .PARAMETER Path
@@ -806,6 +851,9 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                 }
             }
             foreach ($v in @(Get-WorkflowDocumentViolation -Content $Content -Path $Path)) {
+                $violations.Add($v)
+            }
+            foreach ($v in @(Get-WorkflowCurlTlsViolation -Content $Content -Path $Path)) {
                 $violations.Add($v)
             }
             return $violations.ToArray()
@@ -1401,6 +1449,20 @@ $gitArgs = @('-C', $RepositoryPath, 'log', $RangeSpec, '--no-merges', '--encodin
 
             $longLineDocker = "FROM alpine:3.20`nRUN " + ('x' * 125)
             @(Get-DockerfileHygieneViolation -Content $longLineDocker -Path 'Dockerfile') | Should -Match -RegularExpression 'exceeds 120'
+        }
+
+        It -Name 'Requires strict HTTPS and TLS 1.2+ flags on workflow curl invocations (M6.9)' -Test {
+            $insecureCurl = "steps:`n  - run: |`n      curl -fsSL https://example.com/file.tar.gz -o file.tar.gz"
+            @(Get-WorkflowCurlTlsViolation -Content $insecureCurl -Path 'wf.yml') | Should -Match -RegularExpression '\[M6\.9\]'
+
+            $missingTls = "steps:`n  - run: curl --proto '=https' -fsSL https://example.com/file.tar.gz"
+            @(Get-WorkflowCurlTlsViolation -Content $missingTls -Path 'wf.yml') | Should -Match -RegularExpression '\[M6\.9\]'
+
+            $secureMultiline = "steps:`n  - run: |`n      curl --proto '=https' --tlsv1.2 \`n        -fsSL https://example.com/file.tar.gz -o file.tar.gz"
+            @(Get-WorkflowCurlTlsViolation -Content $secureMultiline -Path 'wf.yml') | Should -BeNullOrEmpty
+
+            $commentOnly = "# curl -fsSL https://example.com"
+            @(Get-WorkflowCurlTlsViolation -Content $commentOnly -Path 'wf.yml') | Should -BeNullOrEmpty
         }
     }
 }

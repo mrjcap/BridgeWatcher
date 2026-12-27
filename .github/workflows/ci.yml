@@ -25,7 +25,9 @@ env:
   BRIDGEWATCHER_VERIFY_INVARIANTS: '1'
   # renovate: datasource=github-releases depName=PowerShell/PowerShell
   POWERSHELL_VERSION: '7.7.1'
+  # renovate: datasource=nuget depName=Pester registryUrl=https://www.powershellgallery.com/api/v2
   PESTER_VERSION: '6.2.0'
+  # renovate: datasource=nuget depName=PSScriptAnalyzer registryUrl=https://www.powershellgallery.com/api/v2
   PSSA_VERSION: '1.25.0'
   # renovate: datasource=github-releases depName=codacy/codacy-coverage-reporter
   CODACY_REPORTER_VERSION: '14.1.4'

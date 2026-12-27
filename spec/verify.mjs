@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,22 +20,33 @@ const SPECS = [
 ];
 
 const COVERED_PATHS = [
-  'BridgeWatcher/Public/Get-BridgeStatus.ps1',
-  'BridgeWatcher/Public/Get-BridgeStatusMonitor.ps1',
-  'BridgeWatcher/Public/Invoke-BridgeStatusComparison.ps1',
-  'BridgeWatcher/Public/Update-BridgeStatus.ps1',
   'BridgeWatcher/Private/ConvertFrom-BridgeOCRResult.ps1',
+  'BridgeWatcher/Private/ConvertTo-BridgeTimeRange.ps1',
   'BridgeWatcher/Private/Export-BridgeStatusJson.ps1',
+  'BridgeWatcher/Private/Get-BridgeHttpExceptionInfo.ps1',
+  'BridgeWatcher/Private/Get-BridgeImage.ps1',
+  'BridgeWatcher/Private/Get-BridgeStatusFromHtml.ps1',
   'BridgeWatcher/Private/Get-BridgeStatusObject.ps1',
   'BridgeWatcher/Private/Invoke-BridgeClosedNotification.ps1',
   'BridgeWatcher/Private/Invoke-BridgeOCRGoogleCloud.ps1',
   'BridgeWatcher/Private/Invoke-BridgeOCRRequest.ps1',
   'BridgeWatcher/Private/Invoke-BridgeOpenedNotification.ps1',
   'BridgeWatcher/Private/New-BridgeConfiguration.ps1',
+  'BridgeWatcher/Private/Resolve-BridgeStateForChange.ps1',
+  'BridgeWatcher/Private/Send-BridgeNotification.ps1',
   'BridgeWatcher/Private/Send-BridgePushoverRequest.ps1',
   'BridgeWatcher/Private/Write-BridgeLog.ps1',
-  'Docker/start-filebeat.sh',
+  'BridgeWatcher/Public/Get-BridgePreviousStatus.ps1',
+  'BridgeWatcher/Public/Get-BridgeStatus.ps1',
+  'BridgeWatcher/Public/Get-BridgeStatusMonitor.ps1',
+  'BridgeWatcher/Public/Invoke-BridgeStatusComparison.ps1',
+  'BridgeWatcher/Public/Send-BridgePushover.ps1',
+  'BridgeWatcher/Public/Update-BridgeStatus.ps1',
+  'Docker/Dockerfile',
   'Docker/check-endpoint.sh',
+  'Docker/filebeat.elasticsearch.yml',
+  'Docker/filebeat.yml',
+  'Docker/start-filebeat.sh',
   'run.ps1'
 ];
 
@@ -75,15 +86,6 @@ function getBashBin() {
     '/bin/bash',
     '/usr/local/bin/bash',
     '/opt/homebrew/bin/bash'
-  ]);
-}
-
-function getGitBin() {
-  return resolveExecutable('git', [
-    '/usr/bin/git',
-    '/usr/local/bin/git',
-    '/bin/git',
-    '/opt/homebrew/bin/git'
   ]);
 }
 
@@ -343,6 +345,18 @@ function runVerifyCode() {
         /SSL_CERT_FILE/.test(src) &&
         !/function\s+script:Test-BridgeHttpsUrl/.test(src) &&
         !/function\s+script:Resolve-BridgeTrustedImageUrl/.test(src)
+    },
+    {
+      id: 'G11-HttpCassetteNoMonkeyPatch',
+      spec: 'PushoverAndOcrFailStop',
+      file: 'Tests/HttpCassetteReplay.Tests.ps1',
+      desc: 'Run HTTP cassette replays over real TLS 1.2+ without plaintext loopback or mocked URL validators',
+      test: (src) =>
+        /Start-BridgeLoopbackHttpsServer/.test(src) &&
+        /SSL_CERT_FILE/.test(src) &&
+        !/Start-BridgeLoopbackHttpServer/.test(src) &&
+        !/CommandName\s+Test-BridgeHttpsUrl/.test(src) &&
+        !/CommandName\s+Resolve-BridgeTrustedImageUrl/.test(src)
     }
   ];
 
@@ -624,50 +638,90 @@ echo "  PASS  [REPLAY] BUG-06-FilebeatPlaintextAndPerms"
   return pwshOk && filebeatOk;
 }
 
-function collectGitDiffPaths(gitBin, gitArgs, changed) {
-  const diffOutput = execFileSync(gitBin, gitArgs, { encoding: 'utf8' });
-  for (const line of diffOutput.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed) {
-      changed.add(trimmed);
+function hashRepoFile(relPath) {
+  return createHash('sha256').update(readFileSync(join(REPO_ROOT, relPath))).digest('hex');
+}
+
+function buildSyncManifest() {
+  const files = {};
+  const sortedPaths = [...COVERED_PATHS].sort((a, b) => a.localeCompare(b));
+  for (const relPath of sortedPaths) {
+    files[relPath] = hashRepoFile(relPath);
+  }
+  return { schemaVersion: 1, files };
+}
+
+function writeSyncManifest() {
+  const manifestPath = join(SPEC_DIR, 'SYNC_MANIFEST.json');
+  const manifest = buildSyncManifest();
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  console.log(`  PASS  [MANIFEST] Wrote spec/SYNC_MANIFEST.json (${COVERED_PATHS.length} covered production paths)`);
+  return true;
+}
+
+function findManifestDrift(manifestFiles) {
+  const drifted = [];
+  const coveredSet = new Set(COVERED_PATHS);
+  for (const relPath of COVERED_PATHS) {
+    const fullPath = join(REPO_ROOT, relPath);
+    if (!existsSync(fullPath)) {
+      drifted.push(`${relPath} (missing on disk)`);
+    } else if (!Object.hasOwn(manifestFiles, relPath)) {
+      drifted.push(`${relPath} (missing from manifest)`);
+    } else if (hashRepoFile(relPath) !== manifestFiles[relPath]) {
+      drifted.push(`${relPath} (content hash changed)`);
     }
   }
+  for (const recordedPath of Object.keys(manifestFiles)) {
+    if (!coveredSet.has(recordedPath)) {
+      drifted.push(`${recordedPath} (extra entry not in COVERED_PATHS)`);
+    }
+  }
+  return drifted.sort((a, b) => a.localeCompare(b));
 }
 
 function runDrift() {
-  const syncFile = join(SPEC_DIR, 'SYNC_COMMIT');
-  if (!existsSync(syncFile)) {
-    console.error('  FAIL  [DRIFT] spec/SYNC_COMMIT is missing.');
+  const manifestPath = join(SPEC_DIR, 'SYNC_MANIFEST.json');
+  if (!existsSync(manifestPath)) {
+    console.error('  FAIL  [DRIFT] spec/SYNC_MANIFEST.json is missing.');
     return false;
   }
-  const syncCommit = readFileSync(syncFile, 'utf8').trim();
-  if (!/^[0-9a-f]{7,40}$/i.test(syncCommit)) {
-    console.error(`  FAIL  [DRIFT] Invalid commit hash in spec/SYNC_COMMIT: '${syncCommit}'`);
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  } catch (err) {
+    console.error(`  FAIL  [DRIFT] Invalid JSON in spec/SYNC_MANIFEST.json: ${String(err.message)}`);
     return false;
   }
-  const gitBin = getGitBin();
-  const changed = new Set();
-  collectGitDiffPaths(gitBin, ['-C', REPO_ROOT, 'diff', '--name-only', `${syncCommit}..HEAD`, '--', ...COVERED_PATHS], changed);
-  collectGitDiffPaths(gitBin, ['-C', REPO_ROOT, 'diff', '--name-only', 'HEAD', '--', ...COVERED_PATHS], changed);
-  if (changed.size > 0) {
-    console.error(`  FAIL  [DRIFT] DRIFT DETECTED since ${syncCommit}:`);
-    for (const p of [...changed].sort((a, b) => a.localeCompare(b))) {
-      console.error(`        - ${p}`);
+  if (!manifest || manifest.schemaVersion !== 1 || typeof manifest.files !== 'object' || manifest.files === null || Array.isArray(manifest.files)) {
+    console.error('  FAIL  [DRIFT] Invalid schema in spec/SYNC_MANIFEST.json (expected schemaVersion=1 and files object).');
+    return false;
+  }
+  const drifted = findManifestDrift(manifest.files);
+  if (drifted.length > 0) {
+    console.error('  FAIL  [DRIFT] DRIFT DETECTED in covered production paths:');
+    for (const entry of drifted) {
+      console.error(`        - ${entry}`);
     }
     return false;
   }
-  console.log(`  PASS  [DRIFT] IN SYNC (SYNC_COMMIT=${syncCommit}, 0 covered production paths drifted)`);
+  console.log(`  PASS  [DRIFT] IN SYNC (SYNC_MANIFEST.json, ${COVERED_PATHS.length} covered production paths verified)`);
   return true;
 }
 
 const args = new Set(process.argv.slice(2));
-const runAll = args.size === 0 || args.has('--all');
+const doWriteManifest = args.has('--write-manifest');
+const runAll = !doWriteManifest && (args.size === 0 || args.has('--all'));
 const doTlc = runAll || args.has('--tlc');
 const doCode = runAll || args.has('--verify-code');
 const doReplay = runAll || args.has('--replay-bug');
 const doDrift = runAll || args.has('--drift');
 
 let ok = true;
+if (doWriteManifest) {
+  console.log('=== Writing SYNC_MANIFEST.json (--write-manifest) ===');
+  ok = writeSyncManifest() && ok;
+}
 if (doTlc) {
   console.log('=== Formal TLA+ Model Checking (TLC v1.7.4) ===');
   ok = runTlc() && ok;
@@ -681,7 +735,7 @@ if (doReplay) {
   ok = runReplayBug() && ok;
 }
 if (doDrift) {
-  console.log('=== SYNC_COMMIT Drift Check (--drift) ===');
+  console.log('=== SYNC_MANIFEST.json Drift Check (--drift) ===');
   ok = runDrift() && ok;
 }
 

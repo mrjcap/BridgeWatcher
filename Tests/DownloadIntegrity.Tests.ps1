@@ -45,4 +45,39 @@ Describe -Name 'Release download integrity checks' -Fixture {
             $sample | Should -Match -RegularExpression $manager.matchStrings[0]
         }
     }
+
+    Context -Name 'Pinned test modules and E2E fixture container image in Renovate' -Fixture {
+        It -Name 'Lets Renovate bump Pester and PSScriptAnalyzer versions across workflows' -Test {
+            $manager = $script:renovate.customManagers | Where-Object -FilterScript { ($_.matchStrings -join "`n") -match 'PESTER\|PSSA' }
+            $manager | Should -Not -BeNullOrEmpty
+            $pesterSample = "  # renovate: datasource=nuget depName=Pester registryUrl=https://www.powershellgallery.com/api/v2`n  PESTER_VERSION: '6.2.0'"
+            $pssaSample = "  # renovate: datasource=nuget depName=PSScriptAnalyzer registryUrl=https://www.powershellgallery.com/api/v2`n  PSSA_VERSION: '1.25.0'"
+            $pesterSample | Should -Match -RegularExpression $manager.matchStrings[0]
+            $pssaSample | Should -Match -RegularExpression $manager.matchStrings[0]
+        }
+
+        It -Name 'Lets Renovate bump E2E_FIXTURE_IMAGE atomically across workflows and run-contract-parity.sh' -Test {
+            $manager = $script:renovate.customManagers | Where-Object -FilterScript { ($_.matchStrings -join "`n") -match 'E2E_FIXTURE_IMAGE' }
+            $manager | Should -Not -BeNullOrEmpty
+            $digest = 'sha256:' + ('a' * 64)
+            $yamlSample = "          E2E_FIXTURE_IMAGE: ghcr.io/astral-sh/uv:python3.13-alpine@$digest"
+            $shSample = "E2E_FIXTURE_IMAGE=`"`${E2E_FIXTURE_IMAGE:-ghcr.io/astral-sh/uv:python3.13-alpine@$digest}`""
+            $yamlSample | Should -Match -RegularExpression $manager.matchStrings[0]
+            $shSample | Should -Match -RegularExpression $manager.matchStrings[1]
+            $groupRule = $script:renovate.packageRules | Where-Object -FilterScript { $_.groupName -eq 'E2E fixture container image' }
+            $groupRule | Should -Not -BeNullOrEmpty
+            $groupRule.matchPackageNames | Should -Contain -ExpectedValue 'ghcr.io/astral-sh/uv'
+        }
+
+        It -Name 'Pins CODACY_ANALYSIS_CLI_IMAGE by digest in codequality.yml and tracks it in Renovate' -Test {
+            $codeQualityPath = Join-Path -Path $PSScriptRoot -ChildPath '../.github/workflows/codequality.yml'
+            $codeQuality = Get-Content -LiteralPath $codeQualityPath -Raw -Encoding utf8
+            $codeQuality | Should -Not -Match -RegularExpression 'codacy/codacy-analysis-cli-action'
+            $codeQuality | Should -Match -RegularExpression 'CODACY_ANALYSIS_CLI_IMAGE:\s*codacy/codacy-analysis-cli:[^\s@]+@sha256:[0-9a-f]{64}'
+
+            $manager = $script:renovate.customManagers | Where-Object -FilterScript { ($_.matchStrings -join "`n") -match 'CODACY_ANALYSIS_CLI_IMAGE' }
+            $manager | Should -Not -BeNullOrEmpty
+            $codeQuality | Should -Match -RegularExpression $manager.matchStrings[0]
+        }
+    }
 }

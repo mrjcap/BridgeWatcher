@@ -169,7 +169,20 @@ sudo rm -rf "$LOGS"
 sudo install -d -o 99 -g 100 -m 750 "$LOGS"
 sudo install -o 99 -g 100 -m 640 "$FIX/seed-bridge_status.json" "$LOGS/bridge_status.json"
 
-docker image inspect "$E2E_FIXTURE_IMAGE" >/dev/null 2>&1 || docker pull --quiet --platform linux/amd64 "$E2E_FIXTURE_IMAGE" >/dev/null
+pull_image_with_retry() {
+  local attempt
+  for attempt in 1 2 3; do
+    if docker pull --quiet "$@"; then
+      return 0
+    fi
+    if [[ "$attempt" -lt 3 ]]; then
+      sleep $((attempt * 2))
+    fi
+  done
+  return 1
+}
+
+docker image inspect "$E2E_FIXTURE_IMAGE" >/dev/null 2>&1 || pull_image_with_retry --platform linux/amd64 "$E2E_FIXTURE_IMAGE" >/dev/null
 docker network create --internal "$NET" >/dev/null
 
 docker run -d --name "$SRV" --network "$NET" --network-alias "$HOST" \

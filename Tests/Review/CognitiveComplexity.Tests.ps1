@@ -357,9 +357,9 @@ Describe -Name 'Cognitive Complexity Guardrail (M1)' -Fixture {
     }
 
     Context -Name 'Codebase Compliance' -Fixture {
-        It -Name 'Keeps every function in BridgeWatcher, scripts, and Tests/Review modules at Cognitive Complexity <= 15' -Test {
+        It -Name 'Keeps every function in BridgeWatcher, scripts, Tests/TestHelper.ps1, and Tests/Review modules at Cognitive Complexity <= 15' -Test {
             $tracked = @(Get-TrackedPowerShellPath -RepositoryRoot $script:RepoRoot | Where-Object -FilterScript {
-                $_ -match '^(BridgeWatcher/|scripts/|Tests/Review/.*\.psm1$)' -and $_ -match '\.(ps1|psm1)$'
+                $_ -match '^(BridgeWatcher/|scripts/|Tests/TestHelper\.ps1$|Tests/Review/.*\.psm1$)' -and $_ -match '\.(ps1|psm1)$'
             })
             $tracked.Count | Should -BeGreaterThan -ExpectedValue 0
 

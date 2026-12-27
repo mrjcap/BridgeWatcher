@@ -18,11 +18,16 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CODACY_ANALYSIS_CLI_IMAGE: codacy/codacy-analysis-cli:7.9.25@sha256:339e0103e28804f9d76aff34503e505440e5d5b42f5dd70dae73b592ea87826a
+
 jobs:
   codacy-analysis:
     runs-on: ubuntu-26.04
+    timeout-minutes: 15
     env:
       CODACY_PROJECT_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN }}
+      COMMIT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,12 +36,38 @@ jobs:
 
       - name: Run Codacy Analysis CLI
         if: ${{ env.CODACY_PROJECT_TOKEN != '' }}
-        uses: codacy/codacy-analysis-cli-action@562ee3e92b8e92df8b67e0a5ff8aa8e261919c08 # v4.4.7
-        with:
-          tool: psscriptanalyzer
-          output: text
-          upload: true
-          project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
-          skip-uncommitted-files-check: true
-        env:
-          CODACY_PROJECT_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CODACY_CODE="$PWD"
+          docker run \
+            --rm \
+            --env CODACY_CODE="$CODACY_CODE" \
+            --env CODACY_PROJECT_TOKEN="$CODACY_PROJECT_TOKEN" \
+            --volume /var/run/docker.sock:/var/run/docker.sock \
+            --volume "$CODACY_CODE":"$CODACY_CODE" \
+            --volume /tmp:/tmp \
+            "$CODACY_ANALYSIS_CLI_IMAGE" -- \
+            analyze \
+            --skip-commit-uuid-validation \
+            --commit-uuid "$COMMIT_SHA" \
+            --project-token "$CODACY_PROJECT_TOKEN" \
+            --output /tmp/codacy-analysis.txt \
+            --max-allowed-issues 2147483647 \
+            --tool psscriptanalyzer \
+            --skip-uncommitted-files-check \
+            --upload
+
+      - name: Notify Codacy of final results
+        if: ${{ env.CODACY_PROJECT_TOKEN != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          OWNER_NAME="${GITHUB_REPOSITORY%%/*}"
+          REPOSITORY_NAME="${GITHUB_REPOSITORY#*/}"
+          echo "Uploading results for gh/${OWNER_NAME}/${REPOSITORY_NAME} commit ${COMMIT_SHA}"
+          printf 'header = "project-token: %s"\n' "$CODACY_PROJECT_TOKEN" | \
+            curl --proto '=https' --tlsv1.2 -fsS -X POST \
+              -H 'Content-Type: application/json' \
+              --config - \
+              "https://api.codacy.com/2.0/gh/${OWNER_NAME}/${REPOSITORY_NAME}/commit/${COMMIT_SHA}/resultsFinal"
