@@ -121,6 +121,7 @@ jobs:
   publish:
     name: Publish to PowerShell Gallery
     runs-on: ubuntu-26.04
+    environment: release
     needs: pre-publish-validation
     if: needs.pre-publish-validation.outputs.validation_passed == 'true'
     permissions:
