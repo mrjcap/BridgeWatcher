@@ -158,6 +158,7 @@ jobs:
   gatekeeper:
     name: Release Gatekeeper
     runs-on: ubuntu-26.04
+    environment: release
     needs: [ci, security-analysis]
     if: needs.ci.result == 'success' && needs.security-analysis.result == 'success'
     permissions:

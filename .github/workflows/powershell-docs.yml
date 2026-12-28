@@ -41,6 +41,7 @@ jobs:
   generate-docs:
     name: Generate PowerShell Documentation
     runs-on: ubuntu-26.04
+    environment: ${{ github.event_name != 'pull_request' && 'release' || '' }}
     permissions:
       contents: write
 

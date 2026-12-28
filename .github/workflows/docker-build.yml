@@ -153,14 +153,6 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Log in to Docker Hub
-        if: ${{ github.event_name != 'pull_request' && !inputs.dry_run && inputs.version != '' }}
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Extract metadata
         id: meta
         if: ${{ github.event_name != 'pull_request' }}
@@ -415,6 +407,7 @@ jobs:
   push:
     name: Push Docker Image
     runs-on: ubuntu-26.04
+    environment: release
     needs: [build-and-test-image, build-and-test]
     if: ${{ success() && github.event_name != 'pull_request' && !inputs.dry_run && inputs.version != '' }}
 

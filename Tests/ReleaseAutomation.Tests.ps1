@@ -402,6 +402,22 @@
             $script:publishWorkflow | Should -Match -RegularExpression '\[version\]\$currentVersion\s*-gt\s*\[version\]\$env:NEXT_VERSION'
             $script:publishWorkflow | Should -Match -RegularExpression 'git tag --list "v\$env:NEXT_VERSION"'
         }
+
+        It -Name 'Scopes release jobs to the main-only release environment and removes unused Docker Hub login from build-and-test-image' -Test {
+            $prepareWorkflow = $script:prepareWorkflow
+            $releaseWorkflow = $script:releaseWorkflow
+            $publishWorkflow = $script:publishWorkflow
+            $dockerWorkflow = Get-Content -LiteralPath (Join-Path -Path $script:repoRoot -ChildPath '.github/workflows/docker-build.yml') -Raw
+            $docsWorkflow = Get-Content -LiteralPath (Join-Path -Path $script:repoRoot -ChildPath '.github/workflows/powershell-docs.yml') -Raw
+
+            $releaseWorkflow | Should -Match -RegularExpression "(?s)  gatekeeper:\r?\n.*?runs-on:\s*ubuntu-26\.04\r?\n\s+environment:\s*release\r?\n"
+            $prepareWorkflow | Should -Match -RegularExpression "(?s)  prepare-release:\r?\n.*?runs-on:\s*ubuntu-26\.04\r?\n\s+environment:\s*release\r?\n"
+            $publishWorkflow | Should -Match -RegularExpression "(?s)  publish:\r?\n.*?runs-on:\s*ubuntu-26\.04\r?\n\s+environment:\s*release\r?\n"
+            $dockerWorkflow | Should -Match -RegularExpression "(?s)  push:\r?\n.*?runs-on:\s*ubuntu-26\.04\r?\n\s+environment:\s*release\r?\n"
+            $buildSection = (($dockerWorkflow -split '(?m)^  build-and-test-image:\r?\n')[1] -split '(?m)^  build-and-test:\r?\n')[0]
+            $buildSection | Should -Not -Match -RegularExpression 'docker/login-action'
+            $docsWorkflow | Should -Match -RegularExpression "(?s)  generate-docs:\r?\n.*?runs-on:\s*ubuntu-26\.04\r?\n\s+environment:\s*\$\{\{\s*github\.event_name\s*!=\s*'pull_request'\s*&&\s*'release'\s*\|\|\s*''\s*\}\}\r?\n"
+        }
     }
 
     Context -Name 'Local Bare-Repo Release and Docs Scenario Matrix' -Fixture {
