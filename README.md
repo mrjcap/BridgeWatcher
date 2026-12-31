@@ -4,6 +4,7 @@
 [![Κάλυψη Κώδικα](https://img.shields.io/codecov/c/github/mrjcap/BridgeWatcher?logo=codecov)](https://codecov.io/gh/mrjcap/BridgeWatcher)
 [![Codacy Badge](https://app.codacy.com/project/badge/Grade/38461665d3a642cf9574522e1713afa7)](https://app.codacy.com/gh/mrjcap/BridgeWatcher/dashboard?utm_source=gh&utm_medium=referral&utm_content=&utm_campaign=Badge_grade)
 [![Έκδοση PowerShell Gallery](https://img.shields.io/powershellgallery/v/BridgeWatcher?color=blue)](https://www.powershellgallery.com/packages/BridgeWatcher)
+[![Αριθμός Λήψεων](https://img.shields.io/badge/dynamic/xml?url=https%3A%2F%2Fwww.powershellgallery.com%2Fapi%2Fv2%2FFindPackagesById()%3Fid%3D%27BridgeWatcher%27&query=sum(%2F%2F*%5Blocal-name()%3D%27VersionDownloadCount%27%5D)&label=downloads&color=046eab)](https://www.powershellgallery.com/packages/BridgeWatcher)
 [![Docker Pulls](https://img.shields.io/docker/pulls/mrjcap/bridgewatcher.svg)](https://hub.docker.com/r/mrjcap/bridgewatcher/)
 [![Άδεια: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
