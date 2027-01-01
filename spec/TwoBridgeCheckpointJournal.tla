@@ -306,4 +306,10 @@ PrimaryNeverExceedsDelivered ==
 EventuallyConverges ==
     (primaryPos = "Closed" /\ primaryIst = "Closed") ~>
         (primaryPos = "Open" /\ primaryIst = "Open")
+
+NotPosDeliveredIstPendingWitness ==
+    ~(deliveredPos = 1 /\ deliveredIst = 0)
+
+NotBothBridgesOpenDeliveredWitness ==
+    ~(primaryPos = "Open" /\ primaryIst = "Open" /\ deliveredPos = 1 /\ deliveredIst = 1)
 =============================================================================

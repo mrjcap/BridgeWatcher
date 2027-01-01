@@ -40,6 +40,10 @@ REFINEMENT MAPPING
   External boundary assumptions:
     - Real Linux ext4/XFS power-loss directory fsync semantics cannot be executed inside TLC or Windows;
       reported explicitly as a verification boundary.
+    - CrossProcessLockingAndLogs.cfg uses weak fairness (WF_vars) for SystemLockProgress and HolderAlwaysReleases.
+      CrossProcessLockingFairness.cfg intentionally uses strong fairness (SF_vars) under SpecWithJitterFairness
+      to model Wait-BridgePathLock's randomized retry jitter (Start-Sleep -Milliseconds (Get-Random -Minimum 10 -Maximum 40))
+      when checking per-worker NoWorkerStarvation.
 *)
 EXTENDS Integers
 
@@ -344,4 +348,10 @@ HolderAlwaysReleases ==
 
 NoWorkerStarvation ==
     \A w \in Workers : (pc[w] = "Acquiring") ~> (pc[w] = "CS" \/ (parentDirState = "Blocked" /\ pc[w] = "Idle"))
+
+NotW1DoneW2AcquiringWitness ==
+    ~(pc["w1"] = "Done" /\ pc["w2"] = "Acquiring")
+
+NotW2DoneW1AcquiringWitness ==
+    ~(pc["w2"] = "Done" /\ pc["w1"] = "Acquiring")
 =============================================================================

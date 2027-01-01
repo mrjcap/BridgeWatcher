@@ -375,4 +375,10 @@ NoUnboundedPermanentOcrRetry ==
 
 NoStuckClosed ==
     (bridgeStatus \in {"ClosedSchedule", "ClosedMaint", "ClosedPerm"}) ~> (bridgeStatus = "Open")
+
+NotScheduledExpiredReachedWitness ==
+    ~(bridgeStatus = "ClosedSchedule" /\ scheduleBound = "Expired")
+
+NotPermanentOcrStoppedWitness ==
+    ~(ocrOutcome = "PermFailed" /\ ocrCallsForHash = 1)
 =============================================================================

@@ -333,4 +333,10 @@ NoPlaintextElasticsearchStart ==
 
 SidecarAlwaysDecides ==
     (fbState = "Stopped") ~> (fbState \in {"Started", "Rejected"})
+
+NotFilebeatRejectedWitness ==
+    ~(fbState = "Rejected")
+
+NotDaemonHaltedWitness ==
+    ~(daemonState = "Halted")
 =============================================================================

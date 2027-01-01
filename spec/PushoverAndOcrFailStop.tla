@@ -387,4 +387,10 @@ FatalNeverRetries ==
 
 RequestEventuallyTerminates ==
     (outcome = "Pending") ~> (outcome # "Pending")
+
+NotVisionTransientPendingWitness ==
+    ~(channel = "Vision" /\ httpStatus = "200" /\ visionBody = "GrpcTransient" /\ outcome = "Pending")
+
+NotPushoverFailStopWitness ==
+    ~(channel = "Pushover" /\ outcome = "FailStop")
 =============================================================================

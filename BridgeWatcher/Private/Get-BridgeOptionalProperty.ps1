@@ -25,9 +25,8 @@ function Get-BridgeOptionalProperty {
     }
 
     if ($InputObject -is [System.Collections.IDictionary]) {
-        $dict = [System.Collections.IDictionary]$InputObject
-        if ($dict.Contains($PropertyName)) {
-            return $dict[$PropertyName]
+        if (([System.Collections.IDictionary]$InputObject).Contains($PropertyName)) {
+            return $InputObject[$PropertyName]
         }
         return $null
     }

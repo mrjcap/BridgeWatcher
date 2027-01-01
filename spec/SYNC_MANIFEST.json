@@ -20,7 +20,7 @@
     "BridgeWatcher/Public/Get-BridgePreviousStatus.ps1": "9e3f0d470c5004b2b8eb8e1881848557b5219b4c1c10115861a7fb2489091d4b",
     "BridgeWatcher/Public/Get-BridgeStatus.ps1": "096384b890e30140adfcafeddce36a3f47d885042a06aefc36813dae2f4bde61",
     "BridgeWatcher/Public/Get-BridgeStatusMonitor.ps1": "374a4e78a841cf5ac18bd7291dc816d75598dbfdb5ea439a65d74d3bf5c80e8b",
-    "BridgeWatcher/Public/Invoke-BridgeStatusComparison.ps1": "a227fd1f2a9caaaa6714c6d564aff776854a7bec3563a2598ade6218175ca79b",
+    "BridgeWatcher/Public/Invoke-BridgeStatusComparison.ps1": "bc70410dee907f0be8d27d8504b62af18b8e4725ffa6b69b7ac637b7f99d8aee",
     "BridgeWatcher/Public/Send-BridgePushover.ps1": "bba3e3cb758888af3b98abb5e3ad0258b0795cbaff0e5aeffe1ae096f7b9de81",
     "BridgeWatcher/Public/Update-BridgeStatus.ps1": "7f6a6f9924046a72c45a33b6a3929b42c901c636733526be4838bfbd05c564bc",
     "Docker/check-endpoint.sh": "ce402c015fe47cbd27212bc158502df63e158ba0cc726df7b32efdfee86bea88",

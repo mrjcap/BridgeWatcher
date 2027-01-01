@@ -283,4 +283,10 @@ NoLeakedLogBatchDepth ==
 
 PollEventuallyReturnsIdle ==
     (pollPhase # "Idle") ~> (pollPhase = "Idle")
+
+NotJournalSavedUnderLockFaultWitness ==
+    ~(journalSaved = TRUE /\ snapLocked = TRUE)
+
+NotMonitorHaltedOnPermOcrWitness ==
+    ~(ocrOutcome = "PermFailed" /\ monitorState = "Halted")
 =============================================================================

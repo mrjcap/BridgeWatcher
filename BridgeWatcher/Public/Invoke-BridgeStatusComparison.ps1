@@ -120,8 +120,7 @@ function Test-BridgeRecordHasProperty {
         [string]$PropertyName
     )
     if ($InputObject -is [System.Collections.IDictionary]) {
-        $dict = [System.Collections.IDictionary]$InputObject
-        return $dict.Contains($PropertyName)
+        return ([System.Collections.IDictionary]$InputObject).Contains($PropertyName)
     }
     return ($null -ne $InputObject.PSObject.Properties[$PropertyName])
 }

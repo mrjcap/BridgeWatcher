@@ -1331,6 +1331,16 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
         @($diffMorePrev | Where-Object -FilterScript { $_.SideIndicator -eq '<=' -and $_.GefyraName -eq 'Ισθμία' }).Count | Should -Be -ExpectedValue 1
         @($diffMorePrev | Where-Object -FilterScript { $_.SideIndicator -eq '<=' -and $_.GefyraName -eq 'Ποσειδωνία' }).Count | Should -Be -ExpectedValue 1
     }
+
+    It -Name 'Handles generic Dictionary instances in Test-BridgeRecordHasProperty and Get-BridgeOptionalProperty' -Test {
+        $dict = [System.Collections.Generic.Dictionary[string, object]]::new()
+        $dict['GefyraName'] = 'Ισθμία'
+
+        (Test-BridgeRecordHasProperty -InputObject $dict -PropertyName 'GefyraName') | Should -BeTrue
+        (Test-BridgeRecordHasProperty -InputObject $dict -PropertyName 'MissingProp') | Should -BeFalse
+        (Get-BridgeOptionalProperty -InputObject $dict -PropertyName 'GefyraName') | Should -BeExactly -ExpectedValue 'Ισθμία'
+        (Get-BridgeOptionalProperty -InputObject $dict -PropertyName 'MissingProp') | Should -BeNullOrEmpty
+    }
 }
 }
 
