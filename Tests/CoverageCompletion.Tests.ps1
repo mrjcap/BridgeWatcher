@@ -418,4 +418,25 @@ Describe -Name 'Phase 2A helper and edge-branch coverage verification' -Fixture 
         }
         $caughtHost.FullyQualifiedErrorId | Should -Match -RegularExpression '^INVALID_IMAGE_HOST'
     }
+
+    It -Name 'Covers canonical symlink parent path resolution for pending journals and lock paths' -Test {
+        $rootPath = if ($IsWindows) { 'C:\' } else { '/' }
+        (& $script:Mod { param($p) Resolve-BridgeCanonicalParentPath -Path $p } $rootPath) | Should -BeExactly -ExpectedValue $rootPath
+
+        $realDir = Join-Path -Path $TestDrive -ChildPath 'real-parent-dir'
+        $linkDir = Join-Path -Path $TestDrive -ChildPath 'link-parent-dir'
+        $null = New-Item -ItemType Directory -Path $realDir -Force
+        $linkType = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
+        $null = New-Item -ItemType $linkType -Path $linkDir -Target $realDir -Force
+
+        $realLeaf = Join-Path -Path $realDir -ChildPath 'status.json'
+        $linkLeaf = Join-Path -Path $linkDir -ChildPath 'status.json'
+        $canonReal = & $script:Mod { param($p) Resolve-BridgeCanonicalParentPath -Path $p } $realLeaf
+        $canonLink = & $script:Mod { param($p) Resolve-BridgeCanonicalParentPath -Path $p } $linkLeaf
+        $canonLink | Should -BeExactly -ExpectedValue $canonReal
+
+        $lockReal = & $script:Mod { param($p) Resolve-BridgeLockFilePath -Prefix 'Sym' -FullKey $p -LockCacheKey "Sym`0$p" } $realLeaf
+        $lockLink = & $script:Mod { param($p) Resolve-BridgeLockFilePath -Prefix 'Sym' -FullKey $p -LockCacheKey "Sym`0$p" } $linkLeaf
+        $lockLink | Should -BeExactly -ExpectedValue $lockReal
+    }
 }

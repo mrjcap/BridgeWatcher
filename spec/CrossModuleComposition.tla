@@ -45,7 +45,9 @@ EXTENDS Integers
 CONSTANTS
     EdgeSafeStampOnLockFail,
     EdgeStopPermanentOcrMonitorLoop,
-    EdgeSafeBatchExitOnLockDispose
+    EdgeSafeBatchExitOnLockDispose,
+    MaxOcrCap,
+    MaxAlertCap
 
 VARIABLES
     pollPhase,
@@ -91,6 +93,7 @@ LOCAL Bsl == INSTANCE BridgeStatusLifecycle WITH
 
 LOCAL Jnl == INSTANCE TwoBridgeCheckpointJournal WITH
     MaxCacheCap <- 2,
+    MaxStamp <- 2,
     GuardSafeStampRead <- EdgeSafeStampOnLockFail,
     GuardStrictStampScalar <- TRUE,
     GuardAtomicJournalReplace <- TRUE,
@@ -113,8 +116,8 @@ TypeOK ==
     /\ bridgeStatus \in Statuses
     /\ imageHash \in Hashes
     /\ ocrOutcome \in OcrStates
-    /\ ocrCalls \in 0..2
-    /\ deliveredAlerts \in 0..2
+    /\ ocrCalls \in 0..MaxOcrCap
+    /\ deliveredAlerts \in 0..MaxAlertCap
     /\ journalSaved \in BOOLEAN
     /\ snapLocked \in BOOLEAN
     /\ lockHeld \in BOOLEAN
@@ -157,7 +160,7 @@ DeliverClosureAlert ==
     /\ pollPhase = "InPoll"
     /\ bridgeStatus = "Open"
     /\ ~journalSaved
-    /\ deliveredAlerts < 2
+    /\ deliveredAlerts < MaxAlertCap
     /\ deliveredAlerts' = deliveredAlerts + 1
     /\ pollPhase' = "AfterAlert"
     /\ UNCHANGED <<bridgeStatus, imageHash, ocrOutcome, ocrCalls, journalSaved,
@@ -180,7 +183,7 @@ PersistAfterAlert ==
 TriggerPermanentOcrFailure ==
     /\ pollPhase = "InPoll"
     /\ (bridgeStatus = "Open" \/ (bridgeStatus = "ClosedSchedule" /\ imageHash = "None"))
-    /\ ocrCalls < 2
+    /\ ocrCalls < MaxOcrCap
     /\ ocrCalls' = ocrCalls + 1
     /\ ocrOutcome' = "PermFailed"
     /\ bridgeStatus' = "ClosedSchedule"

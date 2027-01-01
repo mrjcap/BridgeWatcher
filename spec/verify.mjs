@@ -15,6 +15,8 @@ const ALLOWED_FLAGS = new Set([
   '--all',
   '--tlc',
   '--mutants',
+  '--lint',
+  '--trace-validate',
   '--verify-code',
   '--replay-bug',
   '--prove-claims',
@@ -24,12 +26,18 @@ const ALLOWED_FLAGS = new Set([
 
 const SPECS = [
   { name: 'BridgeStatusLifecycle', tla: 'BridgeStatusLifecycle.tla', cfg: 'BridgeStatusLifecycle.cfg' },
+  { name: 'BridgeStatusLifecycleEscalated', tla: 'BridgeStatusLifecycle.tla', cfg: 'BridgeStatusLifecycleEscalated.cfg' },
   { name: 'TwoBridgeCheckpointJournal', tla: 'TwoBridgeCheckpointJournal.tla', cfg: 'TwoBridgeCheckpointJournal.cfg' },
+  { name: 'TwoBridgeCheckpointJournalEscalated', tla: 'TwoBridgeCheckpointJournal.tla', cfg: 'TwoBridgeCheckpointJournalEscalated.cfg' },
   { name: 'PushoverAndOcrFailStop', tla: 'PushoverAndOcrFailStop.tla', cfg: 'PushoverAndOcrFailStop.cfg' },
+  { name: 'PushoverAndOcrFailStopEscalated', tla: 'PushoverAndOcrFailStop.tla', cfg: 'PushoverAndOcrFailStopEscalated.cfg' },
   { name: 'CrossProcessLockingAndLogs', tla: 'CrossProcessLockingAndLogs.tla', cfg: 'CrossProcessLockingAndLogs.cfg' },
   { name: 'CrossProcessLockingFairness', tla: 'CrossProcessLockingAndLogs.tla', cfg: 'CrossProcessLockingFairness.cfg' },
+  { name: 'CrossProcessLockingEscalated', tla: 'CrossProcessLockingAndLogs.tla', cfg: 'CrossProcessLockingEscalated.cfg' },
   { name: 'DaemonAndConfigSafety', tla: 'DaemonAndConfigSafety.tla', cfg: 'DaemonAndConfigSafety.cfg' },
-  { name: 'CrossModuleComposition', tla: 'CrossModuleComposition.tla', cfg: 'CrossModuleComposition.cfg' }
+  { name: 'DaemonAndConfigSafetyEscalated', tla: 'DaemonAndConfigSafety.tla', cfg: 'DaemonAndConfigSafetyEscalated.cfg' },
+  { name: 'CrossModuleComposition', tla: 'CrossModuleComposition.tla', cfg: 'CrossModuleComposition.cfg' },
+  { name: 'CrossModuleCompositionEscalated', tla: 'CrossModuleComposition.tla', cfg: 'CrossModuleCompositionEscalated.cfg' }
 ];
 
 const MUTANTS = [
@@ -57,6 +65,7 @@ const MUTANTS = [
   { spec: 'CrossProcessLockingAndLogs', tla: 'CrossProcessLockingAndLogs.tla', cfg: 'CrossProcessLockingAndLogs.cfg', flags: ['GuardAtomicColdStartMove'] },
   { spec: 'CrossProcessLockingAndLogs', tla: 'CrossProcessLockingAndLogs.tla', cfg: 'CrossProcessLockingAndLogs.cfg', flags: ['GuardSafeBackupDelete'] },
   { spec: 'CrossProcessLockingAndLogs', tla: 'CrossProcessLockingAndLogs.tla', cfg: 'CrossProcessLockingAndLogs.cfg', flags: ['GuardSafeBatchExitAndDrain'] },
+  { spec: 'CrossProcessLockingAndLogs', tla: 'CrossProcessLockingAndLogs.tla', cfg: 'CrossProcessLockingAndLogs.cfg', flags: ['GuardPowerLossFsync'] },
 
   { spec: 'DaemonAndConfigSafety', tla: 'DaemonAndConfigSafety.tla', cfg: 'DaemonAndConfigSafety.cfg', flags: ['GuardParseScalarAndIndentedHosts'] },
   { spec: 'DaemonAndConfigSafety', tla: 'DaemonAndConfigSafety.tla', cfg: 'DaemonAndConfigSafety.cfg', flags: ['GuardValidateNestedKeysAndSsrfHost'] },
@@ -515,6 +524,17 @@ function runVerifyCode() {
         !/Start-BridgeLoopbackHttpServer/.test(src) &&
         !/CommandName\s+Test-BridgeHttpsUrl/.test(src) &&
         !/CommandName\s+Resolve-BridgeTrustedImageUrl/.test(src)
+    },
+    {
+      id: 'G12-PosixParentDirFsync',
+      spec: 'CrossProcessLockingAndLogs',
+      file: 'BridgeWatcher/Private/Export-BridgeStatusJson.ps1',
+      desc: 'Call POSIX parent-directory fsync (libc on Linux, libSystem.dylib on macOS) after atomic rename in both Export-BridgeStatusJson and Update-BridgeStatus',
+      test: (src) =>
+        /function Sync-BridgeParentDirectory/.test(src) &&
+        /Sync-BridgeParentDirectory -Path \$destination/.test(src) &&
+        /libSystem\.dylib/.test(src) &&
+        /Sync-BridgeParentDirectory -Path \$DestinationPath/.test(readRepoFile('BridgeWatcher/Public/Update-BridgeStatus.ps1'))
     }
   ];
 
@@ -1479,6 +1499,8 @@ const doWriteManifest = args.has('--write-manifest');
 const runAll = !doWriteManifest && (args.size === 0 || args.has('--all'));
 const doTlc = runAll || args.has('--tlc');
 const doMutants = runAll || args.has('--mutants');
+const doLint = runAll || args.has('--lint');
+const doTraceValidate = runAll || args.has('--trace-validate');
 const doCode = runAll || args.has('--verify-code');
 const doReplay = runAll || args.has('--replay-bug');
 const doProve = args.has('--prove-claims');
@@ -1489,6 +1511,10 @@ if (doWriteManifest) {
   console.log('=== Writing SYNC_MANIFEST.json (--write-manifest) ===');
   ok = writeSyncManifest() && ok;
 }
+if (doLint) {
+  console.log('=== TLA+ Structural Linter (--lint) ===');
+  ok = runExecToStdout(process.execPath, [join(SPEC_DIR, 'lint-tla.mjs')]) && ok;
+}
 if (doTlc) {
   console.log('=== Formal TLA+ Model Checking (TLC v1.7.4) ===');
   ok = runTlc() && ok;
@@ -1496,6 +1522,10 @@ if (doTlc) {
 if (doMutants) {
   console.log('=== Parameterized Current-Code Mutant Verification (--mutants) ===');
   ok = runMutants() && ok;
+}
+if (doTraceValidate) {
+  console.log('=== Production Trace-Level Refinement Validation (--trace-validate) ===');
+  ok = runExecToStdout(process.execPath, [join(SPEC_DIR, 'trace-validate.mjs')]) && ok;
 }
 if (doCode) {
   console.log('=== Real-Code Conformance Guards (--verify-code) ===');

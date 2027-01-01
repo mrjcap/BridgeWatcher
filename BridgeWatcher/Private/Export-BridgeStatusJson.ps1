@@ -209,6 +209,161 @@ function Complete-BridgeAtomicWriteCleanup {
 
 <#
 .SYNOPSIS
+Returns the native POSIX library name, O_DIRECTORY flag, and P/Invoke type name for directory fsync.
+
+.DESCRIPTION
+Selects libSystem.dylib with Darwin O_DIRECTORY (0x100000) on macOS, and libc with architecture-specific Linux O_DIRECTORY (0x4000 on ARM/ARM64, 0x10000 on x86/x64) on Linux.
+
+.PARAMETER IsMacOSPlatform
+Indicates whether the target platform is macOS.
+
+.PARAMETER Architecture
+Processor architecture used to choose the Linux O_DIRECTORY flag value.
+
+.OUTPUTS
+[hashtable]
+#>
+function Get-BridgePosixDirectorySyncSpec {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param (
+        [Parameter()][bool]$IsMacOSPlatform = [bool]$IsMacOS,
+        [Parameter()][System.Runtime.InteropServices.Architecture]$Architecture = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture
+    )
+    if ($IsMacOSPlatform) {
+        return @{
+            LibraryName = 'libSystem.dylib'
+            OpenFlags   = 0x100000
+            TypeName    = 'BridgeWatcherNative.PosixDirSyncDarwin'
+        }
+    }
+    $linuxFlags = if ($Architecture -in @([System.Runtime.InteropServices.Architecture]::Arm, [System.Runtime.InteropServices.Architecture]::Arm64)) {
+        0x4000
+    } else {
+        0x10000
+    }
+    return @{
+        LibraryName = 'libc'
+        OpenFlags   = $linuxFlags
+        TypeName    = 'BridgeWatcherNative.PosixDirSyncLinux'
+    }
+}
+
+<#
+.SYNOPSIS
+Loads or retrieves the cached P/Invoke type providing POSIX open, fsync, and close calls.
+
+.DESCRIPTION
+Compiles a minimal DllImport member definition using Add-Type -MemberDefinition when the named type is not yet loaded in the current AppDomain.
+
+.PARAMETER LibraryName
+Native shared library name (libc on Linux, libSystem.dylib on macOS).
+
+.PARAMETER TypeName
+Fully qualified namespace.type name for the generated P/Invoke host type.
+
+.OUTPUTS
+[type]
+#>
+function Get-BridgePosixDirSyncType {
+    [CmdletBinding()]
+    [OutputType([type])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$LibraryName,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$TypeName
+    )
+    $existing = $TypeName -as [type]
+    if ($null -ne $existing) {
+        return [type]$existing
+    }
+    $dotIdx = $TypeName.LastIndexOf('.')
+    $ns = $TypeName.Substring(0, $dotIdx)
+    $name = $TypeName.Substring($dotIdx + 1)
+    $memberDef = @"
+[System.Runtime.InteropServices.DllImport("$LibraryName", EntryPoint = "open", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Ansi)]
+public static extern int OpenDir(string pathname, int flags);
+[System.Runtime.InteropServices.DllImport("$LibraryName", EntryPoint = "fsync", SetLastError = true)]
+public static extern int FsyncDir(int fd);
+[System.Runtime.InteropServices.DllImport("$LibraryName", EntryPoint = "close", SetLastError = true)]
+public static extern int CloseDir(int fd);
+"@
+    return [type](Add-Type -MemberDefinition $memberDef -Name $name -Namespace $ns -PassThru -ErrorAction Stop)
+}
+
+<#
+.SYNOPSIS
+Opens a POSIX directory descriptor, calls fsync on it, and closes the descriptor.
+
+.DESCRIPTION
+Invokes OpenDir, FsyncDir, and CloseDir on SyncType and throws IOException carrying the native errno value if opening or syncing fails.
+
+.PARAMETER SyncType
+Type exposing static OpenDir, FsyncDir, and CloseDir methods.
+
+.PARAMETER DirectoryPath
+Full filesystem path of the directory to synchronize.
+
+.PARAMETER OpenFlags
+Platform-specific open(2) flags including O_RDONLY and O_DIRECTORY.
+#>
+function Invoke-BridgePosixDirectorySync {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNull()][type]$SyncType,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$DirectoryPath,
+        [Parameter(Mandatory)][int]$OpenFlags
+    )
+    $fd = $SyncType::OpenDir($DirectoryPath, $OpenFlags)
+    if ($fd -lt 0) {
+        $openErrno = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        throw [System.IO.IOException]::new("Failed to open directory '$DirectoryPath' for fsync (errno=$openErrno).")
+    }
+    try {
+        $syncRc = $SyncType::FsyncDir($fd)
+        if ($syncRc -ne 0) {
+            $syncErrno = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            throw [System.IO.IOException]::new("Failed to fsync directory '$DirectoryPath' (errno=$syncErrno).")
+        }
+    } finally {
+        $null = $SyncType::CloseDir($fd)
+    }
+}
+
+<#
+.SYNOPSIS
+Flushes the parent directory entry of a renamed file on POSIX platforms.
+
+.DESCRIPTION
+Returns immediately on Windows (where FlushFileBuffers covers file durability) and on Linux/macOS opens and fsyncs the parent directory so atomic rename metadata survives power loss.
+
+.PARAMETER Path
+Full path of the target file whose parent directory must be synchronized.
+
+.PARAMETER IsWindowsPlatform
+Optional override indicating whether the current platform is Windows.
+#>
+function Sync-BridgeParentDirectory {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Path,
+        [Parameter()][bool]$IsWindowsPlatform = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+    )
+    if ($IsWindowsPlatform) {
+        return
+    }
+    $parentDir = [System.IO.Path]::GetDirectoryName($Path)
+    if ([string]::IsNullOrEmpty($parentDir)) {
+        return
+    }
+    $spec = Get-BridgePosixDirectorySyncSpec
+    $syncType = Get-BridgePosixDirSyncType -LibraryName $spec.LibraryName -TypeName $spec.TypeName
+    Invoke-BridgePosixDirectorySync -SyncType $syncType -DirectoryPath $parentDir -OpenFlags $spec.OpenFlags
+}
+
+<#
+.SYNOPSIS
 Εγγράφει περιεχόμενο JSON ατομικά μέσω προσωρινού αρχείου.
 
 .DESCRIPTION
@@ -242,6 +397,7 @@ function Write-BridgeAtomicJson {
             [System.IO.File]::Move($tmpPath, $destination, $true)
             $replaced = $true
         }
+        Sync-BridgeParentDirectory -Path $destination
     } finally {
         Complete-BridgeAtomicWriteCleanup -TmpPath $tmpPath -BackupPath $backupPath -Destination $destination -Replaced $replaced
     }

@@ -299,6 +299,10 @@ function Resolve-BridgeLockFilePath {
     if (-not [System.IO.Directory]::Exists($parentDir)) {
         $null = [System.IO.Directory]::CreateDirectory($parentDir)
     }
+    $resolvedTarget = [System.IO.DirectoryInfo]::new($parentDir).ResolveLinkTarget($true)
+    if ($null -ne $resolvedTarget) {
+        $parentDir = $resolvedTarget.FullName
+    }
     $hashHex = Get-BridgeLockHashHex -InputKey $leafName
     $lockPath = [System.IO.Path]::Combine($parentDir, ".${Prefix}_$hashHex.lock")
     if ($script:BridgeLockPathByKey.Count -ge 64) {

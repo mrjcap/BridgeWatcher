@@ -39,6 +39,7 @@ EXTENDS Integers
 
 CONSTANTS
     MaxCacheCap,
+    MaxStamp,
     GuardSafeStampRead,
     GuardStrictStampScalar,
     GuardAtomicJournalReplace,
@@ -60,12 +61,12 @@ vars == <<primaryPos, primaryIst, primaryStamp, journalDirA, memCache,
 
 BridgeVals == {"Closed", "Open"}
 Dirs == {"DirA", "DirB"}
-Stamps == 0..2
-JournalStamps == {"0", "1", "2", "ArrayEmpty"}
+Stamps == 0..MaxStamp
+JournalStamps == {"0", "1", "2", "3", "ArrayEmpty"}
 JournalStates == [present : BOOLEAN, valid : BOOLEAN, stamp : JournalStamps,
                   pos : BridgeVals, ist : BridgeVals, jStamp : 0..2]
 
-ToJStamp(s) == IF s = 0 THEN "0" ELSE IF s = 1 THEN "1" ELSE "2"
+ToJStamp(s) == IF s = 0 THEN "0" ELSE IF s = 1 THEN "1" ELSE IF s = 2 THEN "2" ELSE "3"
 
 StampMatches(jStampStr, curStamp) ==
     \/ jStampStr = ToJStamp(curStamp)
@@ -125,7 +126,7 @@ ToggleSnapReadable ==
 DeliverPosAndPersist ==
     /\ EffectivePosFor("DirA") = "Closed"
     /\ deliveredPos < 2
-    /\ primaryStamp < 2
+    /\ primaryStamp < MaxStamp
     /\ deliveredPos' = deliveredPos + 1
     /\ primaryPos' = "Open"
     /\ primaryStamp' = primaryStamp + 1
@@ -162,7 +163,7 @@ UpdateJournalNonAtomicCrash ==
 DeliverIstAndPersist ==
     /\ EffectiveIstFor("DirA") = "Closed"
     /\ deliveredIst < 2
-    /\ primaryStamp < 2
+    /\ primaryStamp < MaxStamp
     /\ deliveredIst' = deliveredIst + 1
     /\ primaryPos' = EffectivePosFor("DirA")
     /\ primaryIst' = "Open"
@@ -181,7 +182,7 @@ QuietPollMissingIsthmia ==
 FlushPendingToPrimary ==
     /\ (EffectivePosFor("DirA") = "Open" /\ primaryPos = "Closed")
        \/ (EffectiveIstFor("DirA") = "Open" /\ primaryIst = "Closed")
-    /\ primaryStamp < 2
+    /\ primaryStamp < MaxStamp
     /\ primaryPos' = EffectivePosFor("DirA")
     /\ primaryIst' = EffectiveIstFor("DirA")
     /\ primaryStamp' = primaryStamp + 1
@@ -223,7 +224,7 @@ ExternalPrimaryAdvance ==
     /\ journalDirA.present
     /\ StampMatches(journalDirA.stamp, primaryStamp)
     /\ primaryPos = "Closed"
-    /\ primaryStamp < 2
+    /\ primaryStamp < MaxStamp
     /\ primaryPos' = "Open"
     /\ primaryStamp' = primaryStamp + 1
     /\ UNCHANGED <<primaryIst, journalDirA, memCache,

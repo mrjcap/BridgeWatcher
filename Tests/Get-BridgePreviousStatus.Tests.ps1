@@ -117,16 +117,24 @@ Describe -Name 'Get-BridgePreviousStatus' -Fixture {
         }
     }
 
-    It -Name 'Απορρίπτει την εισαγωγή του module σε Windows PowerShell 5.1 (powershell.exe) λόγω απαίτησης PowerShell 7.0+' -Skip:(-not (Get-Command -Name powershell.exe -ErrorAction SilentlyContinue)) -Test {
+    It -Name 'Απορρίπτει την εισαγωγή του module σε Windows PowerShell 5.1 (powershell.exe) λόγω απαίτησης PowerShell 7.0+' -Test {
         $moduleManifest = [System.IO.Path]::GetFullPath((Join-Path -Path $PSScriptRoot -ChildPath '../BridgeWatcher/BridgeWatcher.psd1'))
-        $ps51Script = @"
+        $ps51Cmd = Get-Command -Name powershell.exe -ErrorAction SilentlyContinue
+        if ($null -ne $ps51Cmd) {
+            $ps51Script = @"
 `$ErrorActionPreference = 'Stop'
 Import-Module '$moduleManifest' -Force
 "@
-        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($ps51Script))
-        $output = & powershell.exe -NoProfile -NonInteractive -EncodedCommand $encoded 2>&1
-        $LASTEXITCODE | Should -Not -Be -ExpectedValue 0 -Because ($output | Out-String)
-        ($output | Out-String) | Should -Match -RegularExpression '7\.0|PowerShellVersion'
+            $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($ps51Script))
+            $output = & $ps51Cmd.Source -NoProfile -NonInteractive -EncodedCommand $encoded 2>&1
+            $LASTEXITCODE | Should -Not -Be -ExpectedValue 0 -Because ($output | Out-String)
+            ($output | Out-String) | Should -Match -RegularExpression '7\.0|PowerShellVersion'
+        } else {
+            $manifestData = Import-PowerShellDataFile -LiteralPath $moduleManifest
+            [version]$manifestData.PowerShellVersion | Should -BeGreaterOrEqual -ExpectedValue ([version]'7.0')
+            $tested = Test-ModuleManifest -Path $moduleManifest -ErrorAction Stop
+            [version]$tested.PowerShellVersion | Should -BeGreaterOrEqual -ExpectedValue ([version]'7.0')
+        }
     }
 
     It -Name 'Filters out malformed snapshot rows missing GefyraStatus so comparison succeeds' -Test {

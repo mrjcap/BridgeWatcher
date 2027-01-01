@@ -3,7 +3,9 @@
     $false = [System.StringComparer]::Ordinal
 }
 $script:IsWindowsPlatform = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
-$script:PendingCheckpointBySnapshot = [System.Collections.Generic.Dictionary[string, hashtable]]::new($snapshotPathComparers[$script:IsWindowsPlatform])
+$script:IsMacOSPlatform = [bool]$IsMacOS
+$script:IsCaseInsensitivePlatform = $script:IsWindowsPlatform -or $script:IsMacOSPlatform
+$script:PendingCheckpointBySnapshot = [System.Collections.Generic.Dictionary[string, hashtable]]::new($snapshotPathComparers[$script:IsCaseInsensitivePlatform])
 $script:PendingPathHashByKey = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
 $script:PendingJournalPathByKey = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
 $script:PendingClearedByLastExport = $null
@@ -422,10 +424,45 @@ function Test-BridgePendingCheckpointEnvelope {
 
 <#
 .SYNOPSIS
+Canonicalizes a path by resolving symlinks in its parent directory while preserving the leaf entry name.
+
+.DESCRIPTION
+Maps directory symlink aliases such as /tmp -> /private/tmp on macOS to a single canonical parent directory so lock and pending-checkpoint keys stay consistent without masking leaf symlinks.
+
+.PARAMETER Path
+Filesystem path whose parent directory should be resolved.
+
+.OUTPUTS
+[string]
+#>
+function Resolve-BridgeCanonicalParentPath {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Path
+    )
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $parentDir = [System.IO.Path]::GetDirectoryName($fullPath)
+    $leaf = [System.IO.Path]::GetFileName($fullPath)
+    if ([string]::IsNullOrEmpty($parentDir) -or [string]::IsNullOrEmpty($leaf)) {
+        return $fullPath
+    }
+    $resolvedParent = $parentDir
+    if ([System.IO.Directory]::Exists($parentDir)) {
+        $target = [System.IO.DirectoryInfo]::new($parentDir).ResolveLinkTarget($true)
+        if ($null -ne $target) {
+            $resolvedParent = $target.FullName
+        }
+    }
+    return [System.IO.Path]::Combine($resolvedParent, $leaf)
+}
+
+<#
+.SYNOPSIS
 Computes the deterministic durable pending checkpoint file path for a snapshot path.
 
 .DESCRIPTION
-Hashes the canonical snapshot path with SHA-256 (case-insensitive on Windows, case-sensitive on Unix) to place its pending checkpoint journal under the configured per-user persistent directory.
+Hashes the canonical snapshot path with SHA-256 (case-insensitive on Windows and macOS APFS, case-sensitive on Linux) to place its pending checkpoint journal under the configured per-user persistent directory.
 
 .PARAMETER ResolvedSnapshot
 The canonical filesystem path of the snapshot file.
@@ -438,8 +475,8 @@ function Get-BridgePendingCheckpointPath {
         [string]$ResolvedSnapshot,
         [PSCustomObject]$Configuration = $null
     )
-    $key = [System.IO.Path]::GetFullPath($ResolvedSnapshot)
-    $normalizedKey = ($key, $key.ToLowerInvariant())[[int]$script:IsWindowsPlatform]
+    $key = Resolve-BridgeCanonicalParentPath -Path $ResolvedSnapshot
+    $normalizedKey = ($key, $key.ToLowerInvariant())[[int]$script:IsCaseInsensitivePlatform]
     $configuredDir = ''
     if ($null -ne $Configuration) {
         $defaultsProp = $Configuration.PSObject.Properties['Defaults']
@@ -510,6 +547,7 @@ function Invoke-BridgePendingFileMove {
     )
 
     [System.IO.File]::Move($SourcePath, $DestinationPath, $true)
+    Sync-BridgeParentDirectory -Path $DestinationPath
 }
 
 <#

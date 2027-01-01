@@ -520,6 +520,73 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
             $fnBody = (Get-Item -Path 'Function:Write-BridgeTempFile').ScriptBlock.Ast.Extent.Text
             $fnBody | Should -Match -RegularExpression '\.Flush\(\$true\)'
         }
+
+        It -Name 'Selects platform-specific POSIX directory fsync specs for macOS, Linux X64, and Linux Arm64' -Test {
+            $macSpec = Get-BridgePosixDirectorySyncSpec -IsMacOSPlatform $true -Architecture ([System.Runtime.InteropServices.Architecture]::Arm64)
+            $macSpec.LibraryName | Should -BeExactly -ExpectedValue 'libSystem.dylib'
+            $macSpec.OpenFlags | Should -Be -ExpectedValue 0x100000
+            $macSpec.TypeName | Should -BeExactly -ExpectedValue 'BridgeWatcherNative.PosixDirSyncDarwin'
+
+            $x64Spec = Get-BridgePosixDirectorySyncSpec -IsMacOSPlatform $false -Architecture ([System.Runtime.InteropServices.Architecture]::X64)
+            $x64Spec.LibraryName | Should -BeExactly -ExpectedValue 'libc'
+            $x64Spec.OpenFlags | Should -Be -ExpectedValue 0x10000
+            $x64Spec.TypeName | Should -BeExactly -ExpectedValue 'BridgeWatcherNative.PosixDirSyncLinux'
+
+            $armSpec = Get-BridgePosixDirectorySyncSpec -IsMacOSPlatform $false -Architecture ([System.Runtime.InteropServices.Architecture]::Arm64)
+            $armSpec.LibraryName | Should -BeExactly -ExpectedValue 'libc'
+            $armSpec.OpenFlags | Should -Be -ExpectedValue 0x4000
+            $armSpec.TypeName | Should -BeExactly -ExpectedValue 'BridgeWatcherNative.PosixDirSyncLinux'
+        }
+
+        It -Name 'Compiles, caches, executes, and fails stop on POSIX directory fsync open/fsync errors' -Test {
+            $t1 = Get-BridgePosixDirSyncType -LibraryName 'libc' -TypeName 'BridgeWatcherNative.PosixDirSyncLinux'
+            $t2 = Get-BridgePosixDirSyncType -LibraryName 'libc' -TypeName 'BridgeWatcherNative.PosixDirSyncLinux'
+            $t1 | Should -Not -BeNullOrEmpty
+            $t2.FullName | Should -BeExactly -ExpectedValue $t1.FullName
+
+            $stubName = 'BridgePosixSyncStub_' + ([guid]::NewGuid().ToString('N'))
+            $stubDef = @'
+public static int OpenReturn = 7;
+public static int FsyncReturn = 0;
+public static int LastClosedFd = -1;
+public static int OpenDir(string pathname, int flags) { return OpenReturn; }
+public static int FsyncDir(int fd) { return FsyncReturn; }
+public static int CloseDir(int fd) { LastClosedFd = fd; return 0; }
+'@
+            $stubType = Add-Type -MemberDefinition $stubDef -Name $stubName -Namespace 'BridgeWatcherTests' -PassThru
+
+            $stubType::OpenReturn = 7
+            $stubType::FsyncReturn = 0
+            $stubType::LastClosedFd = -1
+            { Invoke-BridgePosixDirectorySync -SyncType $stubType -DirectoryPath '/tmp/ok' -OpenFlags 0x10000 } | Should -Not -Throw
+            $stubType::LastClosedFd | Should -Be -ExpectedValue 7
+
+            $stubType::OpenReturn = -1
+            $stubType::LastClosedFd = -1
+            { Invoke-BridgePosixDirectorySync -SyncType $stubType -DirectoryPath '/tmp/no-open' -OpenFlags 0x10000 } | Should -Throw -ExpectedMessage '*Failed to open directory*'
+            $stubType::LastClosedFd | Should -Be -ExpectedValue -1
+
+            $stubType::OpenReturn = 9
+            $stubType::FsyncReturn = -1
+            $stubType::LastClosedFd = -1
+            { Invoke-BridgePosixDirectorySync -SyncType $stubType -DirectoryPath '/tmp/no-fsync' -OpenFlags 0x10000 } | Should -Throw -ExpectedMessage '*Failed to fsync directory*'
+            $stubType::LastClosedFd | Should -Be -ExpectedValue 9
+        }
+
+        It -Name 'Guards Sync-BridgeParentDirectory across Windows, blank parent, and POSIX execution' -Test {
+            Mock -CommandName Invoke-BridgePosixDirectorySync -MockWith {}
+            { Sync-BridgeParentDirectory -Path 'C:\tmp\status.json' -IsWindowsPlatform $true } | Should -Not -Throw
+            Should -Invoke -CommandName Invoke-BridgePosixDirectorySync -Times 0 -Exactly -Scope It
+
+            { Sync-BridgeParentDirectory -Path 'status-only.json' -IsWindowsPlatform $false } | Should -Not -Throw
+            Should -Invoke -CommandName Invoke-BridgePosixDirectorySync -Times 0 -Exactly -Scope It
+
+            $caseDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $caseDir -Force
+            $targetFile = Join-Path -Path $caseDir -ChildPath 'status.json'
+            { Sync-BridgeParentDirectory -Path $targetFile -IsWindowsPlatform $false } | Should -Not -Throw
+            Should -Invoke -CommandName Invoke-BridgePosixDirectorySync -Times 1 -Exactly -Scope It
+        }
     }
 
 }
