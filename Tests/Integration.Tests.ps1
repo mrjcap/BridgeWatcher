@@ -62,16 +62,34 @@ Describe -Name "Integration - Live Bridge HTML Parsing" -Tag 'Integration' -Fixt
                     Set-BridgeLoopbackRoute -Server $srv -RoutePath '/dioriga/' -Responses @(
                         @{ StatusCode = 200; ContentType = 'text/html; charset=utf-8'; BodyBytes = $fixtureBytes }
                     )
-                    $prevCert = $env:SSL_CERT_FILE
-                    $env:SSL_CERT_FILE = $srv.CaCertPath
-                    try {
-                        $loopResp = Invoke-WebRequest -Uri "$($srv.BaseUrl)/dioriga/" -UseBasicParsing -ErrorAction 'Stop'
-                        $loopResp.StatusCode | Should -Be -ExpectedValue 200
-                        $htmlResultData = $loopResp.Content
-                        $sourceBaseUrl = "$($srv.BaseUrl)/dioriga"
-                    } finally {
-                        $env:SSL_CERT_FILE = $prevCert
+                    $pwshExe = (Get-Process -Id $PID).Path
+                    $fetchCmd = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); (Invoke-WebRequest -Uri $env:BW_LOOP_URL -UseBasicParsing -ErrorAction Stop).Content'
+                    $psi = [System.Diagnostics.ProcessStartInfo]::new($pwshExe)
+                    $psi.UseShellExecute = $false
+                    $psi.RedirectStandardOutput = $true
+                    $psi.RedirectStandardError = $true
+                    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+                    foreach ($arg in @('-NoLogo', '-NoProfile', '-NonInteractive', '-Command', $fetchCmd)) {
+                        $psi.ArgumentList.Add($arg)
                     }
+                    $psi.Environment['SSL_CERT_FILE'] = [string]$srv.CaCertPath
+                    $psi.Environment['SSL_CERT_DIR'] = [string]$srv.EmptyCertDir
+                    $psi.Environment['BW_LOOP_URL'] = "$($srv.BaseUrl)/dioriga/"
+                    $proc = [System.Diagnostics.Process]::Start($psi)
+                    try {
+                        $stderrTask = $proc.StandardError.ReadToEndAsync()
+                        $htmlResultData = $proc.StandardOutput.ReadToEnd()
+                        $exited = $proc.WaitForExit(30000)
+                        if (-not $exited) {
+                            $proc.Kill($true)
+                            throw 'Loopback HTTPS integration fetch timed out.'
+                        }
+                        $stderrText = $stderrTask.GetAwaiter().GetResult()
+                        $proc.ExitCode | Should -Be -ExpectedValue 0 -Because $stderrText
+                    } finally {
+                        if ($null -ne $proc) { $proc.Dispose() }
+                    }
+                    $sourceBaseUrl = "$($srv.BaseUrl)/dioriga"
                 } finally {
                     Stop-BridgeLoopbackHttpsServer -Server $srv
                 }
