@@ -70,7 +70,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $found = Get-Module -ListAvailable -Name 'platyPS' | Where-Object -FilterScript { $_.Version -eq [version]$env:PLATYPS_VERSION }
           if (-not $found) {
-            Set-PSRepository -Name 'PSGallery' -InstallationPolicy Trusted
+            & ./scripts/Initialize-TrustedPSGallery.ps1
             Install-Module -Name 'platyPS' -RequiredVersion $env:PLATYPS_VERSION -Force -Scope CurrentUser -AllowClobber -ErrorAction Stop
           }
 

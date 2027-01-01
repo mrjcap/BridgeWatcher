@@ -94,7 +94,7 @@ jobs:
           }
 
           if ($missing.Count -gt 0) {
-            Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+            & ./scripts/Initialize-TrustedPSGallery.ps1
             foreach ($module in $missing) {
               Write-Output "Installing $($module.Name) v$($module.RequiredVersion)..."
               Install-Module -Name $module.Name -RequiredVersion $module.RequiredVersion -Force -Scope CurrentUser -AllowClobber -ErrorAction Stop
