@@ -125,8 +125,8 @@
         $script:content | Should -Match -RegularExpression "cron:\s*'0 4 \* \* \*'"
         $script:content | Should -Match -RegularExpression "(?s)workflow_dispatch:\s+inputs:\s+no_cache:.*?type:\s*boolean\s+default:\s*true"
         $buildStep = (($script:content -split '(?m)^\s*-\s*name:\s*Build Docker image\r?\n')[1] -split '(?m)^\s*-\s*name:\s*Write BuildKit main cache marker\r?\n')[0]
-        $buildStep | Should -Match -RegularExpression "cache-from:\s*\$\{\{\s*!\(github\.event_name\s*==\s*'schedule'\s*\|\|\s*\(github\.event_name\s*==\s*'workflow_dispatch'\s*&&\s*inputs\.no_cache\)\)\s*&&\s*'type=gha'\s*\|\|\s*''\s*\}\}"
-        $buildStep | Should -Match -RegularExpression "no-cache:\s*\$\{\{\s*github\.event_name\s*==\s*'schedule'\s*\|\|\s*\(github\.event_name\s*==\s*'workflow_dispatch'\s*&&\s*inputs\.no_cache\)\s*\}\}"
+        $buildStep | Should -Match -RegularExpression "cache-from:\s*\$\{\{\s*!\(github\.event_name\s*==\s*'schedule'\s*\|\|\s*\(github\.event_name\s*==\s*'workflow_dispatch'\s*&&\s*inputs\.no_cache\s*==\s*true\)\)\s*&&\s*'type=gha'\s*\|\|\s*''\s*\}\}"
+        $buildStep | Should -Match -RegularExpression "no-cache:\s*\$\{\{\s*github\.event_name\s*==\s*'schedule'\s*\|\|\s*\(github\.event_name\s*==\s*'workflow_dispatch'\s*&&\s*inputs\.no_cache\s*==\s*true\)\s*\}\}"
         $buildStep | Should -Match -RegularExpression "github\.event_name\s*==\s*'workflow_dispatch'\s*&&\s*github\.ref\s*==\s*'refs/heads/main'"
         $releaseStep = (($script:content -split '(?m)^\s*-\s*name:\s*Build Docker image \(release export\)\r?\n')[1] -split '(?m)^\s*-\s*name:\s*Load Docker image for testing\r?\n')[0]
         $releaseStep | Should -Match -RegularExpression 'no-cache:\s*true'

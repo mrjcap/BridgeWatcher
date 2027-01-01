@@ -203,9 +203,9 @@ jobs:
           sbom: false
           tags: ${{ steps.meta.outputs.tags || format('{0}/{1}/{2}:pr-test', env.REGISTRY, secrets.DOCKERHUB_USERNAME || github.repository_owner, env.IMAGE_NAME) }}
           labels: ${{ steps.meta.outputs.labels || 'org.opencontainers.image.title=BridgeWatcher' }}
-          cache-from: ${{ !(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.no_cache)) && 'type=gha' || '' }}
+          cache-from: ${{ !(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.no_cache == true)) && 'type=gha' || '' }}
           cache-to: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && 'type=gha,mode=max' || '' }}
-          no-cache: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.no_cache) }}
+          no-cache: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.no_cache == true) }}
 
       - name: Write BuildKit main cache marker
         if: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && steps.buildkit_cache.outputs.cache-hit != 'true' && steps.build.outcome == 'success' }}
