@@ -142,6 +142,11 @@
         $convertStep | Should -Match -RegularExpression '\$GITHUB_STEP_SUMMARY'
     }
 
+    It -Name 'Pins the shared Trivy SARIF category in docker-build.yml so workflow_call runs do not fork Code Scanning configs' -Test {
+        $uploadStep = (($script:content -split '(?m)^\s*-\s*name:\s*Upload Trivy scan results\r?\n')[1] -split '(?m)^\s*-\s*name:\s*Upload SBOM artifact\r?\n')[0]
+        $uploadStep | Should -Match -RegularExpression "category:\s*'\.github/workflows/docker-build\.yml:build-and-test-image'"
+    }
+
     It -Name 'Gates git push and GitHub Release creation steps on !inputs.dry_run across release workflows' -Test {
         $script:releaseContent | Should -Match -RegularExpression "(?s)-\s*name:\s*Commit and Push Changelog\s+if:\s*steps\.changelog_check\.outputs\.updated\s*==\s*'true'\s*&&\s*!inputs\.dry_run"
         $script:releaseContent | Should -Match -RegularExpression "(?s)uses:\s*\./\.github/workflows/powershell-docs\.yml\s+with:\s+dry_run:\s*\$\{\{\s*inputs\.dry_run(?:\s*==\s*true)?\s*\}\}"
