@@ -347,9 +347,9 @@ Describe -Name 'run.ps1 Script Execution' -Fixture {
         Set-Content -LiteralPath (Join-Path -Path $secDir -ChildPath 'pushover_token') -Value 'tok-val' -NoNewline
         Set-Content -LiteralPath (Join-Path -Path $secDir -ChildPath 'pushover_user') -Value 'usr-val' -NoNewline
 
-        if ($AddUppercase -and -not $IsWindows) {
+        if ($AddUppercase -and -not ($IsWindows -or $IsMacOS)) {
             Set-Content -LiteralPath (Join-Path -Path $secDir -ChildPath 'API_KEY') -Value 'upper-api-val' -NoNewline
-        } elseif ($AddUppercase -and $IsWindows) {
+        } elseif ($AddUppercase -and ($IsWindows -or $IsMacOS)) {
             $Env:API_KEY = '  '
             $upperOnlyDir = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString('N'))
             $null = New-Item -ItemType Directory -Path $upperOnlyDir -Force

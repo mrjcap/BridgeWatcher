@@ -110,9 +110,11 @@ const COVERED_PATHS = [
   'run.ps1'
 ];
 
+const WHERE_EXE = join(process.env.SystemRoot || String.raw`C:\Windows`, 'System32', 'where.exe');
+
 function lookupViaWhere(name) {
-  if (!IS_WIN) return null;
-  const res = spawnSync('where.exe', [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  if (!IS_WIN || !existsSync(WHERE_EXE)) return null;
+  const res = spawnSync(WHERE_EXE, [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   if (res.status !== 0 || !res.stdout) return null;
   for (const rawLine of res.stdout.split(/\r?\n/)) {
     const candidate = rawLine.trim();
@@ -133,8 +135,10 @@ function resolveExecutable(name, candidates) {
 }
 
 function getJavaBin() {
+  const javaExe = IS_WIN ? 'java.exe' : 'java';
+  const javaFromHome = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, 'bin', javaExe) : null;
   return resolveExecutable('java', [
-    process.env.JAVA_HOME ? join(process.env.JAVA_HOME, 'bin', IS_WIN ? 'java.exe' : 'java') : null,
+    javaFromHome,
     IS_WIN ? lookupViaWhere('java') : null,
     '/usr/bin/java',
     '/usr/local/bin/java',
@@ -145,7 +149,7 @@ function getJavaBin() {
 function getPwshBin() {
   return resolveExecutable('pwsh', [
     process.env.PWSH_BIN,
-    IS_WIN ? 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' : null,
+    IS_WIN ? String.raw`C:\Program Files\PowerShell\7\pwsh.exe` : null,
     IS_WIN ? lookupViaWhere('pwsh') : null,
     '/home/runner/work/_temp/pwsh/pwsh',
     join(homedir(), '.local', 'bin', 'pwsh'),
@@ -159,8 +163,8 @@ function getPwshBin() {
 function getBashBin() {
   return resolveExecutable('bash', [
     process.env.BASH_BIN,
-    IS_WIN ? 'C:\\Program Files\\Git\\bin\\bash.exe' : null,
-    IS_WIN ? 'C:\\Program Files\\Git\\usr\\bin\\bash.exe' : null,
+    IS_WIN ? String.raw`C:\Program Files\Git\bin\bash.exe` : null,
+    IS_WIN ? String.raw`C:\Program Files\Git\usr\bin\bash.exe` : null,
     IS_WIN ? lookupViaWhere('bash') : null,
     '/usr/bin/bash',
     '/bin/bash',
@@ -301,6 +305,75 @@ function runTlc() {
   return failed === 0;
 }
 
+function buildMutatedCfg(m, label) {
+  let cfgText = readFileSync(join(SPEC_DIR, m.cfg), 'utf8');
+  for (const flag of m.flags) {
+    const re = new RegExp(String.raw`^(\s*${flag}\s*=\s*)TRUE\b`, 'm');
+    if (!re.test(cfgText)) {
+      console.error(`  FAIL  [MUTANT] ${label}: constant '${flag}' not found in ${m.cfg}`);
+      return null;
+    }
+    cfgText = cfgText.replace(re, '$1FALSE');
+  }
+  for (const inv of m.dropInvariants || []) {
+    cfgText = cfgText.replace(new RegExp(String.raw`^\s*${inv}\s*\r?\n`, 'm'), '');
+  }
+  return cfgText;
+}
+
+function executeMutant(javaBin, jarPath, metaBase, saveDir, m) {
+  const label = `${m.spec}__${m.flags.join('+')}=FALSE`;
+  const cfgText = buildMutatedCfg(m, label);
+  if (cfgText === null) return false;
+  const hash = createHash('sha1').update(label).digest('hex');
+  const mutCfgName = `__mut_${m.spec}_${hash.slice(0, 8)}.cfg`;
+  const mutCfgPath = join(SPEC_DIR, mutCfgName);
+  const metaDir = join(metaBase, hash.slice(0, 12));
+  mkdirSync(metaDir, { recursive: true });
+  writeFileSync(mutCfgPath, cfgText, 'utf8');
+  try {
+    const res = spawnSync(
+      javaBin,
+      [
+        '-XX:TieredStopAtLevel=1',
+        '-XX:+UseSerialGC',
+        '-Xmx512m',
+        `-DTLA-Library=${SPEC_DIR}`,
+        '-cp',
+        jarPath,
+        'tlc2.TLC',
+        '-workers',
+        '1',
+        '-fp',
+        '0',
+        '-lncheck',
+        'final',
+        '-cleanup',
+        '-metadir',
+        metaDir,
+        '-config',
+        mutCfgName,
+        m.tla
+      ],
+      { cwd: SPEC_DIR, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    const out = `${res.stdout || ''}\n${res.stderr || ''}`;
+    if (saveDir) {
+      writeFileSync(join(saveDir, `${label}.txt`), out, 'utf8');
+    }
+    const isKilled = (res.status === 12 || res.status === 13) && /violated/i.test(out);
+    const violLine = out.split(/\r?\n/).find((l) => /violated/i.test(l)) || '';
+    if (isKilled) {
+      console.log(`  KILL  [MUTANT] ${label} (rc=${res.status}): ${violLine.trim()}`);
+      return true;
+    }
+    console.error(`  FAIL  [MUTANT] ${label} survived (rc=${res.status}): ${violLine.trim()}`);
+    return false;
+  } finally {
+    rmSync(mutCfgPath, { force: true });
+  }
+}
+
 function runMutants() {
   const javaBin = getJavaBin();
   const jarPath = resolveTlcJar();
@@ -311,71 +384,8 @@ function runMutants() {
   let failed = 0;
   try {
     for (const m of MUTANTS) {
-      const label = `${m.spec}__${m.flags.join('+')}=FALSE`;
-      let cfgText = readFileSync(join(SPEC_DIR, m.cfg), 'utf8');
-      for (const flag of m.flags) {
-        const re = new RegExp(`^(\\s*${flag}\\s*=\\s*)TRUE\\b`, 'm');
-        if (!re.test(cfgText)) {
-          console.error(`  FAIL  [MUTANT] ${label}: constant '${flag}' not found in ${m.cfg}`);
-          failed++;
-          cfgText = null;
-          break;
-        }
-        cfgText = cfgText.replace(re, '$1FALSE');
-      }
-      if (cfgText === null) continue;
-      if (m.dropInvariants) {
-        for (const inv of m.dropInvariants) {
-          cfgText = cfgText.replace(new RegExp(`^\\s*${inv}\\s*\\r?\\n`, 'm'), '');
-        }
-      }
-      const mutCfgName = `__mut_${m.spec}_${createHash('sha1').update(label).digest('hex').slice(0, 8)}.cfg`;
-      const mutCfgPath = join(SPEC_DIR, mutCfgName);
-      const metaDir = join(metaBase, createHash('sha1').update(label).digest('hex').slice(0, 12));
-      mkdirSync(metaDir, { recursive: true });
-      writeFileSync(mutCfgPath, cfgText, 'utf8');
-      try {
-        const res = spawnSync(
-          javaBin,
-          [
-            '-XX:TieredStopAtLevel=1',
-            '-XX:+UseSerialGC',
-            '-Xmx512m',
-            `-DTLA-Library=${SPEC_DIR}`,
-            '-cp',
-            jarPath,
-            'tlc2.TLC',
-            '-workers',
-            '1',
-            '-fp',
-            '0',
-            '-lncheck',
-            'final',
-            '-cleanup',
-            '-metadir',
-            metaDir,
-            '-config',
-            mutCfgName,
-            m.tla
-          ],
-          { cwd: SPEC_DIR, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
-        );
-        const out = `${res.stdout || ''}\n${res.stderr || ''}`;
-        if (saveDir) {
-          writeFileSync(join(saveDir, `${label}.txt`), out, 'utf8');
-        }
-        const isKilled = (res.status === 12 || res.status === 13) && /violated/i.test(out);
-        const violLine = out.split(/\r?\n/).find((l) => /violated/i.test(l)) || '';
-        if (isKilled) {
-          console.log(`  KILL  [MUTANT] ${label} (rc=${res.status}): ${violLine.trim()}`);
-          killed++;
-        } else {
-          console.error(`  FAIL  [MUTANT] ${label} survived (rc=${res.status}): ${violLine.trim()}`);
-          failed++;
-        }
-      } finally {
-        rmSync(mutCfgPath, { force: true });
-      }
+      if (executeMutant(javaBin, jarPath, metaBase, saveDir, m)) killed++;
+      else failed++;
     }
   } finally {
     rmSync(metaBase, { recursive: true, force: true });
@@ -882,7 +892,7 @@ $null = $psChild.EndInvoke($asyncRes)
 $dbgText = ($psChild.Streams.Debug | ForEach-Object { $_.Message }) -join ' | '
 $psChild.Dispose()
 $dbgLeaked = ($dbgText -match 'TEST_HEADER_MARKER') -and ($dbgText -match 'TEST_BODY_MARKER')
-Record-Proof 'M-01' 'H-01 (Plaintext secrets in Debug stream)' ($missingDebugFalse.Count -eq 4 -and $dbgLeaked) "missing -Debug:\$false on $($missingDebugFalse.Count)/4 HTTP clients; live Debug stream leaked markers=$dbgLeaked"
+Record-Proof 'M-01' 'H-01 (Plaintext secrets in Debug stream)' ($missingDebugFalse.Count -eq 4 -and $dbgLeaked) "missing -Debug:\`$false on $($missingDebugFalse.Count)/4 HTTP clients; live Debug stream leaked markers=$dbgLeaked"
 
 $envRes = & $mod {
     $a = Test-BridgePendingCheckpointEnvelope -Parsed ('{"Stamp":[],"Data":[{"GefyraName":"Isthmia","GefyraStatus":"Open"}]}' | ConvertFrom-Json) -CurrentStamp 'REAL_SHA256'
@@ -1354,7 +1364,7 @@ try {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe']
     });
-    const line = `${r.stdout || ''}`.trim().split(/\r?\n/).filter((l) => l.startsWith('OK:') || l.startsWith('ERR:')).pop() || `EXIT:${r.status}`;
+    const line = `${r.stdout || ''}`.trim().split(/\r?\n/).findLast((l) => l.startsWith('OK:') || l.startsWith('ERR:')) || `EXIT:${r.status}`;
     return line;
   };
   const trOut = runColdCulture('tr-TR');

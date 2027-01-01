@@ -11,9 +11,11 @@ const REPO_ROOT = resolve(SPEC_DIR, '..');
 const IS_WIN = process.platform === 'win32';
 const EXPECTED_TLC_SHA256 = '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88';
 
+const WHERE_EXE = join(process.env.SystemRoot || String.raw`C:\Windows`, 'System32', 'where.exe');
+
 function lookupViaWhere(name) {
-  if (!IS_WIN) return null;
-  const res = spawnSync('where.exe', [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  if (!IS_WIN || !existsSync(WHERE_EXE)) return null;
+  const res = spawnSync(WHERE_EXE, [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   if (res.status !== 0 || !res.stdout) return null;
   for (const rawLine of res.stdout.split(/\r?\n/)) {
     const candidate = rawLine.trim();
@@ -30,8 +32,10 @@ function resolveExecutable(name, candidates) {
 }
 
 function getJavaBin() {
+  const javaExe = IS_WIN ? 'java.exe' : 'java';
+  const javaFromHome = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, 'bin', javaExe) : null;
   return resolveExecutable('java', [
-    process.env.JAVA_HOME ? join(process.env.JAVA_HOME, 'bin', IS_WIN ? 'java.exe' : 'java') : null,
+    javaFromHome,
     IS_WIN ? lookupViaWhere('java') : null,
     '/usr/bin/java',
     '/usr/local/bin/java',
@@ -42,7 +46,7 @@ function getJavaBin() {
 function getPwshBin() {
   return resolveExecutable('pwsh', [
     process.env.PWSH_BIN,
-    IS_WIN ? 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' : null,
+    IS_WIN ? String.raw`C:\Program Files\PowerShell\7\pwsh.exe` : null,
     IS_WIN ? lookupViaWhere('pwsh') : null,
     '/home/runner/work/_temp/pwsh/pwsh',
     join(homedir(), '.local', 'bin', 'pwsh'),
@@ -182,7 +186,7 @@ function lockStateExpr(s) {
 
 function buildBslTraceModule(modName, states) {
   const seq = states.map(bslStateExpr).join(',\n    ');
-  return `---- MODULE ${modName} ----
+  return String.raw`---- MODULE ${modName} ----
 EXTENDS Integers, Sequences
 VARIABLES idx, bridgeStatus, imageHash, fallbackHash, ocrOutcome, ocrCallsForHash,
           scheduleBound, hasSecondsInTo, minToGuard, openConfirmCount,
@@ -202,35 +206,35 @@ Trace == <<
 >>
 
 Assign(s) ==
-    /\\ bridgeStatus = s.bridgeStatus
-    /\\ imageHash = s.imageHash
-    /\\ fallbackHash = s.fallbackHash
-    /\\ ocrOutcome = s.ocrOutcome
-    /\\ ocrCallsForHash = s.ocrCallsForHash
-    /\\ scheduleBound = s.scheduleBound
-    /\\ hasSecondsInTo = s.hasSecondsInTo
-    /\\ minToGuard = s.minToGuard
-    /\\ openConfirmCount = s.openConfirmCount
-    /\\ strayImage = s.strayImage
-    /\\ bothIconsPresent = s.bothIconsPresent
-    /\\ faultBudget = s.faultBudget
+    /\ bridgeStatus = s.bridgeStatus
+    /\ imageHash = s.imageHash
+    /\ fallbackHash = s.fallbackHash
+    /\ ocrOutcome = s.ocrOutcome
+    /\ ocrCallsForHash = s.ocrCallsForHash
+    /\ scheduleBound = s.scheduleBound
+    /\ hasSecondsInTo = s.hasSecondsInTo
+    /\ minToGuard = s.minToGuard
+    /\ openConfirmCount = s.openConfirmCount
+    /\ strayImage = s.strayImage
+    /\ bothIconsPresent = s.bothIconsPresent
+    /\ faultBudget = s.faultBudget
 
 AssignPrime(s) ==
-    /\\ bridgeStatus' = s.bridgeStatus
-    /\\ imageHash' = s.imageHash
-    /\\ fallbackHash' = s.fallbackHash
-    /\\ ocrOutcome' = s.ocrOutcome
-    /\\ ocrCallsForHash' = s.ocrCallsForHash
-    /\\ scheduleBound' = s.scheduleBound
-    /\\ hasSecondsInTo' = s.hasSecondsInTo
-    /\\ minToGuard' = s.minToGuard
-    /\\ openConfirmCount' = s.openConfirmCount
-    /\\ strayImage' = s.strayImage
-    /\\ bothIconsPresent' = s.bothIconsPresent
-    /\\ faultBudget' = s.faultBudget
+    /\ bridgeStatus' = s.bridgeStatus
+    /\ imageHash' = s.imageHash
+    /\ fallbackHash' = s.fallbackHash
+    /\ ocrOutcome' = s.ocrOutcome
+    /\ ocrCallsForHash' = s.ocrCallsForHash
+    /\ scheduleBound' = s.scheduleBound
+    /\ hasSecondsInTo' = s.hasSecondsInTo
+    /\ minToGuard' = s.minToGuard
+    /\ openConfirmCount' = s.openConfirmCount
+    /\ strayImage' = s.strayImage
+    /\ bothIconsPresent' = s.bothIconsPresent
+    /\ faultBudget' = s.faultBudget
 
-TraceInit == idx = 1 /\\ M!Init /\\ Assign(Trace[1])
-TraceNext == idx < Len(Trace) /\\ idx' = idx + 1 /\\ AssignPrime(Trace[idx + 1]) /\\ M!Next
+TraceInit == idx = 1 /\ M!Init /\ Assign(Trace[1])
+TraceNext == idx < Len(Trace) /\ idx' = idx + 1 /\ AssignPrime(Trace[idx + 1]) /\ M!Next
 NotTraceComplete == idx < Len(Trace)
 ====
 `;
@@ -238,7 +242,7 @@ NotTraceComplete == idx < Len(Trace)
 
 function buildJnlTraceModule(modName, states) {
   const seq = states.map(jnlStateExpr).join(',\n    ');
-  return `---- MODULE ${modName} ----
+  return String.raw`---- MODULE ${modName} ----
 EXTENDS Integers, Sequences
 VARIABLES idx, primaryPos, primaryIst, primaryStamp, journalDirA, memCache,
           deliveredPos, deliveredIst, snapReadable
@@ -257,27 +261,27 @@ Trace == <<
 >>
 
 Assign(s) ==
-    /\\ primaryPos = s.primaryPos
-    /\\ primaryIst = s.primaryIst
-    /\\ primaryStamp = s.primaryStamp
-    /\\ journalDirA = s.journalDirA
-    /\\ memCache = s.memCache
-    /\\ deliveredPos = s.deliveredPos
-    /\\ deliveredIst = s.deliveredIst
-    /\\ snapReadable = s.snapReadable
+    /\ primaryPos = s.primaryPos
+    /\ primaryIst = s.primaryIst
+    /\ primaryStamp = s.primaryStamp
+    /\ journalDirA = s.journalDirA
+    /\ memCache = s.memCache
+    /\ deliveredPos = s.deliveredPos
+    /\ deliveredIst = s.deliveredIst
+    /\ snapReadable = s.snapReadable
 
 AssignPrime(s) ==
-    /\\ primaryPos' = s.primaryPos
-    /\\ primaryIst' = s.primaryIst
-    /\\ primaryStamp' = s.primaryStamp
-    /\\ journalDirA' = s.journalDirA
-    /\\ memCache' = s.memCache
-    /\\ deliveredPos' = s.deliveredPos
-    /\\ deliveredIst' = s.deliveredIst
-    /\\ snapReadable' = s.snapReadable
+    /\ primaryPos' = s.primaryPos
+    /\ primaryIst' = s.primaryIst
+    /\ primaryStamp' = s.primaryStamp
+    /\ journalDirA' = s.journalDirA
+    /\ memCache' = s.memCache
+    /\ deliveredPos' = s.deliveredPos
+    /\ deliveredIst' = s.deliveredIst
+    /\ snapReadable' = s.snapReadable
 
-TraceInit == idx = 1 /\\ M!Init /\\ Assign(Trace[1])
-TraceNext == idx < Len(Trace) /\\ idx' = idx + 1 /\\ AssignPrime(Trace[idx + 1]) /\\ M!Next
+TraceInit == idx = 1 /\ M!Init /\ Assign(Trace[1])
+TraceNext == idx < Len(Trace) /\ idx' = idx + 1 /\ AssignPrime(Trace[idx + 1]) /\ M!Next
 NotTraceComplete == idx < Len(Trace)
 ====
 `;
@@ -285,7 +289,7 @@ NotTraceComplete == idx < Len(Trace)
 
 function buildLockTraceModule(modName, states) {
   const seq = states.map(lockStateExpr).join(',\n    ');
-  return `---- MODULE ${modName} ----
+  return String.raw`---- MODULE ${modName} ----
 EXTENDS Integers, Sequences
 VARIABLES idx, pc, parentLockHolder, tempLockHolder, tempLockFilePresent,
           parentDirState, snapPresent, tmpPresent, bakPresent,
@@ -307,47 +311,47 @@ Trace == <<
 >>
 
 Assign(s) ==
-    /\\ pc = s.pc
-    /\\ parentLockHolder = s.parentLockHolder
-    /\\ tempLockHolder = s.tempLockHolder
-    /\\ tempLockFilePresent = s.tempLockFilePresent
-    /\\ parentDirState = s.parentDirState
-    /\\ snapPresent = s.snapPresent
-    /\\ tmpPresent = s.tmpPresent
-    /\\ bakPresent = s.bakPresent
-    /\\ committedExportResult = s.committedExportResult
-    /\\ snapVersion = s.snapVersion
-    /\\ durableSnapVersion = s.durableSnapVersion
-    /\\ committedVersion = s.committedVersion
-    /\\ tmpFlushed = s.tmpFlushed
-    /\\ parentDirSynced = s.parentDirSynced
-    /\\ crashBudget = s.crashBudget
-    /\\ logBomCount = s.logBomCount
-    /\\ logFileCreated = s.logFileCreated
-    /\\ batchDepth = s.batchDepth
+    /\ pc = s.pc
+    /\ parentLockHolder = s.parentLockHolder
+    /\ tempLockHolder = s.tempLockHolder
+    /\ tempLockFilePresent = s.tempLockFilePresent
+    /\ parentDirState = s.parentDirState
+    /\ snapPresent = s.snapPresent
+    /\ tmpPresent = s.tmpPresent
+    /\ bakPresent = s.bakPresent
+    /\ committedExportResult = s.committedExportResult
+    /\ snapVersion = s.snapVersion
+    /\ durableSnapVersion = s.durableSnapVersion
+    /\ committedVersion = s.committedVersion
+    /\ tmpFlushed = s.tmpFlushed
+    /\ parentDirSynced = s.parentDirSynced
+    /\ crashBudget = s.crashBudget
+    /\ logBomCount = s.logBomCount
+    /\ logFileCreated = s.logFileCreated
+    /\ batchDepth = s.batchDepth
 
 AssignPrime(s) ==
-    /\\ pc' = s.pc
-    /\\ parentLockHolder' = s.parentLockHolder
-    /\\ tempLockHolder' = s.tempLockHolder
-    /\\ tempLockFilePresent' = s.tempLockFilePresent
-    /\\ parentDirState' = s.parentDirState
-    /\\ snapPresent' = s.snapPresent
-    /\\ tmpPresent' = s.tmpPresent
-    /\\ bakPresent' = s.bakPresent
-    /\\ committedExportResult' = s.committedExportResult
-    /\\ snapVersion' = s.snapVersion
-    /\\ durableSnapVersion' = s.durableSnapVersion
-    /\\ committedVersion' = s.committedVersion
-    /\\ tmpFlushed' = s.tmpFlushed
-    /\\ parentDirSynced' = s.parentDirSynced
-    /\\ crashBudget' = s.crashBudget
-    /\\ logBomCount' = s.logBomCount
-    /\\ logFileCreated' = s.logFileCreated
-    /\\ batchDepth' = s.batchDepth
+    /\ pc' = s.pc
+    /\ parentLockHolder' = s.parentLockHolder
+    /\ tempLockHolder' = s.tempLockHolder
+    /\ tempLockFilePresent' = s.tempLockFilePresent
+    /\ parentDirState' = s.parentDirState
+    /\ snapPresent' = s.snapPresent
+    /\ tmpPresent' = s.tmpPresent
+    /\ bakPresent' = s.bakPresent
+    /\ committedExportResult' = s.committedExportResult
+    /\ snapVersion' = s.snapVersion
+    /\ durableSnapVersion' = s.durableSnapVersion
+    /\ committedVersion' = s.committedVersion
+    /\ tmpFlushed' = s.tmpFlushed
+    /\ parentDirSynced' = s.parentDirSynced
+    /\ crashBudget' = s.crashBudget
+    /\ logBomCount' = s.logBomCount
+    /\ logFileCreated' = s.logFileCreated
+    /\ batchDepth' = s.batchDepth
 
-TraceInit == idx = 1 /\\ M!Init /\\ Assign(Trace[1])
-TraceNext == idx < Len(Trace) /\\ idx' = idx + 1 /\\ AssignPrime(Trace[idx + 1]) /\\ M!Next
+TraceInit == idx = 1 /\ M!Init /\ Assign(Trace[1])
+TraceNext == idx < Len(Trace) /\ idx' = idx + 1 /\ AssignPrime(Trace[idx + 1]) /\ M!Next
 NotTraceComplete == idx < Len(Trace)
 ====
 `;
@@ -618,110 +622,83 @@ Write-Output 'CHILD2_RECOVERED'
     )
 
     $lockDir = Join-Path -Path $tmpRoot -ChildPath 'lock-case'
+    $lockLogs = Join-Path -Path $lockDir -ChildPath 'logs'
     $lockSnap = Join-Path -Path $lockDir -ChildPath 'status.json'
-    $evtStartName = 'bw_evt_start_' + ([guid]::NewGuid().ToString('N'))
-    $evtHoldName = 'bw_evt_hold_' + ([guid]::NewGuid().ToString('N'))
-    $evtReleaseName = 'bw_evt_rel_' + ([guid]::NewGuid().ToString('N'))
-    $evtStart = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::ManualReset, $evtStartName)
-    $evtHold = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::ManualReset, $evtHoldName)
-    $evtRelease = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::ManualReset, $evtReleaseName)
+    $evtHold = [System.Threading.ManualResetEventSlim]::new($false)
+    $evtRelease = [System.Threading.ManualResetEventSlim]::new($false)
+    $rs1 = [runspacefactory]::CreateRunspace()
+    $rs2 = [runspacefactory]::CreateRunspace()
+    $ps1 = [powershell]::Create()
+    $ps2 = [powershell]::Create()
     try {
-        $w1Script = @"
-\`$ErrorActionPreference = 'Stop'
-Import-Module -Name '${manifestLiteral}' -Force
-\`$m = Get-Module -Name 'BridgeWatcher'
-\`$eHold = [System.Threading.EventWaitHandle]::OpenExisting('$evtHoldName')
-\`$eRel = [System.Threading.EventWaitHandle]::OpenExisting('$evtReleaseName')
-\`$c = New-BridgeConfiguration -LogDirectory '$((Join-Path -Path $lockDir -ChildPath 'logs').Replace("'", "''"))'
-\`$lockStream = \`$null
-try {
-    \`$lockStream = & \`$m { param(\`$p) Wait-BridgePathLock -Prefix 'Trace' -PathKey \`$p -TimeoutSeconds 15 } '$($lockSnap.Replace("'", "''"))'
-    Write-Output ("W1:ACQUIRED:" + [System.Diagnostics.Stopwatch]::GetTimestamp())
-    \`$null = \`$eHold.Set()
-    if (-not \`$eRel.WaitOne(15000)) { throw 'w1 release barrier timeout' }
-    \`$null = & \`$m { param(\`$d, \`$p, \`$cfg) Export-BridgeStatusJson -Data \`$d -Path \`$p -Configuration \`$cfg -Confirm:\`$false } @([pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = \`$c.Statuses.Open }) '$($lockSnap.Replace("'", "''"))' \`$c
-    Write-Output ("W1:EXPORTED:" + [System.Diagnostics.Stopwatch]::GetTimestamp())
-    Write-Output 'W1_DONE'
-} finally {
-    if (\`$null -ne \`$lockStream) { \`$lockStream.Dispose() }
-    Write-Output ("W1:RELEASED:" + [System.Diagnostics.Stopwatch]::GetTimestamp())
-    \`$eHold.Dispose()
-    \`$eRel.Dispose()
-}
-"@
-        $w2Script = @"
-\`$ErrorActionPreference = 'Stop'
-Import-Module -Name '${manifestLiteral}' -Force
-\`$m = Get-Module -Name 'BridgeWatcher'
-\`$eHold = [System.Threading.EventWaitHandle]::OpenExisting('$evtHoldName')
-\`$eRel = [System.Threading.EventWaitHandle]::OpenExisting('$evtReleaseName')
-\`$c = New-BridgeConfiguration -LogDirectory '$((Join-Path -Path $lockDir -ChildPath 'logs').Replace("'", "''"))'
-if (-not \`$eHold.WaitOne(15000)) { throw 'w2 hold barrier timeout' }
-\`$null = \`$eRel.Set()
-\`$lockStream = \`$null
-try {
-    \`$lockStream = & \`$m { param(\`$p) Wait-BridgePathLock -Prefix 'Trace' -PathKey \`$p -TimeoutSeconds 15 } '$($lockSnap.Replace("'", "''"))'
-    Write-Output ("W2:ACQUIRED:" + [System.Diagnostics.Stopwatch]::GetTimestamp())
-    \`$null = & \`$m { param(\`$d, \`$p, \`$cfg) Export-BridgeStatusJson -Data \`$d -Path \`$p -Configuration \`$cfg -Confirm:\`$false } @([pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = \`$c.Statuses.Open }) '$($lockSnap.Replace("'", "''"))' \`$c
-    Write-Output ("W2:EXPORTED:" + [System.Diagnostics.Stopwatch]::GetTimestamp())
-    Write-Output 'W2_DONE'
-} finally {
-    if (\`$null -ne \`$lockStream) { \`$lockStream.Dispose() }
-    Write-Output ("W2:RELEASED:" + [System.Diagnostics.Stopwatch]::GetTimestamp())
-    \`$eHold.Dispose()
-    \`$eRel.Dispose()
-}
-"@
-        $encW1 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($w1Script))
-        $encW2 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($w2Script))
-        $pw1 = [System.Diagnostics.Process]::new()
-        $pw1.StartInfo = [System.Diagnostics.ProcessStartInfo]::new($pwshPath)
-        $pw1.StartInfo.UseShellExecute = $false
-        $pw1.StartInfo.RedirectStandardOutput = $true
-        $pw1.StartInfo.RedirectStandardError = $true
-        $pw1.StartInfo.ArgumentList.Add('-NoLogo')
-        $pw1.StartInfo.ArgumentList.Add('-NoProfile')
-        $pw1.StartInfo.ArgumentList.Add('-NonInteractive')
-        $pw1.StartInfo.ArgumentList.Add('-EncodedCommand')
-        $pw1.StartInfo.ArgumentList.Add($encW1)
-        $pw2 = [System.Diagnostics.Process]::new()
-        $pw2.StartInfo = [System.Diagnostics.ProcessStartInfo]::new($pwshPath)
-        $pw2.StartInfo.UseShellExecute = $false
-        $pw2.StartInfo.RedirectStandardOutput = $true
-        $pw2.StartInfo.RedirectStandardError = $true
-        $pw2.StartInfo.ArgumentList.Add('-NoLogo')
-        $pw2.StartInfo.ArgumentList.Add('-NoProfile')
-        $pw2.StartInfo.ArgumentList.Add('-NonInteractive')
-        $pw2.StartInfo.ArgumentList.Add('-EncodedCommand')
-        $pw2.StartInfo.ArgumentList.Add($encW2)
-        try {
-            $null = $pw1.Start()
-            $null = $pw2.Start()
-            $ow1 = $pw1.StandardOutput.ReadToEndAsync()
-            $ew1 = $pw1.StandardError.ReadToEndAsync()
-            $ow2 = $pw2.StandardOutput.ReadToEndAsync()
-            $ew2 = $pw2.StandardError.ReadToEndAsync()
-            $null = $pw1.WaitForExit(30000)
-            $null = $pw2.WaitForExit(30000)
-            if ($pw1.ExitCode -ne 0 -or $pw2.ExitCode -ne 0) {
-                throw "Lock workers failed: w1=$($pw1.ExitCode) $($ew1.GetAwaiter().GetResult()) w2=$($pw2.ExitCode) $($ew2.GetAwaiter().GetResult())"
+        $rs1.Open()
+        $rs2.Open()
+        $ps1.Runspace = $rs1
+        $ps2.Runspace = $rs2
+        $null = $ps1.AddScript({
+            param($ManifestPath, $LockSnap, $LockLogs, $EvtHold, $EvtRelease)
+            $ErrorActionPreference = 'Stop'
+            Import-Module -Name $ManifestPath -Force
+            $m = Get-Module -Name 'BridgeWatcher'
+            $c = New-BridgeConfiguration -LogDirectory $LockLogs
+            $lockStream = $null
+            $acquiredTs = 0L
+            $releasedTs = 0L
+            try {
+                $lockStream = & $m { param($p) Wait-BridgePathLock -Prefix 'Trace' -PathKey $p -TimeoutSeconds 15 } $LockSnap
+                $acquiredTs = [System.Diagnostics.Stopwatch]::GetTimestamp()
+                $EvtHold.Set()
+                if (-not $EvtRelease.Wait(15000)) { throw 'w1 release barrier timeout' }
+                $null = & $m { param($d, $p, $cfg) Export-BridgeStatusJson -Data $d -Path $p -Configuration $cfg -Confirm:$false } @([pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = $c.Statuses.Open }) $LockSnap $c
+            } finally {
+                if ($null -ne $lockStream) { $lockStream.Dispose() }
+                $releasedTs = [System.Diagnostics.Stopwatch]::GetTimestamp()
             }
-            $w1OutText = $ow1.GetAwaiter().GetResult()
-            $w2OutText = $ow2.GetAwaiter().GetResult()
-            if ($w1OutText -notmatch 'W1_DONE' -or $w2OutText -notmatch 'W2_DONE') {
-                throw 'Lock workers did not report completion'
+            return @{ Done = $true; AcquiredTs = $acquiredTs; ReleasedTs = $releasedTs }
+        }).AddArgument('${manifestLiteral}').AddArgument($lockSnap).AddArgument($lockLogs).AddArgument($evtHold).AddArgument($evtRelease)
+        $null = $ps2.AddScript({
+            param($ManifestPath, $LockSnap, $LockLogs, $EvtHold, $EvtRelease)
+            $ErrorActionPreference = 'Stop'
+            Import-Module -Name $ManifestPath -Force
+            $m = Get-Module -Name 'BridgeWatcher'
+            $c = New-BridgeConfiguration -LogDirectory $LockLogs
+            if (-not $EvtHold.Wait(15000)) { throw 'w2 hold barrier timeout' }
+            $EvtRelease.Set()
+            $lockStream = $null
+            $acquiredTs = 0L
+            $releasedTs = 0L
+            try {
+                $lockStream = & $m { param($p) Wait-BridgePathLock -Prefix 'Trace' -PathKey $p -TimeoutSeconds 15 } $LockSnap
+                $acquiredTs = [System.Diagnostics.Stopwatch]::GetTimestamp()
+                $null = & $m { param($d, $p, $cfg) Export-BridgeStatusJson -Data $d -Path $p -Configuration $cfg -Confirm:$false } @([pscustomobject]@{ GefyraName = 'Ποσειδωνία'; GefyraStatus = $c.Statuses.Open }) $LockSnap $c
+            } finally {
+                if ($null -ne $lockStream) { $lockStream.Dispose() }
+                $releasedTs = [System.Diagnostics.Stopwatch]::GetTimestamp()
             }
-            $w1RelTs = [long]([regex]::Match($w1OutText, 'W1:RELEASED:(\\d+)').Groups[1].Value)
-            $w2AcqTs = [long]([regex]::Match($w2OutText, 'W2:ACQUIRED:(\\d+)').Groups[1].Value)
-            if ($w1RelTs -le 0 -or $w2AcqTs -le 0 -or $w2AcqTs -le $w1RelTs) {
-                throw "Mutex ordering violated: W1:RELEASED=$w1RelTs vs W2:ACQUIRED=$w2AcqTs"
-            }
-        } finally {
-            $pw1.Dispose()
-            $pw2.Dispose()
+            return @{ Done = $true; AcquiredTs = $acquiredTs; ReleasedTs = $releasedTs }
+        }).AddArgument('${manifestLiteral}').AddArgument($lockSnap).AddArgument($lockLogs).AddArgument($evtHold).AddArgument($evtRelease)
+        $ar1 = $ps1.BeginInvoke()
+        $ar2 = $ps2.BeginInvoke()
+        $w1Res = @($ps1.EndInvoke($ar1))
+        $w2Res = @($ps2.EndInvoke($ar2))
+        if ($ps1.HadErrors -or $ps2.HadErrors) {
+            throw "Lock workers failed: w1=$($ps1.Streams.Error -join '; ') w2=$($ps2.Streams.Error -join '; ')"
+        }
+        $w1Data = $w1Res[-1]
+        $w2Data = $w2Res[-1]
+        if ($null -eq $w1Data -or $null -eq $w2Data -or -not $w1Data.Done -or -not $w2Data.Done) {
+            throw 'Lock workers did not report completion'
+        }
+        $w1RelTs = [long]$w1Data.ReleasedTs
+        $w2AcqTs = [long]$w2Data.AcquiredTs
+        if ($w1RelTs -le 0 -or $w2AcqTs -le 0 -or $w2AcqTs -le $w1RelTs) {
+            throw "Mutex ordering violated: W1:RELEASED=$w1RelTs vs W2:ACQUIRED=$w2AcqTs"
         }
     } finally {
-        $evtStart.Dispose()
+        $ps1.Dispose()
+        $ps2.Dispose()
+        $rs1.Dispose()
+        $rs2.Dispose()
         $evtHold.Dispose()
         $evtRelease.Dispose()
     }

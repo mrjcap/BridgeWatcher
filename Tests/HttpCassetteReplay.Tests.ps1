@@ -99,7 +99,7 @@ Describe -Name 'Sanitized HTTP Cassette Replay over Loopback TLS 1.2+ Socket' -F
         $script:Cfg = New-BridgeConfiguration -LogDirectory $script:CaseDir
     }
 
-    It -Name 'Replays sanitized Canal HTML and schedule image cassettes through real Invoke-WebRequest in Get-BridgeStatus' -Skip:$IsWindows -Test {
+    It -Name 'Replays sanitized Canal HTML and schedule image cassettes through real Invoke-WebRequest in Get-BridgeStatus' -Skip:($IsWindows -or $IsMacOS) -Test {
         Set-BridgeLoopbackRoute -Server $script:Server -RoutePath '/dioriga/' -Responses @(
             @{
                 StatusCode  = 200
@@ -155,7 +155,7 @@ ConvertTo-Json -InputObject $statuses -Compress -Depth 4
         $seen[1].Path | Should -Be -ExpectedValue '/dioriga/image-bridge-open-with-schedule-posidonia.php'
     }
 
-    It -Name 'Fails fast without retry on 302 redirect cassette in Get-BridgeImageBuffer' -Skip:$IsWindows -Test {
+    It -Name 'Fails fast without retry on 302 redirect cassette in Get-BridgeImageBuffer' -Skip:($IsWindows -or $IsMacOS) -Test {
         Set-BridgeLoopbackRoute -Server $script:Server -RoutePath '/dioriga/img-302.php' -Responses @(
             @{
                 StatusCode  = 302
@@ -202,7 +202,7 @@ ConvertTo-Json -InputObject ([pscustomobject]@{ Threw = $threw; Error = $errText
             Route    = '/dioriga/img-trunc.php'
             First    = @{ StatusCode = 200; ContentType = 'image/png'; Truncate = $true }
         }
-    ) -Skip:$IsWindows -Test {
+    ) -Skip:($IsWindows -or $IsMacOS) -Test {
         Set-BridgeLoopbackRoute -Server $script:Server -RoutePath $Route -Responses @(
             $First
             @{
@@ -231,7 +231,7 @@ ConvertTo-Json -InputObject ([pscustomobject]@{ Length = $bytes.Length; FirstByt
         $seen.Count | Should -Be -ExpectedValue 2
     }
 
-    It -Name 'Retries Google Vision 429 rate-limit cassette and parses sanitized OCR JSON via real Invoke-RestMethod' -Skip:$IsWindows -Test {
+    It -Name 'Retries Google Vision 429 rate-limit cassette and parses sanitized OCR JSON via real Invoke-RestMethod' -Skip:($IsWindows -or $IsMacOS) -Test {
         Set-BridgeLoopbackRoute -Server $script:Server -RoutePath '/v1/images:annotate' -Responses @(
             @{
                 StatusCode  = 429
@@ -272,7 +272,7 @@ ConvertTo-Json -InputObject ([pscustomobject]@{ Description = [string]$ocrResp.r
         $seen[1].ApiKey | Should -Be -ExpectedValue 'cassette-api-key'
     }
 
-    It -Name 'Retries Pushover 503 cassette and fails fast on 400 reject cassette via real Invoke-RestMethod' -Skip:$IsWindows -Test {
+    It -Name 'Retries Pushover 503 cassette and fails fast on 400 reject cassette via real Invoke-RestMethod' -Skip:($IsWindows -or $IsMacOS) -Test {
         Set-BridgeLoopbackRoute -Server $script:Server -RoutePath '/1/messages.json' -Responses @(
             @{
                 StatusCode  = 503

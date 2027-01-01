@@ -50,10 +50,14 @@ const STEP_HANDLERS = {
   StartFilebeat: (to) => (to.fbState === 'Rejected' ? 'plaintext Elasticsearch blocked' : 'Filebeat sidecar starts')
 };
 
-export const step = (action, _from, to) => (
-  Object.hasOwn(STEP_LABELS_FALLBACK, action) ? STEP_LABELS_FALLBACK[action] : (
-    Object.hasOwn(STEP_HANDLERS, action) ? STEP_HANDLERS[action](to) : action
-  )
-);
+export const step = (action, _from, to) => {
+  if (Object.hasOwn(STEP_LABELS_FALLBACK, action)) {
+    return STEP_LABELS_FALLBACK[action];
+  }
+  if (Object.hasOwn(STEP_HANDLERS, action)) {
+    return STEP_HANDLERS[action](to);
+  }
+  return action;
+};
 
 const STEP_LABELS_FALLBACK = {};

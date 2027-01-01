@@ -250,10 +250,16 @@ Describe -Name 'Module function name guardrails' -Fixture {
 
         $gitExe = (Get-Command -Name git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         if ($IsWindows) {
+            $fakeBinDir = Join-Path -Path $script:FixtureDir -ChildPath 'fake-bin'
+            $null = New-Item -ItemType Directory -Path $fakeBinDir -Force
+            $gitPosix = ($gitExe -replace '\\', '/') -replace '^([A-Za-z]):/', { "/$($_.Groups[1].Value.ToLowerInvariant())/" }
+            $gitShim = "#!/usr/bin/env bash`nexec '$gitPosix' `"`$@`"`n"
+            [System.IO.File]::WriteAllText((Join-Path -Path $fakeBinDir -ChildPath 'git'), $gitShim, [System.Text.UTF8Encoding]::new($false))
             $gitDir = Split-Path -Path $gitExe -Parent
             $bashDir = Split-Path -Path $script:BashExe -Parent
             $gitBinDir = Join-Path -Path (Split-Path -Path (Split-Path -Path $bashDir -Parent) -Parent) -ChildPath 'bin'
-            $noPwshPath = (@($gitDir, $bashDir, $gitBinDir) | Where-Object -FilterScript { (Test-Path -LiteralPath $_) -and -not (Test-Path -LiteralPath (Join-Path -Path $_ -ChildPath 'pwsh.exe')) }) -join [IO.Path]::PathSeparator
+            $extraDirs = @($gitDir, $bashDir, $gitBinDir) | Where-Object -FilterScript { (Test-Path -LiteralPath $_) -and -not (Test-Path -LiteralPath (Join-Path -Path $_ -ChildPath 'pwsh.exe')) -and -not (Test-Path -LiteralPath (Join-Path -Path $_ -ChildPath 'pwsh')) }
+            $noPwshPath = (@($fakeBinDir) + @($extraDirs)) -join [IO.Path]::PathSeparator
         } else {
             $fakeBinDir = Join-Path -Path $script:FixtureDir -ChildPath 'fake-bin'
             $null = New-Item -ItemType Directory -Path $fakeBinDir -Force

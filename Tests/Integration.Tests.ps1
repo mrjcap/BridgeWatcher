@@ -52,7 +52,7 @@ Describe -Name "Integration - Live Bridge HTML Parsing" -Tag 'Integration' -Fixt
         }
 
         if ($useOfflineFixture) {
-            if ($IsWindows) {
+            if ($IsWindows -or $IsMacOS) {
                 $htmlResultData = [System.IO.File]::ReadAllText((Join-Path -Path $PSScriptRoot -ChildPath 'E2E/fixtures/dioriga.html'), [System.Text.Encoding]::UTF8)
             } else {
                 . (Join-Path -Path $PSScriptRoot -ChildPath 'TestHelper.ps1')

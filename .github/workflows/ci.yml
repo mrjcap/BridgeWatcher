@@ -775,8 +775,13 @@ jobs:
           echo "merge-shards: ${MERGE_OUTCOME}"
           echo "Aggregator execution: ${elapsed}s"
           failed=0
-          if [ "$STATIC_RESULT" != "success" ] || [ "$UNIT_RESULT" != "success" ] || [ "$STATIC_TESTS_RESULT" != "success" ] || [ "$INTEGRATION_RESULT" != "success" ] || [ "$CROSS_PLATFORM_RESULT" != "success" ] || [ "$MERGE_OUTCOME" != "success" ]; then
+          ok="success"
+          for res in "$STATIC_RESULT" "$UNIT_RESULT" "$STATIC_TESTS_RESULT" "$INTEGRATION_RESULT" "$CROSS_PLATFORM_RESULT" "$MERGE_OUTCOME"; do
+            if [ "$res" != "$ok" ]; then
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
             echo "::error::One or more required PowerShell CI checks did not succeed (static=${STATIC_RESULT}, unit=${UNIT_RESULT}, static_tests=${STATIC_TESTS_RESULT}, integration=${INTEGRATION_RESULT}, cross_platform=${CROSS_PLATFORM_RESULT}, merge=${MERGE_OUTCOME})."
-            failed=1
           fi
           exit "$failed"

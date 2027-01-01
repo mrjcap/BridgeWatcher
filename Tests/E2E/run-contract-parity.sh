@@ -190,6 +190,22 @@ output.logstash:
   hosts: ["siem.example.test:5044"]
 YAML
   chmod 0644 "$WORK/es-disabled.yml"
+  cat > "$WORK/filebeat-05.sh" <<'FB05'
+set -euo pipefail
+shim_dir="$(mktemp -d)"
+trap 'rm -rf "$shim_dir"' EXIT
+cat > "$shim_dir/filebeat" <<'SH'
+#!/usr/bin/env bash
+if [[ "${1-}" == "export" ]]; then
+  exec /usr/share/filebeat/filebeat "$@"
+fi
+printf "FILEBEAT_EXEC_OK\n"
+SH
+chmod +x "$shim_dir/filebeat"
+out="$(PATH="$shim_dir:$PATH" bash /usr/share/filebeat/start-filebeat.sh)"
+[[ "$out" == "FILEBEAT_EXEC_OK" ]]
+FB05
+  chmod 0755 "$WORK/filebeat-05.sh"
   rc=0
   out=$(timeout 30 docker run --rm --user root --read-only \
     --security-opt no-new-privileges:true --cap-drop ALL \
@@ -197,22 +213,9 @@ YAML
     -v "$WORK/es-disabled.yml:/usr/share/filebeat/filebeat.yml:ro" \
     -v "$ROOT/Docker/check-endpoint.sh:/usr/share/filebeat/check-endpoint.sh:ro" \
     -v "$ROOT/Docker/start-filebeat.sh:/usr/share/filebeat/start-filebeat.sh:ro" \
+    -v "$WORK/filebeat-05.sh:/tmp/filebeat-05.sh:ro" \
     -e ELASTICSEARCH_PROTOCOL=http \
-    --entrypoint bash "$FILEBEAT_IMAGE" -c '
-      set -euo pipefail
-      shim_dir="$(mktemp -d)"
-      trap "rm -rf \"$shim_dir\"" EXIT
-      cat > "$shim_dir/filebeat" <<'"'"'SH'"'"'
-#!/usr/bin/env bash
-if [[ "${1-}" == "export" ]]; then
-  exec /usr/share/filebeat/filebeat "$@"
-fi
-printf "FILEBEAT_EXEC_OK\n"
-SH
-      chmod +x "$shim_dir/filebeat"
-      out="$(PATH="$shim_dir:$PATH" bash /usr/share/filebeat/start-filebeat.sh)"
-      [[ "$out" == "FILEBEAT_EXEC_OK" ]]
-    ' 2>&1) || rc=$?
+    --entrypoint bash "$FILEBEAT_IMAGE" /tmp/filebeat-05.sh 2>&1) || rc=$?
   record_result "$rc" "Filebeat-05: real start-filebeat.sh allows output.elasticsearch.enabled=false" "$out"
 
   cat > "$WORK/scalar-es.yml" <<'YAML'
