@@ -37,6 +37,43 @@ function Assert-BridgePushoverResponse {
 
 <#
 .SYNOPSIS
+Waits with exponential backoff and jitter before retrying a transient Pushover request failure.
+
+.DESCRIPTION
+Disposes any attached HTTP error response, rethrows fatal HTTP/rejection or final-attempt errors, and sleeps using Retry-After or bounded exponential backoff.
+
+.PARAMETER CaughtError
+The ErrorRecord caught during the request attempt.
+
+.PARAMETER Attempt
+One-based current retry attempt index.
+
+.PARAMETER MaxRetries
+Maximum number of retry attempts.
+#>
+function Invoke-BridgePushoverRetryWait {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][ValidateNotNull()][System.Management.Automation.ErrorRecord]$CaughtError,
+        [Parameter(Mandatory)][int]$Attempt,
+        [Parameter(Mandatory)][int]$MaxRetries
+    )
+
+    $errInfo = Get-BridgeHttpExceptionInfo -Exception $CaughtError.Exception -FatalStatusCodes @(300, 301, 302, 303, 307, 308, 400, 401, 403, 404, 413, 422, 429)
+    $isFatalRejection = $errInfo.IsFatal -or ($CaughtError.Exception.Data['BridgePushoverFatal'] -eq $true)
+    try {
+        if ($isFatalRejection -or $Attempt -eq $MaxRetries) { return $false }
+        $baseSleep = if ($null -ne $errInfo.RetryAfterSeconds) { [Math]::Min(60, [int]$errInfo.RetryAfterSeconds) } else { [Math]::Pow(2, $Attempt) }
+        Start-Sleep -Seconds ($baseSleep + (Get-Random -Minimum 0 -Maximum 3))
+        return $true
+    } finally {
+        if ($errInfo.Response -is [System.IDisposable]) { $errInfo.Response.Dispose() }
+    }
+}
+
+<#
+.SYNOPSIS
 Αποστέλλει αίτημα ειδοποίησης στο API του Pushover.
 
 .DESCRIPTION
@@ -82,13 +119,17 @@ function Send-BridgePushoverRequest {
     try {
         Write-Verbose -Message "📲 Αποστολή ειδοποίησης Pushover (Τίτλος: $($Payload['title']))..."
 
+        $effectiveTimeout = [Math]::Max(1, [int]$Configuration.Defaults.HttpRequestTimeout)
         $invokeRestMethodSplat = @{
-            Method             = 'Post'
-            Uri                = $pushoverApiUrl
-            Body               = $Payload
-            TimeoutSec         = $Configuration.Defaults.HttpRequestTimeout
-            MaximumRedirection = 0
-            ErrorAction        = 'Stop'
+            Method                  = 'Post'
+            Uri                     = $pushoverApiUrl
+            Body                    = $Payload
+            TimeoutSec              = $effectiveTimeout
+            OperationTimeoutSeconds = $effectiveTimeout
+            MaximumRedirection      = 0
+            Debug                   = $false
+            Verbose                 = $false
+            ErrorAction             = 'Stop'
         }
         $maxRetries = 3
         $result = $null
@@ -98,28 +139,19 @@ function Send-BridgePushoverRequest {
                 Assert-BridgePushoverResponse -Response $result
                 break
             } catch {
-                $errInfo = Get-BridgeHttpExceptionInfo -Exception $_.Exception -FatalStatusCodes @(400, 401, 403, 404)
-                $response = $errInfo.Response
-                $isFatalRejection = $errInfo.IsFatal -or ($_.Exception.Data['BridgePushoverFatal'] -eq $true)
-                try {
-                    if ($isFatalRejection -or $i -eq $maxRetries) { throw }
-                    $baseSleep = [Math]::Pow(2, $i)
-                    $jitter = Get-Random -Minimum 0 -Maximum 3
-                    Start-Sleep -Seconds ($baseSleep + $jitter)
-                } finally {
-                    if ($response -is [System.IDisposable]) { $response.Dispose() }
-                }
+                if (-not (Invoke-BridgePushoverRetryWait -CaughtError $_ -Attempt $i -MaxRetries $maxRetries)) { throw }
             }
         }
     } catch {
+        $safeMsg = Format-BridgeSafeErrorMessage -Message ([string]$_.Exception.Message) -BaseUrl $Configuration.Urls.BaseImage
         $writeBridgeLogSplat = @{
             Stage         = $errorStage
-            Message       = "$errorMessagePrefix`: $($_.Exception.Message)"
+            Message       = "$errorMessagePrefix`: $safeMsg"
             Level         = $warningLevel
             WarningPrefix = 'Pushover request error log write failed'
         }
         Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
-        $errorRecord = [System.Management.Automation.ErrorRecord]::new($_.Exception, 'PushoverSendFailure', [System.Management.Automation.ErrorCategory]::ConnectionError, $null)
+        $errorRecord = [System.Management.Automation.ErrorRecord]::new([System.Exception]::new($safeMsg, $_.Exception), 'PushoverSendFailure', [System.Management.Automation.ErrorCategory]::ConnectionError, $null)
         $PSCmdlet.ThrowTerminatingError($errorRecord)
     }
 

@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Filebeat normalizes dotted and nested configuration keys when exporting.
 config=$(filebeat export config --strict.perms=false)
 es_check=$(printf '%s\n' "$config" | awk '
+  function check_host(raw,   h) {
+    h = tolower(raw)
+    gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/, "", h)
+    if (h == "") { return }
+    host_count++
+    if (h ~ /:\/\//) {
+      if (h !~ /^https:\/\//) { insecure = 1 }
+    } else {
+      has_schemeless_host = 1
+    }
+  }
   /^output:$/ { in_output = 1; next }
   in_output && /^[^ ]/ { in_output = 0; in_elasticsearch = 0; in_hosts = 0 }
   in_output && /^  [^ ]/ {
@@ -30,33 +40,20 @@ es_check=$(printf '%s\n' "$config" | awk '
       gsub(/^\[|\][[:space:]]*$/, "", rest)
       n = split(rest, items, ",")
       for (i = 1; i <= n; i++) {
-        h = tolower(items[i])
-        gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/, "", h)
-        if (h == "") { continue }
-        host_count++
-        if (h ~ /:\/\//) {
-          if (h !~ /^https:\/\//) { insecure = 1 }
-        } else {
-          has_schemeless_host = 1
-        }
+        check_host(items[i])
       }
+    } else if (rest != "") {
+      in_hosts = 0
+      check_host(rest)
     } else {
       in_hosts = 1
     }
     next
   }
-  in_output && in_elasticsearch && in_hosts && /^    -[[:space:]]+/ {
-    h = tolower($0)
-    sub(/^    -[[:space:]]+/, "", h)
-    gsub(/^["'\'']|["'\''][[:space:]]*$|[[:space:]]*$/, "", h)
-    if (h != "") {
-      host_count++
-      if (h ~ /:\/\//) {
-        if (h !~ /^https:\/\//) { insecure = 1 }
-      } else {
-        has_schemeless_host = 1
-      }
-    }
+  in_output && in_elasticsearch && in_hosts && /^    [[:space:]]*-[[:space:]]+/ {
+    raw = $0
+    sub(/^    [[:space:]]*-[[:space:]]+/, "", raw)
+    check_host(raw)
     next
   }
   in_output && in_elasticsearch && /^    [^ -]/ { in_hosts = 0 }

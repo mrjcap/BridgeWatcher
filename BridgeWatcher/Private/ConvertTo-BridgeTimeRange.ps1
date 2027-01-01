@@ -1,7 +1,9 @@
-﻿$script:OcrTokenRegex = [regex]::new('\d+/\d+/\d+\s+\d+:\d+(?::\d+)*', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:OcrRangeRegex = [regex]::new('(?i)(?<From>\d+/\d+/\d+\s+\d+:\d+(?::\d+)*)\s*(?:[-–—]|έως|εως|μέχρι|μεχρι|to)\s*(?<To>\d+/\d+/\d+\s+\d+:\d+(?::\d+)*)', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:OcrWhitespaceRegex = [regex]::new('\s+', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:OcrDateFormats = [string[]]@('dd/MM/yyyy HH:mm', 'dd/MM/yyyy HH:mm:ss')
+﻿$script:OcrRegexOpts = [System.Text.RegularExpressions.RegexOptions]::Compiled -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant -bor [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+$script:OcrRegexTimeout = [TimeSpan]::FromSeconds(1)
+$script:OcrTokenRegex = [regex]::new('[0-9]{1,4}/[0-9]{1,4}/[0-9]{1,6}\s+[0-9]{1,4}:[0-9]{1,4}(?::[0-9]{1,4}){0,2}', $script:OcrRegexOpts, $script:OcrRegexTimeout)
+$script:OcrRangeRegex = [regex]::new('(?<From>[0-9]{1,4}/[0-9]{1,4}/[0-9]{1,6}\s+[0-9]{1,4}:[0-9]{1,4}(?::[0-9]{1,4}){0,2})\s*(?:[-–—]|έω[ςσΣ]|εω[ςσΣ]|μέχρι|μεχρι|to)\s*(?<To>[0-9]{1,4}/[0-9]{1,4}/[0-9]{1,6}\s+[0-9]{1,4}:[0-9]{1,4}(?::[0-9]{1,4}){0,2})', $script:OcrRegexOpts, $script:OcrRegexTimeout)
+$script:OcrWhitespaceRegex = [regex]::new('\s+', $script:OcrRegexOpts, $script:OcrRegexTimeout)
+$script:OcrDateFormats = [string[]]@('dd/MM/yyyy HH:mm', 'dd/MM/yyyy HH:mm:ss', 'd/M/yyyy H:mm', 'd/M/yyyy H:mm:ss')
 
 <#
 .SYNOPSIS
@@ -27,7 +29,10 @@ function ConvertTo-BridgeTimeRange {
         [string[]]$Lines
     )
     try {
-        $text = $Lines -join ' '
+        $text = ($Lines -join ' ').Normalize([System.Text.NormalizationForm]::FormKC)
+        if ($text.Length -gt 65536) {
+            $text = $text.Substring(0, 65536)
+        }
 
         $bmatches = $script:OcrTokenRegex.Matches($text)
 
@@ -68,10 +73,16 @@ function ConvertTo-BridgeTimeRange {
             $to = $date2
         }
 
+        $closedFor = $to - $from
+        if ($closedFor.TotalDays -gt 30) {
+            Write-Warning -Message "Αποτυχία ανάλυσης ημερομηνιών OCR: μη ρεαλιστική διάρκεια ($([Math]::Round($closedFor.TotalDays, 1)) ημέρες)."
+            return $null
+        }
+
         return [PSCustomObject]@{
             From      = $from
             To        = $to
-            ClosedFor = $to - $from
+            ClosedFor = $closedFor
         }
     }
     catch {

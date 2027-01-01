@@ -589,10 +589,56 @@ jobs:
           echo "Integration tests setup: ${SETUP_S}s (cache_hit=${CACHE_HIT})"
           echo "Integration tests execution: ${elapsed}s"
 
+  cross-platform-tests:
+    name: Cross-Platform Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup PowerShell
+        uses: milliewalky/setup-pwsh@111b66da66b9e4c068052ed1ae34fcbeb9adcf36 # v1
+        with:
+          tag: 'v${{ env.POWERSHELL_VERSION }}'
+
+      - name: Install pinned Pester and PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          foreach ($m in @(
+            @{ Name = 'Pester'; RequiredVersion = $env:PESTER_VERSION }
+            @{ Name = 'PSScriptAnalyzer'; RequiredVersion = $env:PSSA_VERSION }
+          )) {
+            if (-not (Get-Module -ListAvailable -Name $m.Name | Where-Object { $_.Version -eq [version]$m.RequiredVersion })) {
+              Install-Module -Name $m.Name -RequiredVersion $m.RequiredVersion -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
+            }
+          }
+
+      - name: Run full PowerShell test suite (Coverage and Static)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($IsWindows) {
+            & ./scripts/Invoke-TestSuite.ps1 -TestPartition Coverage -RunAllShardsInParallel -ShardCount 2 -Workers 2 -SkipCoverage -TestResultOutputPath './xp-cov.xml'
+          } else {
+            & ./scripts/Invoke-TestSuite.ps1 -TestPartition Coverage -RunAllShardsInParallel -ShardCount 2 -Workers 2 -CoverageThreshold 100 -CoverageOutputPath './xp-coverage.xml' -TestResultOutputPath './xp-cov.xml'
+          }
+          & ./scripts/Invoke-TestSuite.ps1 -TestPartition Static -RunAllShardsInParallel -ShardCount 2 -Workers 2 -SkipCoverage -TestResultOutputPath './xp-static.xml'
+
   test:
     name: Test on ubuntu-26.04 with PowerShell
     runs-on: ubuntu-26.04
-    needs: [static-checks, unit-tests, static-tests, integration-tests]
+    needs: [static-checks, unit-tests, static-tests, integration-tests, cross-platform-tests]
     if: always()
     permissions:
       contents: read
@@ -714,6 +760,7 @@ jobs:
           UNIT_RESULT: ${{ needs.unit-tests.result }}
           STATIC_TESTS_RESULT: ${{ needs.static-tests.result }}
           INTEGRATION_RESULT: ${{ needs.integration-tests.result }}
+          CROSS_PLATFORM_RESULT: ${{ needs.cross-platform-tests.result }}
           MERGE_OUTCOME: ${{ steps.merge_shards.outcome }}
           JOB_START: ${{ steps.timing.outputs.job_start }}
         run: |
@@ -724,11 +771,17 @@ jobs:
           echo "unit-tests: ${UNIT_RESULT}"
           echo "static-tests: ${STATIC_TESTS_RESULT}"
           echo "integration-tests: ${INTEGRATION_RESULT}"
+          echo "cross-platform-tests: ${CROSS_PLATFORM_RESULT}"
           echo "merge-shards: ${MERGE_OUTCOME}"
           echo "Aggregator execution: ${elapsed}s"
           failed=0
-          if [ "$STATIC_RESULT" != "success" ] || [ "$UNIT_RESULT" != "success" ] || [ "$STATIC_TESTS_RESULT" != "success" ] || [ "$INTEGRATION_RESULT" != "success" ] || [ "$MERGE_OUTCOME" != "success" ]; then
-            echo "::error::One or more required PowerShell CI checks did not succeed (static=${STATIC_RESULT}, unit=${UNIT_RESULT}, static_tests=${STATIC_TESTS_RESULT}, integration=${INTEGRATION_RESULT}, merge=${MERGE_OUTCOME})."
-            failed=1
+          ok="success"
+          for res in "$STATIC_RESULT" "$UNIT_RESULT" "$STATIC_TESTS_RESULT" "$INTEGRATION_RESULT" "$CROSS_PLATFORM_RESULT" "$MERGE_OUTCOME"; do
+            if [ "$res" != "$ok" ]; then
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::One or more required PowerShell CI checks did not succeed (static=${STATIC_RESULT}, unit=${UNIT_RESULT}, static_tests=${STATIC_TESTS_RESULT}, integration=${INTEGRATION_RESULT}, cross_platform=${CROSS_PLATFORM_RESULT}, merge=${MERGE_OUTCOME})."
           fi
           exit "$failed"

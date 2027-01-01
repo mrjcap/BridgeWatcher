@@ -65,6 +65,13 @@ jobs:
           set -euo pipefail
           node spec/verify.mjs --all
 
+      - name: Verify POSIX crash-barrier fsync ordering under strace
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends strace
+          bash Tests/E2E/run-durability-strace.sh --negative-control
+
   contract-parity:
     name: Real-Container Contract Parity
     runs-on: ubuntu-26.04

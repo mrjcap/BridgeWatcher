@@ -223,6 +223,12 @@ jobs:
         run: |
           Write-Verbose "Publishing module to PowerShell Gallery..."
 
+          $actualManifestVersion = [string](Import-PowerShellDataFile -Path './BridgeWatcher/BridgeWatcher.psd1').ModuleVersion
+          if ($actualManifestVersion -ne $env:NEXT_VERSION) {
+            Write-Error "Refusing to publish: BridgeWatcher.psd1 version '$actualManifestVersion' does not match target '$env:NEXT_VERSION'."
+            exit 1
+          }
+
           if ($env:DRY_RUN -eq 'true') {
             Write-Verbose " DRY RUN MODE - Skipping actual publish"
 

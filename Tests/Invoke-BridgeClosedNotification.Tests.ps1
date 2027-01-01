@@ -147,7 +147,7 @@ Describe -Name 'Invoke-BridgeClosedNotification' -Fixture {
             Should -Invoke -CommandName Send-BridgePushover -Times 1 -Exactly
         }
 
-        It -Name 'Keeps an empty OCR result retryable and sends only one fallback for the same image' -Test {
+        It -Name 'Preserves ImageHash on empty OCR result to avoid infinite retries and sends only one fallback for the same image' -Test {
             Mock -CommandName Invoke-BridgeOCRGoogleCloud -MockWith { $null }
             Mock -CommandName Send-BridgePushover -MockWith {}
             $entry = @{
@@ -166,10 +166,37 @@ Describe -Name 'Invoke-BridgeClosedNotification' -Fixture {
             }
 
             Invoke-BridgeClosedNotification @call
-            $entry.ImageHash | Should -BeNullOrEmpty
+            $entry.ImageHash | Should -BeExactly -ExpectedValue 'unchanged'
             $entry.FallbackNotifiedImageHash | Should -BeExactly -ExpectedValue 'unchanged'
 
-            $entry.ImageHash = 'unchanged'
+            Invoke-BridgeClosedNotification @call
+            Should -Invoke -CommandName Invoke-BridgeOCRGoogleCloud -Times 2 -Exactly
+            Should -Invoke -CommandName Send-BridgePushover -Times 1 -Exactly
+        }
+
+        It -Name 'Clears ImageHash on transient OCR failure for retry while sending only one fallback for the same image' -Test {
+            Mock -CommandName Invoke-BridgeOCRGoogleCloud -MockWith { throw [System.Net.Http.HttpRequestException]::new('Transient 503') }
+            Mock -CommandName Send-BridgePushover -MockWith {}
+            $entry = @{
+                GefyraName   = 'Ισθμία'
+                GefyraStatus = 'Κλειστή με πρόγραμμα'
+                ImageUrl     = 'https://example.com/schedule.jpg'
+                ImageHash    = 'transient-hash'
+            }
+            $fixtureKey = 'dummy-key'
+            $call = @{
+                Configuration = $script:Config
+                CurrentState  = @($entry)
+                ApiKey        = $fixtureKey
+                PoUserKey     = $fixtureKey
+                PoApiKey      = $fixtureKey
+            }
+
+            Invoke-BridgeClosedNotification @call
+            $entry.ImageHash | Should -BeNullOrEmpty
+            $entry.FallbackNotifiedImageHash | Should -BeExactly -ExpectedValue 'transient-hash'
+
+            $entry.ImageHash = 'transient-hash'
             Invoke-BridgeClosedNotification @call
             Should -Invoke -CommandName Invoke-BridgeOCRGoogleCloud -Times 2 -Exactly
             Should -Invoke -CommandName Send-BridgePushover -Times 1 -Exactly
@@ -504,7 +531,7 @@ Describe -Name 'Invoke-BridgeClosedNotification' -Fixture {
         }
 
         It -Name 'Still delivers the OCR fallback alert and records FallbackNotifiedImageHash when error logging fails' -Test {
-            Mock -CommandName Invoke-BridgeOCRGoogleCloud -MockWith { return $null }
+            Mock -CommandName Invoke-BridgeOCRGoogleCloud -MockWith { throw [System.Net.Http.HttpRequestException]::new('Transient OCR outage') }
             Mock -CommandName Send-BridgePushover -MockWith {}
             Mock -CommandName Write-BridgeLog -MockWith {}
             Mock -CommandName Write-BridgeLog -ParameterFilter { $Stage -eq 'Σφάλμα' } -MockWith {

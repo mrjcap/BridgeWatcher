@@ -1,11 +1,98 @@
-﻿$script:InfoPhpImagePattern = 'info\.php\?\d+'
-$script:ScheduleImageSrcPattern = '(?:^|/)image-bridge-open-with-schedule[^/?#]*\.php(?:[?#]|$)'
+﻿$script:StatusHtmlRegexOpts = [System.Text.RegularExpressions.RegexOptions]::Compiled -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant -bor [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+$script:StatusHtmlRegexTimeout = [TimeSpan]::FromSeconds(2)
+$script:InfoPhpImageRegex = [regex]::new('(?:^|/)info\.php(?:\?\d+)?(?:$|[?#])', $script:StatusHtmlRegexOpts, $script:StatusHtmlRegexTimeout)
+$script:ScheduleImageSrcRegex = [regex]::new('(?:^|/)image-bridge-open-with-schedule[^/?#]*\.php(?:[?#]|$)', $script:StatusHtmlRegexOpts, $script:StatusHtmlRegexTimeout)
 $script:StatusPatternStrings = @{
-    Maintenance        = 'image-bridge-close-for-maintenance\.php(\?\d+)?'
-    SchedulePoseidonia = 'image-bridge-open-with-schedule-posidonia\.php(\?\d+)?'
-    ScheduleIsthmia    = 'image-bridge-open-with-schedule-isthmia\.php(\?\d+)?'
-    AlwaysClose        = 'image-bridge-always-close\.php(\?\d+)?'
-    OpenNoSchedule     = 'image-bridge-open-no-schedule\.php(\?\d+)?'
+    Maintenance        = '(?:^|/)image-bridge-close-for-maintenance\.php(?:[?#]|$)'
+    SchedulePoseidonia = '(?:^|/)image-bridge-open-with-schedule-posidonia\.php(?:[?#]|$)'
+    ScheduleIsthmia    = '(?:^|/)image-bridge-open-with-schedule-isthmia\.php(?:[?#]|$)'
+    AlwaysClose        = '(?:^|/)image-bridge-always-close\.php(?:[?#]|$)'
+    OpenNoSchedule     = '(?:^|/)image-bridge-open-no-schedule\.php(?:[?#]|$)'
+}
+
+<#
+.SYNOPSIS
+Checks whether an extracted image source shares the configured BaseImage origin.
+
+.DESCRIPTION
+Accepts relative URLs and absolute HTTPS URLs whose host and port match BaseImage, rejecting untrusted third-party origins before status matching.
+
+.PARAMETER Src
+The extracted image src attribute value.
+
+.PARAMETER BaseUrl
+The configured BaseImage URL.
+#>
+function Test-BridgeCandidateImageOrigin {
+    param (
+        [string]$Src,
+        [string]$BaseUrl
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Src)) {
+        return $false
+    }
+    $baseUri = $null
+    if (-not [uri]::TryCreate($BaseUrl.TrimEnd('/') + '/', [UriKind]::Absolute, [ref]$baseUri)) {
+        return $true
+    }
+    $candidateUri = $null
+    if (-not [uri]::TryCreate($baseUri, $Src, [ref]$candidateUri)) {
+        return $false
+    }
+    if ($candidateUri.Scheme -ne 'https' -or -not [string]::IsNullOrEmpty($candidateUri.UserInfo)) {
+        return $false
+    }
+    $baseHost = $baseUri.DnsSafeHost.ToLowerInvariant()
+    $candHost = $candidateUri.DnsSafeHost.ToLowerInvariant()
+    $hostMatches = ($candHost -ceq $baseHost) -or ($baseHost.StartsWith('www.') -and $candHost -ceq $baseHost.Substring(4))
+    return $hostMatches -and ($candidateUri.Port -eq $baseUri.Port)
+}
+
+<#
+.SYNOPSIS
+Filters candidate bridge images to trusted origin entries and detects info/schedule indicators.
+
+.DESCRIPTION
+Discards cross-origin image tags unless they contain an @ credential signal (which downstream validation must reject) and returns trusted entries, queryless paths, and info/schedule flags.
+
+.PARAMETER BridgeImages
+The bridge image entries extracted from a location panel.
+
+.PARAMETER BaseUrl
+Optional BaseImage URL used for origin filtering.
+
+.OUTPUTS
+[hashtable]
+#>
+function Get-BridgeTrustedImageCandidate {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param (
+        [Parameter()][AllowNull()][AllowEmptyCollection()][object[]]$BridgeImages = @(),
+        [Parameter()][AllowNull()][AllowEmptyString()][string]$BaseUrl = ''
+    )
+
+    $hasInfo = $false
+    $hasSchedule = $false
+    $trustedImages = [System.Collections.Generic.List[object]]::new()
+    $trustedPaths = [System.Collections.Generic.List[string]]::new()
+    foreach ($entry in @($BridgeImages)) {
+        $s = [string]$entry.src
+        $keepForCheck = $s.Contains('@') -or [string]::IsNullOrEmpty($BaseUrl) -or (Test-BridgeCandidateImageOrigin -Src $s -BaseUrl $BaseUrl)
+        if (-not $keepForCheck) { continue }
+        $trustedImages.Add($entry)
+        $qIdx = $s.IndexOfAny([char[]]@('?', '#'))
+        $trustedPaths.Add($(if ($qIdx -ge 0) { $s.Substring(0, $qIdx) } else { $s }))
+        if ($script:InfoPhpImageRegex.IsMatch($s)) { $hasInfo = $true }
+        if ($script:ScheduleImageSrcRegex.IsMatch($s)) { $hasSchedule = $true }
+    }
+    return @{
+        Images      = $trustedImages
+        Paths       = $trustedPaths
+        HasInfo     = $hasInfo
+        HasSchedule = $hasSchedule
+    }
 }
 
 <#
@@ -13,42 +100,34 @@ $script:StatusPatternStrings = @{
 Matches bridge images against ordered status patterns and detects auxiliary info and schedule images in one call.
 
 .DESCRIPTION
-Scans BridgeImages for info.php and schedule image flags while locating the first matching status pattern without per-pattern helper calls.
+Filters candidate images by BaseUrl origin when supplied, extracts URI path portions before matching basename-anchored status patterns, and checks info.php and schedule image flags.
 
 .PARAMETER BridgeImages
 The bridge image entries extracted from a location panel.
 
 .PARAMETER StatusPatterns
 Ordered map of localized status labels to regex pattern strings.
+
+.PARAMETER BaseUrl
+Optional BaseImage URL used to discard cross-origin image tags before status matching.
 #>
 function Find-BridgeStatusPatternMatch {
     param (
         [object[]]$BridgeImages,
-        [System.Collections.IDictionary]$StatusPatterns
+        [System.Collections.IDictionary]$StatusPatterns,
+        [string]$BaseUrl = ''
     )
 
-    $hasInfo = $false
-    $hasSchedule = $false
-    $srcs = [string[]]::new($BridgeImages.Count)
-    for ($i = 0; $i -lt $BridgeImages.Count; $i++) {
-        $s = [string]$BridgeImages[$i].src
-        $srcs[$i] = $s
-        if ($s -match $script:InfoPhpImagePattern) {
-            $hasInfo = $true
-        }
-        if ($s -match $script:ScheduleImageSrcPattern) {
-            $hasSchedule = $true
-        }
-    }
+    $candidates = Get-BridgeTrustedImageCandidate -BridgeImages $BridgeImages -BaseUrl $BaseUrl
     foreach ($statusEntry in $StatusPatterns.GetEnumerator()) {
-        $pattern = [string]$statusEntry.Value
-        for ($i = 0; $i -lt $srcs.Length; $i++) {
-            if ($srcs[$i] -match $pattern) {
+        $rx = [regex]::new([string]$statusEntry.Value, $script:StatusHtmlRegexOpts, $script:StatusHtmlRegexTimeout)
+        for ($i = 0; $i -lt $candidates.Paths.Count; $i++) {
+            if ($rx.IsMatch($candidates.Paths[$i])) {
                 return @{
                     Status      = $statusEntry.Key
-                    Image       = $BridgeImages[$i]
-                    HasInfo     = $hasInfo
-                    HasSchedule = $hasSchedule
+                    Image       = $candidates.Images[$i]
+                    HasInfo     = $candidates.HasInfo
+                    HasSchedule = $candidates.HasSchedule
                 }
             }
         }
@@ -91,7 +170,7 @@ function Resolve-BridgeLocationStatus {
         [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$BaseUrl,
         [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration
     )
-    $match = Find-BridgeStatusPatternMatch -BridgeImages $BridgeImages -StatusPatterns $StatusPatterns
+    $match = Find-BridgeStatusPatternMatch -BridgeImages $BridgeImages -StatusPatterns $StatusPatterns -BaseUrl $BaseUrl
     if ($null -eq $match) {
         return $null
     }
@@ -131,7 +210,7 @@ function Resolve-BridgeLocationStatus {
 .EXAMPLE
 Get-BridgeStatusFromHtml -Html $htmlContent -Timestamp (Get-Date)
 .NOTES
-Χρησιμοποιεί regex και structured parsing για ανάλυση.
+Χρησιμοποιεί invariant compiled regexes με χρονικό όριο MatchTimeout και προτεραιότητα PermanentlyClosed.
 
 .PARAMETER Configuration
 Η διαμόρφωση της BridgeWatcher που χρησιμοποιεί η συνάρτηση.
@@ -152,15 +231,15 @@ function Get-BridgeStatusFromHtml {
     $baseUrl = $Configuration.Urls.BaseImage
     $patterns = [ordered]@{
         'poseidonia' = [ordered]@{
+            ($Configuration.Statuses.PermanentlyClosed)    = $script:StatusPatternStrings.AlwaysClose
             ($Configuration.Statuses.ClosedForMaintenance) = $script:StatusPatternStrings.Maintenance
             ($Configuration.Statuses.ClosedWithSchedule)   = $script:StatusPatternStrings.SchedulePoseidonia
-            ($Configuration.Statuses.PermanentlyClosed)    = $script:StatusPatternStrings.AlwaysClose
             ($Configuration.Statuses.Open)                 = $script:StatusPatternStrings.OpenNoSchedule
         }
         'isthmia'    = [ordered]@{
+            ($Configuration.Statuses.PermanentlyClosed)    = $script:StatusPatternStrings.AlwaysClose
             ($Configuration.Statuses.ClosedForMaintenance) = $script:StatusPatternStrings.Maintenance
             ($Configuration.Statuses.ClosedWithSchedule)   = $script:StatusPatternStrings.ScheduleIsthmia
-            ($Configuration.Statuses.PermanentlyClosed)    = $script:StatusPatternStrings.AlwaysClose
             ($Configuration.Statuses.Open)                 = $script:StatusPatternStrings.OpenNoSchedule
         }
     }
@@ -202,6 +281,8 @@ function Get-BridgeStatusFromHtml {
             }
         }
     } finally {
+        $script:LastParsedHtml = $null
+        $script:LastParsedPanelBlocks = $null
         Exit-BridgeLogBatch
     }
     return $result.ToArray()

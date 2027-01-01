@@ -270,13 +270,13 @@ jobs:
       - name: Check for documentation changes
         id: docs_changes
         run: |
-          if git diff --quiet HEAD docs/; then
+          if [ -z "$(git status --porcelain -- docs/)" ]; then
             echo "changes_detected=false" >> $GITHUB_OUTPUT
             echo "No documentation changes detected"
           else
             echo "changes_detected=true" >> $GITHUB_OUTPUT
             echo "Documentation changes detected"
-            git diff --name-status docs/
+            git status --short -- docs/
           fi
 
       - name: Fail pull request on stale cmdlet documentation

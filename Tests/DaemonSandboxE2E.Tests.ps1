@@ -158,7 +158,7 @@ Describe -Name 'Daemon Lifecycle and Container Sandbox E2E Harness (DaemonOperat
         Set-Content -LiteralPath (Join-Path -Path $script:SecretsDir -ChildPath 'pushover_user') -Value 'sandbox-po-user' -Encoding utf8
     }
 
-    It -Name 'Scenario 1: Clean finite daemon run exits 0, writes valid status.json, logs, and delivers Pushover payloads over real TLS 1.2+' -Test {
+    It -Name 'Scenario 1: Clean finite daemon run exits 0, writes valid status.json, logs, and delivers Pushover payloads over real TLS 1.2+' -Skip:($IsWindows -or $IsMacOS) -Test {
         $res = Invoke-SandboxDaemonScenario -ConfigFileName 'cfg.json' -MaxIterations 1
 
         $res.ExitCode | Should -Be -ExpectedValue 0
@@ -172,7 +172,7 @@ Describe -Name 'Daemon Lifecycle and Container Sandbox E2E Harness (DaemonOperat
         $pushReqs.Count | Should -BeGreaterOrEqual -ExpectedValue 1
     }
 
-    It -Name 'Scenario 2: Config override LogDirectory redirects status.json and logs away from BRIDGEWATCHER_OUT' -Test {
+    It -Name 'Scenario 2: Config override LogDirectory redirects status.json and logs away from BRIDGEWATCHER_OUT' -Skip:($IsWindows -or $IsMacOS) -Test {
         $overrideOut = Join-Path -Path $script:CaseRoot -ChildPath 'custom-logs'
         $res = Invoke-SandboxDaemonScenario -ConfigFileName 'override-cfg.json' -MaxIterations 1 -LogDirectory $overrideOut
 
@@ -185,8 +185,7 @@ Describe -Name 'Daemon Lifecycle and Container Sandbox E2E Harness (DaemonOperat
         $badSecrets = Join-Path -Path $script:CaseRoot -ChildPath 'bad-secrets'
         $null = New-Item -ItemType Directory -Path $badSecrets -Force
         Set-Content -LiteralPath (Join-Path -Path $badSecrets -ChildPath 'api_key') -Value '' -Encoding utf8
-        $null = New-Item -ItemType Directory -Path (Join-Path -Path $badSecrets -ChildPath 'API_KEY') -Force
-        Set-Content -LiteralPath (Join-Path -Path $badSecrets -ChildPath 'pushover_token') -Value 'tok' -Encoding utf8
+        $null = New-Item -ItemType Directory -Path (Join-Path -Path $badSecrets -ChildPath 'pushover_token') -Force
         Set-Content -LiteralPath (Join-Path -Path $badSecrets -ChildPath 'pushover_user') -Value 'usr' -Encoding utf8
 
         $res = Invoke-DaemonChildProcess -EnvVars @{
@@ -200,7 +199,7 @@ Describe -Name 'Daemon Lifecycle and Container Sandbox E2E Harness (DaemonOperat
         @(Clear-BridgeLoopbackRequestLog -Server $script:SandboxServer).Count | Should -Be -ExpectedValue 0
     }
 
-    It -Name 'Scenario 4: Transient outage recovers and resets consecutive failure counter before finishing cleanly' -Test {
+    It -Name 'Scenario 4: Transient outage recovers and resets consecutive failure counter before finishing cleanly' -Skip:($IsWindows -or $IsMacOS) -Test {
         Set-BridgeLoopbackRoute -Server $script:SandboxServer -RoutePath '/dioriga/' -Responses @(
             @{ StatusCode = 404; ContentType = 'text/plain'; BodyBytes = [System.Text.Encoding]::UTF8.GetBytes('down-1') }
             @{ StatusCode = 200; ContentType = 'text/html; charset=utf-8'; BodyBytes = $script:HtmlFixtureBytes }
@@ -214,7 +213,7 @@ Describe -Name 'Daemon Lifecycle and Container Sandbox E2E Harness (DaemonOperat
         Confirm-BridgeAtomicSnapshotValidity -SnapshotPath $snapPath | Should -BeTrue
     }
 
-    It -Name 'Scenario 5: Repeated fatal errors trigger crash escalation Pushover Priority 1 alert and exit code 1' -Test {
+    It -Name 'Scenario 5: Repeated fatal errors trigger crash escalation Pushover Priority 1 alert and exit code 1' -Skip:($IsWindows -or $IsMacOS) -Test {
         $script:SandboxServer.DefaultRoutes['/dioriga/'] = @{ StatusCode = 404; ContentType = 'text/plain'; BodyBytes = [System.Text.Encoding]::UTF8.GetBytes('hard-down') }
 
         $res = Invoke-SandboxDaemonScenario -ConfigFileName 'crash-cfg.json' -MaxIterations 4

@@ -1,12 +1,12 @@
 ﻿<#
 .SYNOPSIS
-Ανακτά με ασφάλεια προαιρετική ιδιότητα από hashtable ή PSCustomObject.
+Ανακτά με ασφάλεια προαιρετική ιδιότητα από hashtable, λεξικό ή PSCustomObject.
 
 .DESCRIPTION
 Επιστρέφει την τιμή μιας προαιρετικής ιδιότητας χωρίς σφάλμα σε strict mode.
 
 .PARAMETER InputObject
-Το αντικείμενο ή hashtable εισόδου.
+Το αντικείμενο ή λεξικό εισόδου.
 
 .PARAMETER PropertyName
 Το όνομα της ιδιότητας προς ανάγνωση.
@@ -20,12 +20,15 @@ function Get-BridgeOptionalProperty {
         [string]$PropertyName
     )
 
-    if ($null -eq $InputObject) {
+    if ($null -eq $InputObject -or [string]::IsNullOrEmpty($PropertyName)) {
         return $null
     }
 
     if ($InputObject -is [System.Collections.IDictionary]) {
-        return $InputObject[$PropertyName]
+        if (([System.Collections.IDictionary]$InputObject).Contains($PropertyName)) {
+            return $InputObject[$PropertyName]
+        }
+        return $null
     }
 
     $prop = $InputObject.PSObject.Properties[$PropertyName]

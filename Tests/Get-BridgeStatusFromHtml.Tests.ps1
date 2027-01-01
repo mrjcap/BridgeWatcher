@@ -162,7 +162,7 @@ Describe -Name 'Get-BridgeStatusFromHtml' -Fixture {
         It -Name 'Redacts credentials, whitespace userinfo, and query secrets in diagnostic logs (<Case>)' -ForEach @(
             @{ Case = 'scheme-relative credentials'; Src = '//reader:secret@www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?token=q1#frag'; ExpectedPattern = 'https://www\.topvision\.gr/dioriga/image-bridge-open-no-schedule\.php'; ForbiddenPattern = 'reader:secret|token=q1|#frag' }
             @{ Case = 'whitespace in malformed userinfo'; Src = '//user:secret word@evil.example/image-bridge-open-no-schedule.php?token=q2'; ExpectedPattern = 'https://evil\.example/image-bridge-open-no-schedule\.php'; ForbiddenPattern = 'user:secret|secret word|token=q2' }
-            @{ Case = 'at-sign inside query string'; Src = 'https://evil.example?token=prefix@SECRET-image-bridge-open-no-schedule.php'; ExpectedPattern = 'https://evil\.example/'; ForbiddenPattern = 'prefix@SECRET|SECRET-image-bridge' }
+            @{ Case = 'at-sign inside query string'; Src = 'https://evil.example/image-bridge-open-no-schedule.php?token=prefix@SECRET-image-bridge-open-no-schedule.php'; ExpectedPattern = 'https://evil\.example/image-bridge-open-no-schedule\.php'; ForbiddenPattern = 'prefix@SECRET|SECRET-image-bridge' }
         ) -Test {
             $loggedMessages = [System.Collections.Generic.List[string]]::new()
             Mock -CommandName Write-BridgeLog -MockWith {

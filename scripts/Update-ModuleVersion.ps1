@@ -95,7 +95,8 @@ try {
 
     $newContent = Update-ModuleVersionContent -Content $content -OldVersion $currentVersion -NewVersion $newVersion
     $utf8Bom = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $true
-    [System.IO.File]::WriteAllText($Path, $newContent, $utf8Bom)
+    $resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    [System.IO.File]::WriteAllText($resolvedPath, $newContent, $utf8Bom)
     Write-Output -InputObject "Updated version to: $newVersion"
 
     if ($GitHubEnv) {

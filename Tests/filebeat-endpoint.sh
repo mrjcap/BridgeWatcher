@@ -21,7 +21,7 @@ for port in 1 00008 65535; do
   [[ $(ELASTICSEARCH_PORT="$port" bash "$guard" printf '<%s>' 'argument with spaces') == '<argument with spaces>' ]]
 done
 
-for host in https://es.example.com es.example.com/path es.example.com:9200; do
+for host in '' https://es.example.com es.example.com/path es.example.com:9200; do
   assert_rejected "ELASTICSEARCH_HOST=$host" 'Set ELASTICSEARCH_HOST to a bare host without a scheme, port, or path.'
 done
 for protocol in http ''; do
@@ -125,6 +125,30 @@ output:
     protocol: https
     hosts:
     - es.example.test:9200
+EOF
+[[ $(ELASTICSEARCH_PROTOCOL=https bash "$start") == started ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
+    hosts: http://plain.example.test:9200
+EOF
+if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
+[[ $output == "$ERR_HTTPS" ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
+    hosts:
+      - http://plain.example.test:9200
+EOF
+if output=$(ELASTICSEARCH_PROTOCOL=https bash "$start" 2>&1); then exit 1; fi
+[[ $output == "$ERR_HTTPS" ]]
+
+cat > "$EXPORTED_CONFIG" <<'EOF'
+output:
+  elasticsearch:
+    hosts: https://es.example.test:9200
 EOF
 [[ $(ELASTICSEARCH_PROTOCOL=https bash "$start") == started ]]
 

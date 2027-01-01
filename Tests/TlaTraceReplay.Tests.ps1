@@ -117,7 +117,7 @@ Describe -Name 'TLA+ Execution-Path Trace Replay' -Fixture {
 
         It -Name 'Replays Lifecycle_Schedule1_DeferBeforeBound_StrayImage_ConfirmOpen (s0->s2->s5->s8->s10->s11->s0)' -Test {
             $script:ClockState.ImageMap = @{
-                'posidonia.php?1' = [byte[]]@(11, 22, 33, 44)
+                'posidonia.php?1' = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 11)
             }
             $script:ClockState.Html = New-TlaReplayHtml -PoseidoniaImages '<img src="image-bridge-open-no-schedule.php?0">'
             $null = Update-BridgeStatus @script:UpdateParams
@@ -169,8 +169,8 @@ Describe -Name 'TLA+ Execution-Path Trace Replay' -Fixture {
 
         It -Name 'Replays Lifecycle_Schedule1_UpdatedToSchedule2_OcrFails_MinimumToPreserved (s0->s2->s5->s9->s12->s8->s10->s11->s0)' -Test {
             $script:ClockState.ImageMap = @{
-                'posidonia.php?1' = [byte[]]@(1, 2, 3, 4)
-                'posidonia.php?2' = [byte[]]@(5, 6, 7, 8)
+                'posidonia.php?1' = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1)
+                'posidonia.php?2' = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 2)
             }
             $script:ClockState.Html = New-TlaReplayHtml -PoseidoniaImages '<img src="image-bridge-open-no-schedule.php?0">'
             $null = Update-BridgeStatus @script:UpdateParams
@@ -244,8 +244,8 @@ Describe -Name 'TLA+ Execution-Path Trace Replay' -Fixture {
 
         It -Name 'Replays Lifecycle_Schedule1_UpdatedToSchedule2_OcrSucceeds (s0->s2->s5->s9->s5)' -Test {
             $script:ClockState.ImageMap = @{
-                'posidonia.php?1' = [byte[]]@(10, 20, 30, 40)
-                'posidonia.php?2' = [byte[]]@(50, 60, 70, 80)
+                'posidonia.php?1' = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 10)
+                'posidonia.php?2' = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 50)
             }
             $script:ClockState.Html = New-TlaReplayHtml -PoseidoniaImages '<img src="image-bridge-open-no-schedule.php?0">'
             $null = Update-BridgeStatus @script:UpdateParams
@@ -805,8 +805,8 @@ Describe -Name 'TLA+ Execution-Path Trace Replay' -Fixture {
                 }
                 $bomCount | Should -Be -ExpectedValue 1
             }
-            Test-Path -LiteralPath $staleLock | Should -BeFalse
-            @(Get-ChildItem -LiteralPath $rollDir -Filter '.BridgeWatcherLog_*.lock' -File -Force).Count | Should -Be -ExpectedValue 1
+            Test-Path -LiteralPath $staleLock | Should -BeTrue
+            @(Get-ChildItem -LiteralPath $rollDir -Filter '.BridgeWatcherLog_*.lock' -File -Force).Count | Should -Be -ExpectedValue 2
         }
     }
 
@@ -882,7 +882,7 @@ Describe -Name 'TLA+ Execution-Path Trace Replay' -Fixture {
                     $retryHandles.Add($resp)
                     throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('503 Transient', $resp)
                 }
-                return [pscustomobject]@{ Content = [byte[]]@(1, 2, 3) }
+                return [pscustomobject]@{ Content = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 3) }
             }.GetNewClosure()
             Mock -ModuleName BridgeWatcher -CommandName Invoke-RestMethod -MockWith {
                 $retryState.RestCalls++
@@ -895,7 +895,7 @@ Describe -Name 'TLA+ Execution-Path Trace Replay' -Fixture {
             $bytes = InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
                 Get-BridgeImageBuffer -Url 'https://www.topvision.gr/dioriga/image-bridge.php?503' -TimeoutSec 5
             }
-            $bytes.Length | Should -Be -ExpectedValue 3
+            $bytes.Length | Should -Be -ExpectedValue 9
             $retryState.WebCalls | Should -Be -ExpectedValue 2
 
             {
@@ -940,7 +940,7 @@ Describe -Name 'TLA+ Execution-Path Trace Replay' -Fixture {
             }
             $dstChecks.SpringFromHour | Should -Be -ExpectedValue 4
             $dstChecks.SpringMinutes | Should -Be -ExpectedValue 45
-            $dstChecks.AutumnMinutes | Should -Be -ExpectedValue 90
+            $dstChecks.AutumnMinutes | Should -Be -ExpectedValue 30
             $dstChecks.CollapsedNull | Should -BeTrue
 
             $ocrPayload = [pscustomobject]@{

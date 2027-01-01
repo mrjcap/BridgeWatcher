@@ -259,6 +259,16 @@
             $notes = & $script:releaseNotesScript -Version 'v1.0.103' -Path $changelogPath -IncludeCompareLink -WarningAction Stop
             $notes | Should -Be -ExpectedValue '## [1.0.103] - 2026-12-01'
         }
+
+        It -Name 'Extracts the final version section at EOF without a trailing newline' -Test {
+            $changelogPath = Join-Path -Path $TestDrive -ChildPath 'CHANGELOG-eof.md'
+            $content = "## [1.0.100] - 2026-11-01`n`n### Διορθώθηκαν`n`n- Τελική σημείωση."
+            [System.IO.File]::WriteAllText($changelogPath, $content, [System.Text.UTF8Encoding]::new($false))
+
+            $notes = & $script:releaseNotesScript -Version 'v1.0.100' -Path $changelogPath -WarningAction Stop
+            $notes | Should -Match -RegularExpression '### 🐛 Διορθώθηκαν'
+            $notes | Should -Match -RegularExpression 'Τελική σημείωση\.'
+        }
     }
 
     Context -Name 'Get-ReleasableChangelogEntry.ps1 and deterministic git fallback' -Fixture {

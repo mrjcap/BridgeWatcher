@@ -130,9 +130,9 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
 
             $preview = @(Update-BridgeStatus -Configuration $script:Config -OutputFile $jsonFile -ApiKey 'a' -PoUserKey 'u' -PoApiKey 'k' -WhatIf)
 
-            $preview.Count | Should -Be -ExpectedValue 1
-            $preview[0].GefyraName | Should -Be -ExpectedValue 'Ισθμία'
+            $preview.Count | Should -Be -ExpectedValue 0
             Test-Path -LiteralPath $missingParent | Should -BeFalse
+            Should -Not -Invoke -CommandName Get-BridgeStatus -Scope It
             Should -Not -Invoke -CommandName Wait-BridgePathLock -Scope It
             Should -Not -Invoke -CommandName Invoke-BridgeStatusComparison -Scope It
             Should -Not -Invoke -CommandName Export-BridgeStatusJson -Scope It
@@ -347,12 +347,15 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
                 ApiKey = 'ocr'; PoUserKey = 'user'; PoApiKey = 'app'
             }
             $poll = @{ Recovered = $false }
+            $pngBytes = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1)
+            $pngMd5 = Get-BridgeImageMd5Hash -Bytes $pngBytes
             Mock -CommandName Get-BridgeStatus -MockWith {
                 [pscustomobject]@{ GefyraName = 'Ισθμία'; GefyraStatus = $script:Config.Statuses.ClosedWithSchedule
-                    ImageUrl = 'https://example.com/schedule'; ImageHash = 'same-image' }
+                    ImageUrl = "$($script:Config.Urls.BaseImage)/image-bridge-open-with-schedule-isthmia.php?1"; ImageHash = $pngMd5 }
             }
             Mock -CommandName Write-BridgeLog -MockWith {}
-            Mock -CommandName Get-BridgeCachedImageBytes -MockWith { [byte[]]@(1, 2, 3) }
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Get-BridgeCachedImageBytes -MockWith { $pngBytes }
             Mock -CommandName Invoke-RestMethod -MockWith {
                 if ($poll.Recovered) {
                     return ConvertFrom-Json -InputObject '{"responses":[{"textAnnotations":[{"description":"15/01/2030 11:30 to 15/01/2030 12:00"}]}]}'
@@ -367,7 +370,7 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
             $null = Update-BridgeStatus @params
             $null = Update-BridgeStatus @params
 
-            Should -Invoke -CommandName Invoke-RestMethod -Times 3 -Exactly
+            Should -Invoke -CommandName Invoke-RestMethod -Times 7 -Exactly
             Should -Invoke -CommandName Send-BridgePushover -Times 2 -Exactly
             $saved = Get-BridgePreviousStatus -InputFile $params.OutputFile -Configuration $script:Config
             $saved.To | Should -BeExactly -ExpectedValue '15/01/2030 12:00'
@@ -407,7 +410,7 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
                 Mock -CommandName Invoke-WebRequest -MockWith {
                     if ($Uri -like '*image-bridge-open-with-schedule-posidonia.php*') {
                         return [PSCustomObject]@{
-                            Content = [byte[]]@(1, 2, 3, 4)
+                            Content = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1)
                         }
                     }
 
@@ -602,8 +605,8 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
                         }.GetNewClosure()
                         $webStub = {
                             [CmdletBinding()]
-                            param([string]$Uri, [int]$TimeoutSec, [switch]$UseBasicParsing, [string]$Method, [int]$MaximumRedirection)
-                            $null = $Uri, $TimeoutSec, $UseBasicParsing, $Method, $MaximumRedirection
+                            param([string]$Uri, [int]$TimeoutSec, [int]$OperationTimeoutSeconds, [switch]$UseBasicParsing, [string]$Method, [int]$MaximumRedirection)
+                            $null = $Uri, $TimeoutSec, $OperationTimeoutSeconds, $UseBasicParsing, $Method, $MaximumRedirection
                             [System.Threading.Monitor]::Enter($SyncState.SyncRoot)
                             try {
                                 $SyncState.Active++
@@ -632,8 +635,8 @@ InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
                         }.GetNewClosure()
                         $restStub = {
                             [CmdletBinding()]
-                            param([string]$Uri, [string]$Method, [object]$Body, [int]$TimeoutSec, [int]$MaximumRedirection)
-                            $null = $Uri, $Method, $Body, $TimeoutSec, $MaximumRedirection
+                            param([string]$Uri, [string]$Method, [object]$Body, [int]$TimeoutSec, [int]$OperationTimeoutSeconds, [int]$MaximumRedirection)
+                            $null = $Uri, $Method, $Body, $TimeoutSec, $OperationTimeoutSeconds, $MaximumRedirection
                             $SentBag.Add('opened')
                             return [PSCustomObject]@{ status = 1 }
                         }.GetNewClosure()

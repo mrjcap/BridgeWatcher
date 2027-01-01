@@ -38,14 +38,14 @@ Describe -Name 'Deterministic Fault-Injection and Chaos I/O Matrix' -Fixture {
                     $resp = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::ServiceUnavailable)
                     throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('503 Service Unavailable', $resp)
                 }
-                return [pscustomobject]@{ Content = [byte[]]@(0x89, 0x50, 0x4E, 0x47) }
+                return [pscustomobject]@{ Content = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A) }
             }.GetNewClosure()
 
             $bytes = InModuleScope -ModuleName BridgeWatcher -ScriptBlock {
                 Get-BridgeImageBuffer -Url 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-posidonia.php?503' -TimeoutSec 5
             }
             $state.Calls | Should -Be -ExpectedValue $ExpectedCalls
-            $bytes.Length | Should -Be -ExpectedValue 4
+            $bytes.Length | Should -Be -ExpectedValue 8
             $bytes[0] | Should -Be -ExpectedValue 0x89
         }
 
@@ -127,13 +127,13 @@ Describe -Name 'Deterministic Fault-Injection and Chaos I/O Matrix' -Fixture {
             $journalPath = Join-Path -Path $dir -ChildPath 'retry-ok.pending.json'
             $moveState = @{ Calls = 0 }
 
-            Mock -ModuleName BridgeWatcher -CommandName Move-Item -MockWith {
-                param($LiteralPath, $Destination)
+            Mock -ModuleName BridgeWatcher -CommandName Invoke-BridgePendingFileMove -MockWith {
+                param($SourcePath, $DestinationPath)
                 $moveState.Calls++
                 if ($moveState.Calls -eq 1) {
                     throw [System.IO.IOException]::new('Transient sharing violation on attempt 1')
                 }
-                [System.IO.File]::Move($LiteralPath, $Destination, $true)
+                [System.IO.File]::Move($SourcePath, $DestinationPath, $true)
             }.GetNewClosure()
 
             InModuleScope -ModuleName BridgeWatcher -Parameters @{ J = $journalPath } -ScriptBlock {
@@ -153,7 +153,7 @@ Describe -Name 'Deterministic Fault-Injection and Chaos I/O Matrix' -Fixture {
             $journalPath = Join-Path -Path $dir -ChildPath 'retry-fail.pending.json'
             $moveState = @{ Calls = 0 }
 
-            Mock -ModuleName BridgeWatcher -CommandName Move-Item -MockWith {
+            Mock -ModuleName BridgeWatcher -CommandName Invoke-BridgePendingFileMove -MockWith {
                 $moveState.Calls++
                 throw [System.IO.IOException]::new('Persistent sharing violation')
             }.GetNewClosure()

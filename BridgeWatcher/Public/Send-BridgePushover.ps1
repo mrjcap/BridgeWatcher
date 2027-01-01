@@ -10,6 +10,78 @@
 }
 
 <#
+.SYNOPSIS
+Clamps text to a maximum UTF-16 length without splitting surrogate pairs.
+
+.DESCRIPTION
+Returns Text unchanged when within MaxLength; otherwise truncates cleanly to MaxLength - 3 characters (backing off before a dangling high surrogate) and appends an ellipsis.
+
+.PARAMETER Text
+The text value to clamp.
+
+.PARAMETER MaxLength
+The maximum permitted output length (must be at least 4).
+
+.OUTPUTS
+[string]
+#>
+function ConvertTo-BridgeBoundedRuneText {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory)][ValidateRange(4, 100000)][int]$MaxLength
+    )
+
+    if ($Text.Length -le $MaxLength) { return $Text }
+    $cut = $MaxLength - 3
+    if ($cut -gt 0 -and [char]::IsHighSurrogate($Text[$cut - 1])) {
+        $cut--
+    }
+    return $Text.Substring(0, $cut) + '...'
+}
+
+<#
+.SYNOPSIS
+Resolves effective WhatIf and Confirm preference values for a SupportsShouldProcess function.
+
+.DESCRIPTION
+Reads explicit bound -WhatIf/-Confirm overrides or falls back to the caller's ambient preference variables.
+
+.PARAMETER Cmdlet
+The calling PSCmdlet.
+
+.PARAMETER BoundParameters
+The calling function's $PSBoundParameters dictionary.
+
+.OUTPUTS
+[hashtable]
+#>
+function Resolve-BridgeProcessPreference {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory)][ValidateNotNull()][System.Management.Automation.PSCmdlet]$Cmdlet,
+        [Parameter(Mandatory)][ValidateNotNull()][System.Collections.IDictionary]$BoundParameters
+    )
+
+    $whatIfPref = if ($BoundParameters.ContainsKey('WhatIf')) {
+        [bool]$BoundParameters['WhatIf']
+    } else {
+        [bool]$Cmdlet.GetVariableValue('WhatIfPreference')
+    }
+    $confirmPref = if ($BoundParameters.ContainsKey('Confirm')) {
+        if ([bool]$BoundParameters['Confirm']) { 'Low' } else { 'None' }
+    } else {
+        $Cmdlet.GetVariableValue('ConfirmPreference')
+    }
+    return @{
+        WhatIf  = $whatIfPref
+        Confirm = $confirmPref
+    }
+}
+
+<#
     .SYNOPSIS
     Αποστέλλει ειδοποίηση μέσω Pushover για κατάσταση γέφυρας.
 
@@ -92,7 +164,15 @@ function Send-BridgePushover {
         [string]$Sound,
         [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration
     )
-    if ($PSBoundParameters.ContainsKey('Priority') -and $Priority -eq 2 -and (-not $PSBoundParameters.ContainsKey('Retry') -or -not $PSBoundParameters.ContainsKey('Expire'))) {
+    $Message = ConvertTo-BridgeBoundedRuneText -Text $Message -MaxLength 1024
+    if ($PSBoundParameters.ContainsKey('Title')) {
+        $Title = ConvertTo-BridgeBoundedRuneText -Text $Title -MaxLength 250
+        $PSBoundParameters['Title'] = $Title
+    }
+    if ($PSBoundParameters.ContainsKey('Url') -and $Url.Length -gt 512) {
+        throw [System.ArgumentException]::new('The notification URL must not exceed 512 characters.', 'Url')
+    }
+    if ($Priority -eq 2 -and (-not $PSBoundParameters.ContainsKey('Retry') -or -not $PSBoundParameters.ContainsKey('Expire'))) {
         $PSCmdlet.ThrowTerminatingError(
             [System.Management.Automation.ErrorRecord]::new(
                 [System.ArgumentException]::new('Οι παράμετροι Retry και Expire είναι υποχρεωτικές όταν το Priority είναι 2 (Emergency).'),
@@ -113,36 +193,22 @@ function Send-BridgePushover {
                 $payload[$script:PushoverOptionalParamMap[$paramName]] = $PSBoundParameters[$paramName]
             }
         }
-
-        $sendPushoverRequestSplat = @{
-            Payload       = $payload
-            ErrorAction   = 'Stop'
-            Configuration = $Configuration
-        }
-        $WhatIfPreference = if ($PSBoundParameters.ContainsKey('WhatIf')) {
-            [bool]$PSBoundParameters['WhatIf']
-        } else {
-            [bool]$PSCmdlet.GetVariableValue('WhatIfPreference')
-        }
+        $prefs = Resolve-BridgeProcessPreference -Cmdlet $PSCmdlet -BoundParameters $PSBoundParameters
+        $WhatIfPreference = $prefs.WhatIf
+        $ConfirmPreference = $prefs.Confirm
         if ($PSCmdlet.ShouldProcess('Pushover', 'Send notification')) {
-            [void](Send-BridgePushoverRequest @sendPushoverRequestSplat)
+            [void](Send-BridgePushoverRequest -Payload $payload -ErrorAction Stop -Configuration $Configuration)
         }
     } catch {
-        $writeBridgeLogSplat = @{
-            Stage         = 'Σφάλμα'
-            Message       = "❌ Αποτυχία αποστολής Pushover: $($_.Exception.Message)"
-            Level         = 'Warning'
-            WarningPrefix = 'Pushover error log write failed'
-        }
-        Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration
-
+        $safeMsg = Format-BridgeSafeErrorMessage -Message ([string]$_.Exception.Message) -BaseUrl $Configuration.Urls.BaseImage
+        Write-BridgeLogSafe -Stage 'Σφάλμα' -Message "❌ Αποτυχία αποστολής Pushover: $safeMsg" -Level 'Warning' -WarningPrefix 'Pushover error log write failed' -Configuration $Configuration
         $PSCmdlet.ThrowTerminatingError(
-             [System.Management.Automation.ErrorRecord]::new(
-                 ([System.Exception]::new("Αποτυχία αποστολής Pushover: $($_.Exception.Message)", $_.Exception)),
-                 'PushoverSendError',
-                 [System.Management.Automation.ErrorCategory]::ConnectionError,
-                 $Message
-             )
-         )
+            [System.Management.Automation.ErrorRecord]::new(
+                ([System.Exception]::new("Αποτυχία αποστολής Pushover: $safeMsg", $_.Exception)),
+                'PushoverSendError',
+                [System.Management.Automation.ErrorCategory]::ConnectionError,
+                $null
+            )
+        )
     }
 }

@@ -286,7 +286,7 @@ jobs:
   docs-generation:
     name: Documentation Generation
     needs: [gatekeeper]
-    if: always() && needs.gatekeeper.outputs.proceed_with_release == 'true'
+    if: needs.gatekeeper.outputs.proceed_with_release == 'true'
     permissions:
       contents: write
     uses: ./.github/workflows/powershell-docs.yml
@@ -299,7 +299,6 @@ jobs:
     name: Publish Module
     needs: [gatekeeper, security-analysis, docs-generation, ci]
     if: |
-      always() &&
       needs.gatekeeper.outputs.proceed_with_release == 'true' &&
       needs.security-analysis.result == 'success' &&
       needs.docs-generation.result == 'success' &&
@@ -319,7 +318,6 @@ jobs:
     name: Docker Build & Push
     needs: [gatekeeper, publish-module]
     if: |
-      always() &&
       needs.gatekeeper.outputs.proceed_with_release == 'true' &&
       (needs.publish-module.outputs.module_published == 'true' || needs.publish-module.outputs.module_published == 'dry-run')
     permissions:

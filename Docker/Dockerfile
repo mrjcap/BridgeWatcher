@@ -51,6 +51,7 @@ ENV LANG=en_US.UTF-8
 ENV XDG_CACHE_HOME=/tmp/.cache
 ENV XDG_CONFIG_HOME=/tmp/.config
 ENV XDG_DATA_HOME=/tmp/.local/share
+ENV BRIDGEWATCHER_PENDING_DIR=/app/checkpoints
 
 RUN if [ "${PGID}" = "100" ]; then \
         adduser -D -u ${PUID} -G users -h /home/appuser -s /bin/sh appuser; \
@@ -77,4 +78,4 @@ ENTRYPOINT ["pwsh", "-NoLogo", "-NoProfile", "-File", "./run.ps1"]
 
 # hadolint ignore=DL3025
 HEALTHCHECK --interval=60s --timeout=10s --start-period=30s --retries=3 \
-    CMD ["sh", "-c", "test -n \"$(find \"${BRIDGEWATCHER_OUT:-/app/logs}\" -maxdepth 1 -name bridge_status.json -mmin -10 2>/dev/null)\""]
+    CMD ["sh", "-c", "d=\"${BRIDGEWATCHER_OUT:-/app/logs}\"; m=10; if [ -r /tmp/.bridgewatcher-health ]; then IFS='|' read -r hd hm < /tmp/.bridgewatcher-health || true; [ -n \"$hd\" ] && d=\"$hd\"; case \"$hm\" in ''|*[!0-9]*) ;; *) m=\"$hm\" ;; esac; fi; test -n \"$(find \"$d\" -maxdepth 1 -name bridge_status.json -mmin \"-$m\" 2>/dev/null)\""]

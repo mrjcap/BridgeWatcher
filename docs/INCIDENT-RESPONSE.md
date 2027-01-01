@@ -60,11 +60,20 @@ docker stop bridgewatcher
 ```powershell
 # If using docker run with env vars:
 docker run -d --name bridgewatcher `
-  --security-opt=no-new-privileges:true --cap-drop=ALL --read-only `
+  --security-opt=no-new-privileges:true `
+  --cap-drop=ALL `
+  --read-only `
+  --tmpfs /tmp:rw,noexec,nosuid `
+  --memory=256m `
+  --cpus=0.5 `
+  --restart=unless-stopped `
+  -e BRIDGEWATCHER_PENDING_DIR=/app/checkpoints `
   -e API_KEY="<new-key>" `
   -e POAPI_KEY="<new-token>" `
   -e POUSER_KEY="<user-key>" `
-  mrjcap/bridgewatcher:latest
+  -v log-data:/app/logs `
+  -v checkpoint-data:/app/checkpoints `
+  mrjcap/bridgewatcher:<pinned-version>
 
 # If using Docker secrets (matched by run.ps1 under /run/secrets/):
 echo "<new-key>" | docker secret create api_key -
@@ -190,8 +199,8 @@ docker rm -f bridgewatcher
 # Pull or rebuild a clean image
 docker build --no-cache -f Docker/Dockerfile -t mrjcap/bridgewatcher:latest .
 
-# Scan the new image
-docker run --rm aquasec/trivy image mrjcap/bridgewatcher:latest
+# Scan the new image with the pinned Trivy version used in CI
+docker run --rm aquasec/trivy:0.77.0 image mrjcap/bridgewatcher:<pinned-version>
 ```
 
 ### 5.4 Credential rotation

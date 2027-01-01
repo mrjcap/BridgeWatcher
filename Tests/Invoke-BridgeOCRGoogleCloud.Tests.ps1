@@ -14,7 +14,7 @@ Describe -Name 'Invoke-BridgeOCRGoogleCloud' -Fixture {
 
     It -Name 'Στέλνει Base64 image.content αντί imageUri και κατεβάζει μέσω Get-BridgeImageBuffer όταν δεν είναι στη cache' -Test {
         $script:BridgeImageBytesByUrl.Clear()
-        $validUri = 'https://example.com/image-bridge-open-with-schedule-isthmia.php'
+        $validUri = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php'
         $expectedBytes = [System.Text.Encoding]::UTF8.GetBytes('schedule-image-payload')
         $expectedBase64 = [System.Convert]::ToBase64String($expectedBytes)
         $script:CapturedRequestBody = $null
@@ -153,7 +153,7 @@ Describe -Name 'Invoke-BridgeOCRGoogleCloud' -Fixture {
         $script:BridgeImageBytesByUrl.Clear()
         Mock -CommandName Get-BridgeImageBuffer -MockWith { return [byte[]]@(1, 2, 3) }
         Mock -CommandName Invoke-BridgeOCRRequest -MockWith { throw 'Simulated OCR failure' }
-        { Invoke-BridgeOCRGoogleCloud -Configuration $script:Config -ApiKey 'dummy' -ImageUri 'https://image.jpg' -Verbose -ErrorAction SilentlyContinue } | Should -Throw -ExpectedMessage 'Simulated OCR failure'
+        { Invoke-BridgeOCRGoogleCloud -Configuration $script:Config -ApiKey 'dummy' -ImageUri 'https://www.topvision.gr/dioriga/image.jpg' -Verbose -ErrorAction SilentlyContinue } | Should -Throw -ExpectedMessage 'Simulated OCR failure'
     }
 
     It -Name 'Returns null cleanly without attaching ImageHash when ConvertFrom-BridgeOCRResult yields null' -Test {
@@ -162,7 +162,7 @@ Describe -Name 'Invoke-BridgeOCRGoogleCloud' -Fixture {
         Mock -CommandName Invoke-BridgeOCRRequest -MockWith { return @{ responses = @(@{}) } }
         Mock -CommandName ConvertFrom-BridgeOCRResult -MockWith { return $null }
 
-        $res = Invoke-BridgeOCRGoogleCloud -Configuration $script:Config -ApiKey 'dummy' -ImageUri 'https://example.com/image.jpg'
+        $res = Invoke-BridgeOCRGoogleCloud -Configuration $script:Config -ApiKey 'dummy' -ImageUri 'https://www.topvision.gr/dioriga/image.jpg'
         $res | Should -BeNullOrEmpty
     }
 }

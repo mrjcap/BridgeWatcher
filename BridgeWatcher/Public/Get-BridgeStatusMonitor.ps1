@@ -26,7 +26,7 @@ function Resolve-BridgeMonitorOption {
     $interval = if ($BoundParameters.ContainsKey('IntervalSeconds')) {
         [int]$BoundParameters['IntervalSeconds']
     } else {
-        [int]$Configuration.Defaults.IntervalSeconds
+        [Math]::Max(1, [int]$Configuration.Defaults.IntervalSeconds)
     }
     $actionBlock = if ($BoundParameters.ContainsKey('Action')) {
         [scriptblock]$BoundParameters['Action']
@@ -308,12 +308,21 @@ function Get-BridgeStatusMonitor {
                 $iteration++
                 $updateBridgeStatusSplat = Get-BridgeMonitorActionSplat -OutputFile $OutputFile -Configuration $Configuration -BoundParameters $PSBoundParameters
 
-                $actionOutput = @(& $Action $updateBridgeStatusSplat 2>&1)
+                $actionOutput = @(& {
+                    $ErrorActionPreference = 'Continue'
+                    & $Action $updateBridgeStatusSplat
+                } 2>&1)
                 Assert-BridgeMonitorActionOutput -ActionOutput $actionOutput
                 $actionOutput
                 $consecutiveFailures = 0
             } catch {
-                if ($_.Exception -is [System.Management.Automation.ParameterBindingException]) {
+                $isFatalMonitorErr = ($_.Exception -is [System.Management.Automation.ParameterBindingException]) -or
+                    ($_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::SecurityError) -or
+                    ($_.Exception.Data['BridgePushoverFatal'] -eq $true) -or
+                    ($_.Exception.Data['BridgeOcrFatal'] -eq $true) -or
+                    ($_.Exception.Message -match '(?i)\((401|403|404)\)')
+                if ($isFatalMonitorErr) {
+                    Write-BridgeMonitorErrorLog -Configuration $Configuration -PollError $_ -Iteration $iteration
                     $PSCmdlet.ThrowTerminatingError($_)
                 }
                 $pollError = $_
@@ -334,8 +343,10 @@ function Get-BridgeStatusMonitor {
         }
 
         if ($iteration -gt 0 -and $consecutiveFailures -eq $iteration) {
+            $haltMessage = "All monitoring iterations failed ($consecutiveFailures failed of $iteration ran)."
+            Write-BridgeLogSafe -Stage $Configuration.LoggingConfig.ErrorStage -Message $haltMessage -Level $Configuration.LoggingConfig.WarningLevel -Configuration $Configuration -WarningPrefix 'Monitoring halt log write failed'
             $errorRecord = [System.Management.Automation.ErrorRecord]::new(
-                [System.Exception]::new("All monitoring iterations failed ($consecutiveFailures failed of $iteration ran)."),
+                [System.Exception]::new($haltMessage),
                 'MONITOR_LOOP_ALL_FAILED',
                 [System.Management.Automation.ErrorCategory]::OperationStopped,
                 $null

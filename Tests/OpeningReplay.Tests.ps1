@@ -47,7 +47,7 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
         Mock -ModuleName BridgeWatcher -CommandName Get-Date -MockWith { if ($Format) { $poll.Now.ToString($Format) } else { $poll.Now } }
         Mock -ModuleName BridgeWatcher -CommandName Invoke-WebRequest -MockWith {
             if ($Uri -eq $cfg.Urls.Source) { return @{ Content = $poll.Html } }
-            if ($Uri -like '*with-schedule-*.php*') { return @{ Content = [byte[]]@(1, 2, 3, 4) } }
+            if ($Uri -like '*with-schedule-*.php*') { return @{ Content = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A) } }
             throw "Unexpected network request: $Uri"
         }
         Mock -ModuleName BridgeWatcher -CommandName Invoke-RestMethod -MockWith { throw 'Unexpected REST request' }
@@ -116,7 +116,7 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
             if ($poll.HasText) {
                 return [pscustomobject]@{ responses = @(@{ textAnnotations = @(@{ description = '15/01/2030 10:00 15/01/2030 12:00' }) }) }
             }
-            return [pscustomobject]@{ responses = @([pscustomobject]@{}) }
+            throw [System.Net.Http.HttpRequestException]::new('Transient 503')
         }
 
         $null = Update-BridgeStatus @params
@@ -297,7 +297,7 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
             if ($poll.HasText) {
                 return [pscustomobject]@{ responses = @(@{ textAnnotations = @(@{ description = '15/01/2030 10:00 15/01/2030 12:00' }) }) }
             }
-            return [pscustomobject]@{ responses = @([pscustomobject]@{}) }
+            throw [System.Net.Http.HttpRequestException]::new('Transient 503')
         }
         ConvertTo-Json -InputObject @(
             @{ GefyraName = $cfg.BridgeNames.poseidonia; GefyraStatus = $cfg.Statuses.Open; ImageUrl = "$($cfg.Urls.BaseImage.TrimEnd('/'))/image-bridge-open-no-schedule.php?1"; ImageHash = $null },
@@ -348,7 +348,7 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
             }
             Mock -ModuleName BridgeWatcher -CommandName Invoke-BridgeOCRRequest -MockWith {
                 if ([string]::IsNullOrEmpty($script:ocrPlan.Text)) {
-                    return [pscustomobject]@{ responses = @([pscustomobject]@{}) }
+                    throw [System.Net.Http.HttpRequestException]::new('Transient 503')
                 }
                 return [pscustomobject]@{ responses = @(@{ textAnnotations = @(@{ description = $script:ocrPlan.Text }) }) }
             }
@@ -417,7 +417,7 @@ Describe -Name 'Scheduled opening replay through Update-BridgeStatus' -Fixture {
             if ($Uri -eq $cfg.Urls.Source) { return @{ Content = $poll.Html } }
             if ($Uri -like '*with-schedule-isthmia*.php*') {
                 $poll.Now = $endUtc.AddSeconds(30)
-                return @{ Content = [byte[]]@(1, 2, 3, 4) }
+                return @{ Content = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A) }
             }
             throw "Unexpected network request: $Uri"
         }

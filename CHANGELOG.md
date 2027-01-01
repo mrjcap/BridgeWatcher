@@ -12,6 +12,10 @@
 - Προσθήκη τυπικών προδιαγραφών TLA+ υπό έλεγχο έκδοσης (`spec/`), εργαλείου επαλήθευσης (`spec/verify.mjs`),
   δοκιμών συμβολαίου με πραγματικά containers (`Tests/E2E/run-contract-parity.sh`) και ροής CI
   (`.github/workflows/formal-verification.yml`).
+- Προσθήκη ανθεκτικής ατομικής εγγραφής με POSIX parent-directory `fsync` (`Export-BridgeStatusJson`,
+  `Update-BridgeStatus`), ελέγχου `strace` με αρνητικό έλεγχο (`Tests/E2E/run-durability-strace.sh`), επικύρωσης
+  ιχνών παραγωγής (`spec/trace-validate.mjs`), διευρυμένων ρυθμίσεων TLC (`spec/*Escalated.cfg`) και πίνακα CI
+  Linux/Windows/macOS (`.github/workflows/ci.yml`).
 
 ### 🐛 Διορθώσεις
 
@@ -24,6 +28,10 @@
 - Διόρθωση του `Docker/start-filebeat.sh` με `--strict.perms=false` για read-only bind mounts μη-root χρηστών στο
   πραγματικό container `filebeat:9.6.0`.
 - Απόρριψη άγνωστων top-level κλειδιών σε εξωτερικά αρχεία JSON ρυθμίσεων (`New-BridgeConfiguration`).
+- Διόρθωση κανονικοποίησης ωρών θερινής ώρας (DST spring-forward), προτεραιότητας μόνιμου κλεισίματος, τερματικής
+  αποτυχίας `3xx` και χρονικού ορίου σώματος απόκρισης, ασφαλούς καθαρισμού snapshot και batch logs, αποστολής
+  `IDictionary.Contains` (`Invoke-BridgeStatusComparison`, `Get-BridgeOptionalProperty`) και τοπικής offline
+  εναλλακτικής στο `Tests/Integration.Tests.ps1`.
 
 ### 🔒 Ασφάλεια
 
@@ -31,6 +39,9 @@
   ειδοποιήσεων ανοίγματος/κλεισίματος και επέκταση του ελέγχου `UrlRedaction.Tests.ps1`.
 - Απόρριψη μη-κρυπτογραφημένων `http://` hosts ή `protocol: http` στο εξαγόμενο YAML του `output.elasticsearch` στο
   `Docker/start-filebeat.sh`.
+- Επιβολή `-Debug:$false` για αποφυγή διαρροής διαπιστευτηρίων σε κλήσεις HTTP/Pushover/OCR, αυστηρή επικύρωση
+  ένθετων κλειδιών και SSRF host στη φόρτωση ρυθμίσεων, καθώς και κανονικοποίηση συμβολικών συνδέσμων γονικού
+  φακέλου για διαδρομές lock και checkpoint (`Update-BridgeStatus`, `Write-BridgeLog`).
 
 ### 🔄 Αλλαγές
 

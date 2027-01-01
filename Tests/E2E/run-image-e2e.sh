@@ -306,6 +306,10 @@ if [[ "$MODE" == "happy" ]]; then
   jq -e --arg url "$BASE/image-bridge-open-no-schedule.php?1720472400" \
     '[.[] | select(.GefyraName == "Ισθμία")] | length == 1 and .[0].GefyraStatus == "Ανοιχτή" and .[0].ImageUrl == $url and .[0].ImageHash == null and (.[0] | has("From") | not) and (.[0] | has("To") | not)' "$snap" >/dev/null 2>&1 || rc=$?
   note "$rc" "Ισθμία: Ανοιχτή, unchanged ImageUrl, no hash, no schedule fields"
+
+  rc=0
+  docker exec "$APP" sh -c 'd="${BRIDGEWATCHER_OUT:-/app/logs}"; m=10; if [ -r /tmp/.bridgewatcher-health ]; then IFS="|" read -r hd hm < /tmp/.bridgewatcher-health || true; [ -n "$hd" ] && d="$hd"; case "$hm" in ""|*[!0-9]*) ;; *) m="$hm" ;; esac; fi; test -n "$(find "$d" -maxdepth 1 -name bridge_status.json -mmin "-$m" 2>/dev/null)"' >/dev/null 2>&1 || rc=$?
+  note "$rc" "container HEALTHCHECK succeeds against active snapshot"
 else
   rc=0
   jq -e -s '[.[] | select(.route == "pushover") | .status] == [400]' "$REC" >/dev/null 2>&1 || rc=$?

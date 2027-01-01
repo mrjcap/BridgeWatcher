@@ -322,12 +322,7 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         $blockingFile = Join-Path -Path $caseDir -ChildPath 'blocked-parent'
         Set-Content -LiteralPath $blockingFile -Value 'file' -Encoding utf8
         $uncreatableParentKey = Join-Path -Path $blockingFile -ChildPath 'future.log'
-        $fallbackLock = Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $uncreatableParentKey -TimeoutSeconds 5
-        try {
-            [System.IO.Path]::GetDirectoryName($fallbackLock.Name).TrimEnd([System.IO.Path]::DirectorySeparatorChar) | Should -Be -ExpectedValue ([System.IO.Path]::GetTempPath().TrimEnd([System.IO.Path]::DirectorySeparatorChar))
-        } finally {
-            $fallbackLock.Dispose()
-        }
+        { Wait-BridgePathLock -Prefix 'BridgeWatcherUnitLock' -PathKey $uncreatableParentKey -TimeoutSeconds 5 } | Should -Throw
 
         $manifestPath = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '../BridgeWatcher/BridgeWatcher.psd1')).ProviderPath
         $acquiredEvent = [System.Threading.ManualResetEventSlim]::new($false)
@@ -442,8 +437,8 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         Write-BridgeLog -Configuration $cfgRoll -Stage 'Ανάλυση' -Message 'Day 2 rollover entry' -Level 'Verbose'
 
         $locks = @(Get-ChildItem -LiteralPath $rolloverDir -Filter '.BridgeWatcherLog_*.lock' -File -Force)
-        $locks.Count | Should -Be -ExpectedValue 1
-        Test-Path -LiteralPath $legacyExpiredLock | Should -BeFalse
+        $locks.Count | Should -Be -ExpectedValue 2
+        Test-Path -LiteralPath $legacyExpiredLock | Should -BeTrue
     }
 
     It -Name 'Invalidates cached lock path and recreates parent directory when deleted before File.Open' -Test {
@@ -530,10 +525,8 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
         $null = Resolve-BridgeLockFilePath -Prefix 'CapTest' -FullKey (Join-Path -Path $caseDir -ChildPath 'lp-64.log') -LockCacheKey 'cap-64'
         $script:BridgeLockPathByKey.Count | Should -Be -ExpectedValue 1
 
-        $bareLock = Resolve-BridgeLockFilePath -Prefix 'BareTest' -FullKey 'bareleaf.log' -LockCacheKey 'bare-key'
-        [System.IO.Path]::GetDirectoryName($bareLock) | Should -BeExactly -ExpectedValue ([System.IO.Path]::GetTempPath().TrimEnd('\', '/'))
-        $trailingSlashLock = Resolve-BridgeLockFilePath -Prefix 'TrailTest' -FullKey ($caseDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar) -LockCacheKey 'trail-key'
-        [System.IO.Path]::GetDirectoryName($trailingSlashLock) | Should -BeExactly -ExpectedValue ([System.IO.Path]::GetTempPath().TrimEnd('\', '/'))
+        { Resolve-BridgeLockFilePath -Prefix 'BareTest' -FullKey 'bareleaf.log' -LockCacheKey 'bare-key' } | Should -Throw
+        { Resolve-BridgeLockFilePath -Prefix 'TrailTest' -FullKey ($caseDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar) -LockCacheKey 'trail-key' } | Should -Throw
 
         $retDir = Join-Path -Path $caseDir -ChildPath 'exact-cutoff'
         $null = New-Item -ItemType Directory -Path $retDir -Force
@@ -556,13 +549,15 @@ Describe -Name 'Write-BridgeLog Retention Pruning' -Fixture {
             $createdDriveC = $true
         }
         try {
-            foreach ($rooted in @('C:\', 'C:/logs', '/')) {
+            $rootedList = if ($IsWindows) { @('C:\', 'C:/logs') } else { @('C:\', 'C:/logs', '/') }
+            $relativeList = if ($IsWindows) { @('ab', 'C:rel', 'ab/sub', 'sub\dir', '/') } else { @('ab', 'C:rel', 'ab/sub', 'sub\dir') }
+            foreach ($rooted in $rootedList) {
                 $script:BridgeLogLastRawDir = $null
                 $script:BridgeLogLastResolvedDir = $null
                 $null = Resolve-BridgeLogDirectory -RawLogDirectory $rooted
                 $script:BridgeLogLastRawDir | Should -BeExactly -ExpectedValue $rooted
             }
-            foreach ($relative in @('ab', 'C:rel', 'ab/sub', 'sub\dir')) {
+            foreach ($relative in $relativeList) {
                 $script:BridgeLogLastRawDir = $null
                 $script:BridgeLogLastResolvedDir = $null
                 $null = Resolve-BridgeLogDirectory -RawLogDirectory $relative

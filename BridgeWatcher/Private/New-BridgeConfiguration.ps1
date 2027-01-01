@@ -47,7 +47,7 @@ function Assert-BridgeConfigurationDefault {
         MaxConsecutiveFailures        = @(1, 1440)
         HttpRequestTimeout            = @(1, 3600)
         MaxWaitTimeMinutes            = @(1, 120)
-        JsonDepth                     = @(2, 20)
+        JsonDepth                     = @(4, 20)
         ScheduledReopenConfirmPolls   = @(1, 20)
         UnreadableScheduleReopenPolls = @(1, 20)
     }
@@ -68,6 +68,12 @@ function Assert-BridgeConfigurationDefault {
         if ($dirVal -isnot [string] -or [string]::IsNullOrWhiteSpace($dirVal)) {
             throw [System.ArgumentException]::new(
                 "Configuration Defaults.$dirName must be a non-empty string.",
+                $dirName
+            )
+        }
+        if ($dirVal.StartsWith('\\') -or $dirVal.StartsWith('//')) {
+            throw [System.ArgumentException]::new(
+                "Configuration Defaults.$dirName must not be a UNC network path.",
                 $dirName
             )
         }
@@ -137,9 +143,28 @@ function Test-BridgeHttpsUrl {
     param([object]$Url)
 
     $parsed = $null
-    return ($Url -is [string] -and [uri]::IsWellFormedUriString($Url, [UriKind]::Absolute) -and
+    if (-not ($Url -is [string] -and [uri]::IsWellFormedUriString($Url, [UriKind]::Absolute) -and
         [uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$parsed) -and
-        $parsed.Scheme -eq 'https' -and $parsed.Host -and [string]::IsNullOrEmpty($parsed.UserInfo))
+        $parsed.Scheme -eq 'https' -and $parsed.Host -and [string]::IsNullOrEmpty($parsed.UserInfo))) {
+        return $false
+    }
+    $ip = $null
+    if ([System.Net.IPAddress]::TryParse($parsed.DnsSafeHost, [ref]$ip)) {
+        if ($ip.IsIPv4MappedToIPv6) {
+            $ip = $ip.MapToIPv4()
+        }
+        if ($ip.Equals([System.Net.IPAddress]::Any) -or $ip.Equals([System.Net.IPAddress]::IPv6Any)) {
+            return $false
+        }
+        $bytes = $ip.GetAddressBytes()
+        if ($ip.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and $bytes[0] -eq 169 -and $bytes[1] -eq 254) {
+            return $false
+        }
+        if ($ip.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6 -and $ip.IsIPv6LinkLocal) {
+            return $false
+        }
+    }
+    return $true
 }
 
 <#
@@ -208,6 +233,106 @@ The BridgeWatcher configuration object to update.
 .PARAMETER ConfigurationPath
 The path to the JSON override file.
 #>
+<#
+.SYNOPSIS
+Merges one validated JSON configuration section (Urls or Defaults) onto the configuration object.
+
+.DESCRIPTION
+Rejects non-object sections, blocked member-shadowing names, and unsupported keys before applying properties with Add-Member.
+
+.PARAMETER Config
+The target BridgeWatcher configuration object.
+
+.PARAMETER FileConfig
+The parsed JSON override root object.
+
+.PARAMETER Section
+Section name to merge (Urls or Defaults).
+
+.PARAMETER AllowedKeys
+Allowlist of permitted property names for Section.
+
+.PARAMETER BlockedNames
+Property names prohibited from overriding .NET/PowerShell metadata members.
+#>
+function Merge-BridgeConfigOverrideSection {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param(
+        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Config,
+        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$FileConfig,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Section,
+        [Parameter(Mandatory)][string[]]$AllowedKeys,
+        [Parameter(Mandatory)][string[]]$BlockedNames
+    )
+
+    $sectionProp = $FileConfig.PSObject.Properties[$Section]
+    if ($null -eq $sectionProp -or $null -eq $sectionProp.Value) { return }
+    if ($sectionProp.Value.PSObject.BaseObject -isnot [System.Management.Automation.PSCustomObject]) {
+        throw [System.ArgumentException]::new("Configuration section '$Section' must be a JSON object.", $Section)
+    }
+    foreach ($prop in $sectionProp.Value.PSObject.Properties) {
+        if ($prop.Name -in $BlockedNames -or $prop.Name -notin $AllowedKeys) {
+            throw [System.ArgumentException]::new("Unsupported configuration key '$Section.$($prop.Name)'.", 'ConfigurationPath')
+        }
+        $Config.$Section | Add-Member -MemberType NoteProperty -Name $prop.Name -Value $prop.Value -Force
+    }
+}
+
+<#
+.SYNOPSIS
+Re-applies explicit command-line parameter overrides on top of values loaded from ConfigurationPath.
+
+.DESCRIPTION
+Ensures parameters explicitly bound by the caller take precedence over defaults imported from an external JSON configuration file.
+
+.PARAMETER Config
+The BridgeWatcher configuration object to update in place.
+
+.PARAMETER BoundParameters
+The calling New-BridgeConfiguration $PSBoundParameters dictionary.
+#>
+function Resolve-BridgeBoundConfigurationOverride {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param(
+        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Config,
+        [Parameter(Mandatory)][ValidateNotNull()][System.Collections.IDictionary]$BoundParameters
+    )
+
+    if ($BoundParameters.ContainsKey('BaseUrl')) {
+        $cliBase = ([string]$BoundParameters['BaseUrl']).Trim()
+        $Config.Urls.Source = $cliBase.TrimEnd('/') + '/'
+        $Config.Urls.BaseImage = $cliBase.TrimEnd('/')
+    }
+    foreach ($urlMap in @(@{ Param = 'OCRApiUrl'; Key = 'OCRApi' }, @{ Param = 'PushoverApiUrl'; Key = 'PushoverApi' })) {
+        if ($BoundParameters.ContainsKey($urlMap.Param)) {
+            $Config.Urls.($urlMap.Key) = ([string]$BoundParameters[$urlMap.Param]).Trim()
+        }
+    }
+    foreach ($defMap in @(@{ Param = 'DefaultIntervalSeconds'; Key = 'IntervalSeconds' }, @{ Param = 'DefaultMaxIterations'; Key = 'MaxIterations' }, @{ Param = 'MaxConsecutiveFailures'; Key = 'MaxConsecutiveFailures' })) {
+        if ($BoundParameters.ContainsKey($defMap.Param)) {
+            $Config.Defaults.($defMap.Key) = $BoundParameters[$defMap.Param]
+        }
+    }
+    if ($BoundParameters.ContainsKey('LogDirectory') -and -not [string]::IsNullOrWhiteSpace([string]$BoundParameters['LogDirectory'])) {
+        $Config.Defaults.LogDirectory = ([string]$BoundParameters['LogDirectory']).Trim()
+    }
+}
+
+<#
+.SYNOPSIS
+Loads and validates JSON overrides from ConfigurationPath into the configuration object.
+
+.DESCRIPTION
+Rejects UNC paths on Windows, validates top-level and section schemas against allowlists, and re-validates effective Defaults and Urls.
+
+.PARAMETER Config
+The BridgeWatcher configuration object to mutate.
+
+.PARAMETER ConfigurationPath
+The path to the JSON override file.
+#>
 function Import-BridgeConfigurationOverride {
     [CmdletBinding()]
     param(
@@ -220,15 +345,15 @@ function Import-BridgeConfigurationOverride {
         [string]$ConfigurationPath
     )
 
+    if ($ConfigurationPath.StartsWith('\\') -or $ConfigurationPath.StartsWith('//')) {
+        throw [System.ArgumentException]::new('ConfigurationPath must not be a UNC network path.', 'ConfigurationPath')
+    }
     if (-not (Test-Path -LiteralPath $ConfigurationPath -PathType Leaf)) {
         throw [System.IO.FileNotFoundException]::new("Configuration file not found: $ConfigurationPath", $ConfigurationPath)
     }
     $rawJson = Get-Content -LiteralPath $ConfigurationPath -Raw -Encoding utf8
-    $isLegacy = $null -ne $env:IsLegacyPowerShell
-    $isLegacyPowerShell = if ($isLegacy) { $env:IsLegacyPowerShell -eq 'true' } else { $PSVersionTable.PSVersion.Major -lt 7 }
-    $convertFromJsonSplat = @{
-        InputObject = $rawJson
-    }
+    $isLegacyPowerShell = if ($null -ne $env:IsLegacyPowerShell) { $env:IsLegacyPowerShell -eq 'true' } else { $PSVersionTable.PSVersion.Major -lt 7 }
+    $convertFromJsonSplat = @{ InputObject = $rawJson }
     if (-not $isLegacyPowerShell -and (Get-Command -Name ConvertFrom-Json).Parameters.ContainsKey('NoEnumerate')) {
         $convertFromJsonSplat['NoEnumerate'] = $true
     }
@@ -237,17 +362,18 @@ function Import-BridgeConfigurationOverride {
         throw [System.ArgumentException]::new("Configuration file must contain a JSON object: $ConfigurationPath", 'ConfigurationPath')
     }
     Assert-BridgeConfigurationOverrideTopLevel -FileConfig $fileConfig
+    $allowedKeys = @{
+        Urls     = @('Source', 'BaseImage', 'OCRApi', 'PushoverApi')
+        Defaults = @(
+            'IntervalSeconds', 'MaxIterations', 'MaxConsecutiveFailures',
+            'JsonDepth', 'MaxWaitTimeMinutes', 'HttpRequestTimeout',
+            'ScheduledReopenConfirmPolls', 'UnreadableScheduleReopenPolls',
+            'LogDirectory', 'PendingCheckpointDirectory', 'TimezoneIds'
+        )
+    }
+    $blockedNames = @('ToString', 'GetType', 'Equals', 'GetHashCode', 'PSObject', 'PSTypeNames')
     foreach ($section in @('Urls', 'Defaults')) {
-        $sectionProp = $fileConfig.PSObject.Properties[$section]
-        if ($null -eq $sectionProp -or $null -eq $sectionProp.Value) {
-            continue
-        }
-        if ($sectionProp.Value.PSObject.BaseObject -isnot [System.Management.Automation.PSCustomObject]) {
-            throw [System.ArgumentException]::new("Configuration section '$section' must be a JSON object.", $section)
-        }
-        foreach ($prop in $sectionProp.Value.PSObject.Properties) {
-            $Config.$section | Add-Member -MemberType NoteProperty -Name $prop.Name -Value $prop.Value -Force
-        }
+        Merge-BridgeConfigOverrideSection -Config $Config -FileConfig $fileConfig -Section $section -AllowedKeys $allowedKeys[$section] -BlockedNames $blockedNames
     }
     Assert-BridgeConfigurationDefault -Defaults $Config.Defaults
     Assert-BridgeConfigurationUrl -Urls $Config.Urls
@@ -328,19 +454,28 @@ function New-BridgeConfiguration {
         [int]$MaxConsecutiveFailures = 60,
 
         [Parameter()]
+        [AllowNull()][AllowEmptyString()]
         [string]$LogDirectory = '',
 
         [Parameter()]
+        [AllowNull()][AllowEmptyString()]
         [string]$ConfigurationPath = ''
     )
 
+    foreach ($urlParam in @('BaseUrl', 'OCRApiUrl', 'PushoverApiUrl')) {
+        if ($PSBoundParameters.ContainsKey($urlParam) -and [string]::IsNullOrWhiteSpace([string]$PSBoundParameters[$urlParam])) {
+            throw [System.ArgumentException]::new("Parameter $urlParam must not be blank or whitespace.", $urlParam)
+        }
+    }
+
     $hasTestDrive = Test-Path -Path 'TestDrive:\'
     $testDriveLog = if ($hasTestDrive) { 'TestDrive:\logs' } else { '' }
-    $defaultLogDir = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName($PSScriptRoot)), 'logs')
+    $localAppData = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)
+    $userBase = Resolve-BridgeFirstNonEmptyString -Candidates @($localAppData, [System.IO.Path]::GetTempPath())
+    $defaultLogDir = [System.IO.Path]::Combine($userBase, 'BridgeWatcher', 'logs')
     $LogDirectory = Resolve-BridgeFirstNonEmptyString -Candidates @($LogDirectory, $Env:BRIDGEWATCHER_OUT, $testDriveLog, $defaultLogDir)
 
     $testDrivePending = if ($hasTestDrive) { 'TestDrive:\pending-checkpoints' } else { '' }
-    $localAppData = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)
     $userPendingBase = Resolve-BridgeFirstNonEmptyString -Candidates @($localAppData, $LogDirectory)
     $defaultPendingDir = [System.IO.Path]::Combine($userPendingBase, 'BridgeWatcher', 'pending-checkpoints')
     $pendingCheckpointDir = Resolve-BridgeFirstNonEmptyString -Candidates @($Env:BRIDGEWATCHER_PENDING_DIR, $testDrivePending, $defaultPendingDir)
@@ -415,7 +550,9 @@ function New-BridgeConfiguration {
 
     if (-not [string]::IsNullOrWhiteSpace($ConfigurationPath)) {
         Import-BridgeConfigurationOverride -Config $config -ConfigurationPath $ConfigurationPath
+        Resolve-BridgeBoundConfigurationOverride -Config $config -BoundParameters $PSBoundParameters
     }
+    Assert-BridgeConfigurationDefault -Defaults $config.Defaults
     Assert-BridgeConfigurationUrl -Urls $config.Urls
 
     $config.psobject.TypeNames.Insert(0, 'BridgeWatcher.Configuration')

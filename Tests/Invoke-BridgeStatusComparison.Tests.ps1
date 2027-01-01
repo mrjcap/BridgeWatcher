@@ -1276,8 +1276,8 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
         $schedNoQuery = [PSCustomObject]@{ ImageUrl = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php' }
 
         Test-BridgeCleanOpenPage -PreviousBridge $schedNoQuery -CurrentBridge $cleanNoQuery | Should -BeTrue
-        Test-BridgeCleanOpenPage -PreviousBridge ([PSCustomObject]@{ ImageUrl = '' }) -CurrentBridge $cleanNoQuery | Should -BeFalse
-        Test-BridgeCleanOpenPage -PreviousBridge ([PSCustomObject]@{ ImageUrl = '?1' }) -CurrentBridge $cleanNoQuery | Should -BeFalse
+        Test-BridgeCleanOpenPage -PreviousBridge ([PSCustomObject]@{ ImageUrl = '' }) -CurrentBridge $cleanNoQuery | Should -BeTrue
+        Test-BridgeCleanOpenPage -PreviousBridge ([PSCustomObject]@{ ImageUrl = '?1' }) -CurrentBridge $cleanNoQuery | Should -BeTrue
         Test-BridgeCleanOpenPage -PreviousBridge $schedNoQuery -CurrentBridge ([PSCustomObject]@{ ImageUrl = '?/image-bridge-open-no-schedule.php'; HasScheduleImage = $false }) | Should -BeFalse
 
         $cleanQuery1 = [PSCustomObject]@{ ImageUrl = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?1' }
@@ -1330,6 +1330,16 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
         @($diffMorePrev | Where-Object -Property SideIndicator -EQ -Value '<=').Count | Should -Be -ExpectedValue 2
         @($diffMorePrev | Where-Object -FilterScript { $_.SideIndicator -eq '<=' -and $_.GefyraName -eq 'Ισθμία' }).Count | Should -Be -ExpectedValue 1
         @($diffMorePrev | Where-Object -FilterScript { $_.SideIndicator -eq '<=' -and $_.GefyraName -eq 'Ποσειδωνία' }).Count | Should -Be -ExpectedValue 1
+    }
+
+    It -Name 'Handles generic Dictionary instances in Test-BridgeRecordHasProperty and Get-BridgeOptionalProperty' -Test {
+        $dict = [System.Collections.Generic.Dictionary[string, object]]::new()
+        $dict['GefyraName'] = 'Ισθμία'
+
+        (Test-BridgeRecordHasProperty -InputObject $dict -PropertyName 'GefyraName') | Should -BeTrue
+        (Test-BridgeRecordHasProperty -InputObject $dict -PropertyName 'MissingProp') | Should -BeFalse
+        (Get-BridgeOptionalProperty -InputObject $dict -PropertyName 'GefyraName') | Should -BeExactly -ExpectedValue 'Ισθμία'
+        (Get-BridgeOptionalProperty -InputObject $dict -PropertyName 'MissingProp') | Should -BeNullOrEmpty
     }
 }
 }

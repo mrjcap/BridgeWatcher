@@ -68,23 +68,36 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = '/app/logs'
 }
 
-$configurationSplat = @{
-    DefaultIntervalSeconds = 300
-    DefaultMaxIterations   = 0
-    LogDirectory           = $OutDir
-}
 $ConfigurationPath = $Env:BRIDGEWATCHER_CONFIG_PATH
 if (-not [string]::IsNullOrWhiteSpace($ConfigurationPath)) {
     $ConfigurationPath = $ConfigurationPath.Trim()
     if (-not (Test-Path -LiteralPath $ConfigurationPath -PathType Leaf)) {
         throw [System.IO.FileNotFoundException]::new("BRIDGEWATCHER_CONFIG_PATH does not point to a file: $ConfigurationPath", $ConfigurationPath)
     }
-    $configurationSplat['ConfigurationPath'] = $ConfigurationPath
+    $Configuration = New-BridgeConfiguration -ConfigurationPath $ConfigurationPath
+    $rawConfigJson = Get-Content -LiteralPath $ConfigurationPath -Raw -Encoding utf8 | ConvertFrom-Json
+    $hasMaxIterationsOverride = ($null -ne $rawConfigJson.PSObject.Properties['Defaults']) -and ($null -ne $rawConfigJson.Defaults.PSObject.Properties['MaxIterations'])
+    $hasLogDirectoryOverride = ($null -ne $rawConfigJson.PSObject.Properties['Defaults']) -and ($null -ne $rawConfigJson.Defaults.PSObject.Properties['LogDirectory'])
+    if (-not $hasMaxIterationsOverride) {
+        $Configuration.Defaults.MaxIterations = 0
+    }
+    if (-not $hasLogDirectoryOverride) {
+        $Configuration.Defaults.LogDirectory = $OutDir
+    }
+} else {
+    $Configuration = New-BridgeConfiguration -DefaultIntervalSeconds 300 -DefaultMaxIterations 0 -LogDirectory $OutDir
 }
-$Configuration = New-BridgeConfiguration @configurationSplat
 $EffectiveOutDir = $Configuration.Defaults.LogDirectory
 if (-not (Test-Path -LiteralPath $EffectiveOutDir)) {
     New-Item -ItemType Directory -Path $EffectiveOutDir -Force | Out-Null
+}
+if (Test-Path -LiteralPath '/tmp' -PathType Container) {
+    try {
+        $healthMaxMinutes = [Math]::Max(10, [int][Math]::Ceiling(($Configuration.Defaults.IntervalSeconds * 2) / 60.0))
+        [System.IO.File]::WriteAllText('/tmp/.bridgewatcher-health', "$EffectiveOutDir|$healthMaxMinutes`n", [System.Text.UTF8Encoding]::new($false))
+    } catch {
+        $null = $_
+    }
 }
 try {
     $startBridgeStatusMonitorSplat = @{

@@ -6,6 +6,10 @@ if [[ ${ELASTICSEARCH_PROTOCOL-https} != https ]]; then
   exit 1
 fi
 
+if [[ -n ${ELASTICSEARCH_HOST+x} && -z $ELASTICSEARCH_HOST ]]; then
+  echo 'Set ELASTICSEARCH_HOST to a bare host without a scheme, port, or path.' >&2
+  exit 1
+fi
 host=${ELASTICSEARCH_HOST-}
 ipv6='^\[[[:xdigit:]:.]+\]$'
 if [[ -n $host && ! $host =~ ^[[:alnum:]._-]+$ && ! $host =~ $ipv6 ]]; then
