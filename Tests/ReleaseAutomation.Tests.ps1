@@ -400,7 +400,8 @@
             $script:publishWorkflow | Should -Match -RegularExpression '(?s)Get-ReleaseNotes\.ps1.{0,200}-IncludeCompareLink'
             $script:publishWorkflow | Should -Match -RegularExpression 'generate_release_notes:\s*false'
             $script:publishWorkflow | Should -Match -RegularExpression 'git fetch origin "\+refs/heads/\$REF_NAME:refs/remotes/origin/\$REF_NAME"'
-            $script:publishWorkflow | Should -Match -RegularExpression 'git merge --ff-only "origin/\$REF_NAME"'
+            $script:publishWorkflow | Should -Not -Match -RegularExpression 'git merge --ff-only'
+            $script:publishWorkflow | Should -Match -RegularExpression 'keeping HEAD pinned at \$\(git rev-parse HEAD\)'
             $script:publishWorkflow | Should -Match -RegularExpression 'target_commitish:\s*\$\{\{\s*steps\.push_changes\.outputs\.commit_sha\s*\}\}'
             $script:publishWorkflow | Should -Match -RegularExpression 'steps\.set_failure_output\.outputs\.published'
             $script:publishWorkflow | Should -Not -Match -RegularExpression 'Find-Module[^\r\n]*-ErrorAction\s+SilentlyContinue'
@@ -539,6 +540,59 @@
             $rebaseExit | Should -Not -Be -ExpectedValue 0
             $null = git -C $workerDocs rebase --abort 2>&1
             (git -C $bareRemote rev-parse main).Trim() | Should -Be -ExpectedValue $originBeforeConflict
+        }
+
+        It -Name 'Keeps detached release HEAD pinned on concurrent main merge and rebases detached docs commit cleanly' -Test {
+            $matrixDir = Join-Path -Path $TestDrive -ChildPath 'detached-pin-matrix'
+            $bareRemote = Join-Path -Path $matrixDir -ChildPath 'origin.git'
+            $workerMain = Join-Path -Path $matrixDir -ChildPath 'worker-main'
+            $workerPin = Join-Path -Path $matrixDir -ChildPath 'worker-pin'
+            $null = New-Item -ItemType Directory -Path $matrixDir -Force
+            $null = git init --bare -q $bareRemote
+            $null = git -C $bareRemote symbolic-ref HEAD refs/heads/main
+
+            $null = git clone -q $bareRemote $workerMain 2>&1
+            $null = git -C $workerMain checkout -q -B main 2>&1
+            $null = git -C $workerMain config user.name 'Release Bot'
+            $null = git -C $workerMain config user.email 'bot@example.com'
+            $null = git -C $workerMain config commit.gpgsign false
+            $docsSubdir = Join-Path -Path $workerMain -ChildPath 'docs/cmdlets'
+            $null = New-Item -ItemType Directory -Path $docsSubdir -Force
+            Set-Content -LiteralPath (Join-Path -Path $docsSubdir -ChildPath 'Update-BridgeStatus.md') -Value 'v1 doc' -Encoding utf8
+            Set-Content -LiteralPath (Join-Path -Path $workerMain -ChildPath 'README.md') -Value 'v1 readme' -Encoding utf8
+            $null = git -C $workerMain add -A
+            $null = git -C $workerMain commit --no-verify -q -m 'chore: seed release commit'
+            $null = git -C $workerMain push -q -u origin main 2>&1
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+            $releaseSha = (git -C $workerMain rev-parse HEAD).Trim()
+
+            $null = git clone -q $bareRemote $workerPin 2>&1
+            $null = git -C $workerPin checkout -q --detach $releaseSha 2>&1
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+            $null = git -C $workerPin config user.name 'Release Bot'
+            $null = git -C $workerPin config user.email 'bot@example.com'
+            $null = git -C $workerPin config commit.gpgsign false
+
+            Set-Content -LiteralPath (Join-Path -Path $workerMain -ChildPath 'README.md') -Value 'concurrent main commit' -Encoding utf8
+            $null = git -C $workerMain add -A
+            $null = git -C $workerMain commit --no-verify -q -m 'ci: concurrent merge'
+            $null = git -C $workerMain push -q origin main 2>&1
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+
+            $null = git -C $workerPin fetch origin '+refs/heads/main:refs/remotes/origin/main' 2>&1
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+            $aheadCount = [int](git -C $workerPin rev-list --count 'origin/main..HEAD').Trim()
+            $aheadCount | Should -Be -ExpectedValue 0
+            (git -C $workerPin rev-parse HEAD).Trim() | Should -Be -ExpectedValue $releaseSha
+
+            Set-Content -LiteralPath (Join-Path -Path $workerPin -ChildPath 'docs/cmdlets/Update-BridgeStatus.md') -Value 'v2 regenerated doc' -Encoding utf8
+            $null = git -C $workerPin add -A
+            $null = git -C $workerPin commit --no-verify -q -m 'docs: regenerate cmdlet reference'
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+            $null = git -C $workerPin pull --rebase -q origin main 2>&1
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+            $null = git -C $workerPin push -q origin 'HEAD:main' 2>&1
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
         }
     }
 }

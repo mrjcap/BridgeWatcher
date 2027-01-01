@@ -155,12 +155,18 @@ jobs:
     secrets:
       CODACY_PROJECT_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN }}
 
+  formal-verification:
+    name: Formal Verification
+    needs: [pre-release]
+    if: needs.pre-release.outputs.can_proceed == 'true'
+    uses: ./.github/workflows/formal-verification.yml
+
   gatekeeper:
     name: Release Gatekeeper
     runs-on: ubuntu-26.04
     environment: release
-    needs: [ci, security-analysis]
-    if: needs.ci.result == 'success' && needs.security-analysis.result == 'success'
+    needs: [ci, security-analysis, formal-verification]
+    if: needs.ci.result == 'success' && needs.security-analysis.result == 'success' && needs.formal-verification.result == 'success'
     permissions:
       contents: write
     outputs:
@@ -297,12 +303,13 @@ jobs:
 
   publish-module:
     name: Publish Module
-    needs: [gatekeeper, security-analysis, docs-generation, ci]
+    needs: [gatekeeper, security-analysis, docs-generation, ci, formal-verification]
     if: |
       needs.gatekeeper.outputs.proceed_with_release == 'true' &&
       needs.security-analysis.result == 'success' &&
       needs.docs-generation.result == 'success' &&
-      needs.ci.result == 'success'
+      needs.ci.result == 'success' &&
+      needs.formal-verification.result == 'success'
     permissions:
       contents: write
       pull-requests: read
@@ -368,7 +375,7 @@ jobs:
           echo "| Docker Build | ${DOCKER_BUILD_RESULT:-skipped} | $( [ "$DOCKER_BUILD_RESULT" = "success" ] && echo ' Built' || echo 'N/A' ) |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
 
-          if [[ "$PROCEED_WITH_RELEASE" == "true" && "$MODULE_PUBLISH_RESULT" == "success" ]]; then
+          if [[ "$PROCEED_WITH_RELEASE" == "true" && "$MODULE_PUBLISH_RESULT" == "success" && "$DOCKER_BUILD_RESULT" == "success" ]]; then
             echo "##  Release Status: SUCCESS" >> $GITHUB_STEP_SUMMARY
           else
             echo "##  Release Status: FAILED or SKIPPED" >> $GITHUB_STEP_SUMMARY
