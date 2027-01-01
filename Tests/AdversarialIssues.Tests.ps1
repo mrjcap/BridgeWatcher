@@ -177,7 +177,7 @@ Describe -Name 'Adversarial Regression and Security Tests' -Fixture {
             Mock -ModuleName BridgeWatcher -CommandName Invoke-WebRequest -MockWith {
                 param($Uri)
                 if ($Uri -like '*image-bridge-open-with-schedule-posidonia*') {
-                    return [PSCustomObject]@{ Content = [byte[]]@(1, 2, 3, 4) }
+                    return [PSCustomObject]@{ Content = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A) }
                 }
                 $html = @'
 <div class="panel-primary"><h2>Ποσειδωνία</h2><img src="image-bridge-open-with-schedule-posidonia.php?1"></div>

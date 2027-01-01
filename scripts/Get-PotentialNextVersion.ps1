@@ -20,7 +20,11 @@ param (
 )
 
 try {
-    $tags = @(git tag --sort=version:refname | Where-Object -FilterScript { $_ -match '^v?\d+\.\d+\.\d+$' })
+    $rawTags = @(git tag --sort=version:refname)
+    if ($LASTEXITCODE -ne 0) {
+        throw "git tag failed with exit code $LASTEXITCODE"
+    }
+    $tags = @($rawTags | Where-Object -FilterScript { $_ -match '^v?\d+\.\d+\.\d+$' })
 
     if ($tags.Count -eq 0) {
         switch ($BumpType) {

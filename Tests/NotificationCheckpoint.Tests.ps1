@@ -333,7 +333,7 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
                 @(Resolve-BridgePreviousSnapshot -OutputFile $snap -ResolvedSnapshot $snap -Configuration $Cfg).Count | Should -Be -ExpectedValue 0
                 Test-Path -LiteralPath $journal | Should -BeFalse
 
-                Mock -CommandName Move-Item -MockWith { throw [System.IO.IOException]::new('Temp journal move blocked') }
+                Mock -CommandName Invoke-BridgePendingFileMove -MockWith { throw [System.IO.IOException]::new('Temp journal move blocked') }
                 Mock -CommandName Write-Warning -MockWith {}
                 Write-BridgePendingCheckpointFile -JournalPath $journal -Stamp 'MISSING' -CheckpointState @($recordNoHash)
                 Should -Invoke -CommandName Write-Warning -Times 1 -Exactly -Scope It -ParameterFilter { $Message -like '*Temp journal move blocked*' }
@@ -951,13 +951,13 @@ Describe -Name 'Per-bridge notification checkpoints' -Fixture {
             $script:JournalMoveAttempts = 0
             Mock -CommandName Start-Sleep -MockWith {}
             Mock -CommandName Write-Warning -MockWith {}
-            Mock -CommandName Move-Item -MockWith {
-                param($LiteralPath, $Destination)
+            Mock -CommandName Invoke-BridgePendingFileMove -MockWith {
+                param($SourcePath, $DestinationPath)
                 $script:JournalMoveAttempts++
                 if ($script:JournalMoveAttempts -eq 1) {
                     throw [System.IO.IOException]::new('Transient indexer lock on pending journal')
                 }
-                [System.IO.File]::Move($LiteralPath, $Destination, $true)
+                [System.IO.File]::Move($SourcePath, $DestinationPath, $true)
             }
 
             Write-BridgePendingCheckpointFile -JournalPath $journal -Stamp 'STAMP_1' -CheckpointState @($record)

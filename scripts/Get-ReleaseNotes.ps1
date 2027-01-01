@@ -58,7 +58,7 @@ $normalizedVersion = $Version -replace '^v', ''
 $changelog = Get-Content -LiteralPath $Path -Raw
 
 $escapedVersion = [regex]::Escape($normalizedVersion)
-$sectionPattern = "(## \[$escapedVersion\][^\r\n]*\r?\n(?:.*?\r?\n)*?)(?=\r?\n## |\Z)"
+$sectionPattern = "(?ms)(^## \[$escapedVersion\][^\r\n]*.*?)(?=^## |\z)"
 $sectionMatch = [regex]::Match($changelog, $sectionPattern)
 if (-not $sectionMatch.Success) {
     Write-Warning -Message "No changelog entry found for '$Version'"

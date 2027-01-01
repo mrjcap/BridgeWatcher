@@ -154,6 +154,61 @@ function Invoke-BridgeFileReplace {
 
 <#
 .SYNOPSIS
+Cleans up staged temporary and backup files after an atomic snapshot write attempt.
+
+.DESCRIPTION
+Removes any leftover temp file, deletes the backup file after a committed replacement, or restores the backup if replacement failed and the destination is missing.
+
+.PARAMETER TmpPath
+Staged temporary file path.
+
+.PARAMETER BackupPath
+Backup file path created by File.Replace.
+
+.PARAMETER Destination
+Resolved target snapshot path.
+
+.PARAMETER Replaced
+Whether the atomic replacement committed successfully.
+#>
+function Complete-BridgeAtomicWriteCleanup {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$TmpPath,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$BackupPath,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Destination,
+        [Parameter(Mandatory)][bool]$Replaced
+    )
+
+    if ([System.IO.File]::Exists($TmpPath)) {
+        Remove-Item -LiteralPath $TmpPath -Force -ErrorAction SilentlyContinue
+    }
+    if ($Replaced -and [System.IO.File]::Exists($BackupPath)) {
+        $backupCleanupError = $null
+        try {
+            [System.IO.File]::Delete($BackupPath)
+        } catch {
+            $backupCleanupError = $_
+        }
+        if ($null -ne $backupCleanupError) {
+            Write-Warning -Message "Failed to delete committed snapshot backup '$BackupPath': $($backupCleanupError.Exception.Message)" -WarningAction Continue
+        }
+    } elseif (-not $Replaced -and [System.IO.File]::Exists($BackupPath) -and -not [System.IO.File]::Exists($Destination)) {
+        $restoreFailure = $null
+        try {
+            Move-Item -LiteralPath $BackupPath -Destination $Destination -ErrorAction Stop
+        } catch {
+            $restoreFailure = $_
+        }
+        if ($null -ne $restoreFailure) {
+            Write-Warning -Message "Failed to restore snapshot backup '$BackupPath' to '$Destination': $($restoreFailure.Exception.Message)"
+        }
+    }
+}
+
+<#
+.SYNOPSIS
 Εγγράφει περιεχόμενο JSON ατομικά μέσω προσωρινού αρχείου.
 
 .DESCRIPTION
@@ -184,26 +239,11 @@ function Write-BridgeAtomicJson {
             Invoke-BridgeFileReplace -SourcePath $tmpPath -DestinationPath $destination -BackupPath $backupPath
             $replaced = $true
         } else {
-            Move-Item -LiteralPath $tmpPath -Destination $destination -Force -ErrorAction Stop
+            [System.IO.File]::Move($tmpPath, $destination, $true)
+            $replaced = $true
         }
-    }
-    finally {
-        if ([System.IO.File]::Exists($tmpPath)) {
-            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
-        }
-        if ($replaced -and [System.IO.File]::Exists($backupPath)) {
-            [System.IO.File]::Delete($backupPath)
-        } elseif (-not $replaced -and [System.IO.File]::Exists($backupPath) -and -not [System.IO.File]::Exists($destination)) {
-            $restoreFailure = $null
-            try {
-                Move-Item -LiteralPath $backupPath -Destination $destination -ErrorAction Stop
-            } catch {
-                $restoreFailure = $_
-            }
-            if ($null -ne $restoreFailure) {
-                Write-Warning -Message "Failed to restore snapshot backup '$backupPath' to '$destination': $($restoreFailure.Exception.Message)"
-            }
-        }
+    } finally {
+        Complete-BridgeAtomicWriteCleanup -TmpPath $tmpPath -BackupPath $backupPath -Destination $destination -Replaced $replaced
     }
 }
 
@@ -323,7 +363,7 @@ function Export-BridgeStatusJson {
     }
 
     process {
-        $isEmptyCollection = ($Data -is [System.Collections.IEnumerable]) -and ($Data -isnot [string]) -and ($Data.Count -eq 0)
+        $isEmptyCollection = ($Data -is [System.Collections.ICollection]) -and ($Data -isnot [System.Collections.IDictionary]) -and ($Data -isnot [string]) -and ($Data.Count -eq 0)
         if ($null -ne $Data -and -not $isEmptyCollection) {
             $items.Add($Data)
         }
@@ -333,26 +373,34 @@ function Export-BridgeStatusJson {
         try {
             $dataToExport = if ($items.Count -eq 1) { $items[0] } else { $items.ToArray() }
 
-            if ($PSCmdlet.ShouldProcess($Path, "Create JSON export")) {
-                $dirFailure = Initialize-BridgeExportDirectory -Path $Path -DirectoryNotExistsMessage $directoryNotExistsMessage -ErrorStage $errorStage -Configuration $Configuration
-                if ($null -ne $dirFailure) {
-                    return $dirFailure
+            if (-not $PSCmdlet.ShouldProcess($Path, "Create JSON export")) {
+                return [PSCustomObject]@{
+                    Success      = $false
+                    Skipped      = $true
+                    Data         = @{ ExportedPath = $Path; RecordCount = 0 }
+                    ErrorMessage = 'Skipped by ShouldProcess (-WhatIf or declined -Confirm).'
+                    ErrorCode    = 'SKIPPED_SHOULD_PROCESS'
+                    Timestamp    = ([DateTime]::Now.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture))
                 }
-
-                $json = ConvertTo-Json -InputObject $dataToExport -Depth $resolvedDepth -Compress
-                Write-BridgeAtomicJson -Path $Path -JsonContent $json
-                if ($null -ne $ExecutionContext.InvokeCommand.GetCommand('Clear-BridgePendingSnapshot', [System.Management.Automation.CommandTypes]::Function)) {
-                    $resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
-                    Clear-BridgePendingSnapshot -ResolvedSnapshot $resolvedPath -Configuration $Configuration
-                    $script:PendingClearedByLastExport = $resolvedPath
-                }
-
-                $writeBridgeLogSplat = @{
-                    Stage   = $analysisStage
-                    Message = "$successMessage`: $Path"
-                }
-                Write-BridgeExportLogSafe @writeBridgeLogSplat -Configuration $Configuration
             }
+            $dirFailure = Initialize-BridgeExportDirectory -Path $Path -DirectoryNotExistsMessage $directoryNotExistsMessage -ErrorStage $errorStage -Configuration $Configuration
+            if ($null -ne $dirFailure) {
+                return $dirFailure
+            }
+
+            $json = ConvertTo-Json -InputObject $dataToExport -Depth $resolvedDepth -Compress
+            Write-BridgeAtomicJson -Path $Path -JsonContent $json
+            if ($null -ne $ExecutionContext.InvokeCommand.GetCommand('Clear-BridgePendingSnapshot', [System.Management.Automation.CommandTypes]::Function)) {
+                $resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+                Clear-BridgePendingSnapshot -ResolvedSnapshot $resolvedPath -Configuration $Configuration
+                $script:PendingClearedByLastExport = $resolvedPath
+            }
+
+            $writeBridgeLogSplat = @{
+                Stage   = $analysisStage
+                Message = "$successMessage`: $Path"
+            }
+            Write-BridgeExportLogSafe @writeBridgeLogSplat -Configuration $Configuration
 
             $recordCount = Get-BridgeExportRecordCount -DataToExport $dataToExport -BufferedCount $items.Count
             return [PSCustomObject]@{
@@ -360,7 +408,7 @@ function Export-BridgeStatusJson {
                 Data         = @{ ExportedPath = $Path; RecordCount = $recordCount }
                 ErrorMessage = ''
                 ErrorCode    = ''
-                Timestamp    = ([DateTime]::Now.ToString('o'))
+                Timestamp    = ([DateTime]::Now.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture))
             }
         }
         catch {
@@ -377,7 +425,8 @@ function Export-BridgeStatusJson {
                 Data         = $null
                 ErrorMessage = $errorMessage
                 ErrorCode    = 'JSON_EXPORT_FAILURE'
-                Timestamp    = ([DateTime]::Now.ToString('o'))
+                Exception    = $_.Exception
+                Timestamp    = ([DateTime]::Now.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture))
             }
         }
     }

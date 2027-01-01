@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(pwd)"
 IMAGE_TAG="${IMAGE_TAG:-mrjcap/bridgewatcher:local-e2e}"
 E2E_FIXTURE_IMAGE="${E2E_FIXTURE_IMAGE:-ghcr.io/astral-sh/uv:python3.13-alpine@sha256:e7bf1edaf7135c675040863f5c6a42bf7322992c0169623455eef570d6a40a10}"
-FILEBEAT_IMAGE="${FILEBEAT_IMAGE:-$(grep -E 'image:\s*docker\.elastic\.co/beats/filebeat:' "$ROOT/docker-compose.yml" | awk '{print $2}')}"
+FILEBEAT_IMAGE="${FILEBEAT_IMAGE:-$(grep -E 'image:\s*docker\.elastic\.co/beats/filebeat:' "$ROOT/docker-compose.yml" | awk '{print $2}' | tr -d '\r')}"
 MODE="${1:-all}"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/bw-contract-parity.XXXXXX")"
@@ -191,26 +191,80 @@ output.logstash:
 YAML
   chmod 0644 "$WORK/es-disabled.yml"
   rc=0
-  out=$(docker run --rm --user root --read-only \
+  out=$(timeout 30 docker run --rm --user root --read-only \
     --security-opt no-new-privileges:true --cap-drop ALL \
-    --tmpfs /usr/share/filebeat/logs --tmpfs /usr/share/filebeat/data \
+    --tmpfs /usr/share/filebeat/logs --tmpfs /usr/share/filebeat/data --tmpfs /tmp:rw,exec,nosuid \
     -v "$WORK/es-disabled.yml:/usr/share/filebeat/filebeat.yml:ro" \
     -v "$ROOT/Docker/check-endpoint.sh:/usr/share/filebeat/check-endpoint.sh:ro" \
     -v "$ROOT/Docker/start-filebeat.sh:/usr/share/filebeat/start-filebeat.sh:ro" \
     -e ELASTICSEARCH_PROTOCOL=http \
     --entrypoint bash "$FILEBEAT_IMAGE" -c '
       set -euo pipefail
-      config=$(filebeat export config --strict.perms=false)
-      es=$(printf "%s\n" "$config" | awk "
-        /^output:\$/ { in_output = 1; next }
-        in_output && /^[^ ]/ { in_output = 0 }
-        in_output && /^  [^ ]/ { in_elasticsearch = (\$0 == \"  elasticsearch:\"); if (in_elasticsearch) found = 1; next }
-        in_output && in_elasticsearch && /^    enabled: false\$/ { found = 0 }
-        END { print found ? \"true\" : \"false\" }
-      ")
-      [[ "$es" == "false" ]]
+      shim_dir="$(mktemp -d)"
+      trap "rm -rf \"$shim_dir\"" EXIT
+      cat > "$shim_dir/filebeat" <<'"'"'SH'"'"'
+#!/usr/bin/env bash
+if [[ "${1-}" == "export" ]]; then
+  exec /usr/share/filebeat/filebeat "$@"
+fi
+printf "FILEBEAT_EXEC_OK\n"
+SH
+      chmod +x "$shim_dir/filebeat"
+      out="$(PATH="$shim_dir:$PATH" bash /usr/share/filebeat/start-filebeat.sh)"
+      [[ "$out" == "FILEBEAT_EXEC_OK" ]]
     ' 2>&1) || rc=$?
-  record_result "$rc" "Filebeat-05: real export config treats output.elasticsearch.enabled=false as disabled" "$out"
+  record_result "$rc" "Filebeat-05: real start-filebeat.sh allows output.elasticsearch.enabled=false" "$out"
+
+  cat > "$WORK/scalar-es.yml" <<'YAML'
+filebeat.inputs:
+  - type: filestream
+    id: bridgewatcher-logs
+    paths:
+      - /var/log/bridgewatcher/*.log
+output.elasticsearch:
+  hosts: "http://plain-es.example.test:9200"
+YAML
+  chmod 0644 "$WORK/scalar-es.yml"
+  rc=0
+  out=$(docker run --rm --user root --read-only \
+    --security-opt no-new-privileges:true --cap-drop ALL \
+    --tmpfs /usr/share/filebeat/logs --tmpfs /usr/share/filebeat/data \
+    -v "$WORK/scalar-es.yml:/usr/share/filebeat/filebeat.yml:ro" \
+    -v "$ROOT/Docker/check-endpoint.sh:/usr/share/filebeat/check-endpoint.sh:ro" \
+    -v "$ROOT/Docker/start-filebeat.sh:/usr/share/filebeat/start-filebeat.sh:ro" \
+    -e ELASTICSEARCH_PROTOCOL=https \
+    "$FILEBEAT_IMAGE" /bin/bash /usr/share/filebeat/start-filebeat.sh 2>&1) || rc=$?
+  if [[ "$rc" -ne 0 && "$out" == *"HTTPS"* ]]; then
+    record_result 0 "Filebeat-06: real container rejects scalar http:// ES host"
+  else
+    record_result 1 "Filebeat-06: real container rejects scalar http:// ES host" "rc=$rc out=$out"
+  fi
+
+  cat > "$WORK/indent-es.yml" <<'YAML'
+filebeat.inputs:
+  - type: filestream
+    id: bridgewatcher-logs
+    paths:
+      - /var/log/bridgewatcher/*.log
+output.elasticsearch:
+  hosts:
+      - http://plain-es.example.test:9200
+YAML
+  chmod 0644 "$WORK/indent-es.yml"
+  rc=0
+  out=$(docker run --rm --user root --read-only \
+    --security-opt no-new-privileges:true --cap-drop ALL \
+    --tmpfs /usr/share/filebeat/logs --tmpfs /usr/share/filebeat/data \
+    -v "$WORK/indent-es.yml:/usr/share/filebeat/filebeat.yml:ro" \
+    -v "$ROOT/Docker/check-endpoint.sh:/usr/share/filebeat/check-endpoint.sh:ro" \
+    -v "$ROOT/Docker/start-filebeat.sh:/usr/share/filebeat/start-filebeat.sh:ro" \
+    -e ELASTICSEARCH_PROTOCOL=https \
+    "$FILEBEAT_IMAGE" /bin/bash /usr/share/filebeat/start-filebeat.sh 2>&1) || rc=$?
+  if [[ "$rc" -ne 0 && "$out" == *"HTTPS"* ]]; then
+    record_result 0 "Filebeat-07: real container rejects 6-space indented http:// ES host"
+  else
+    record_result 1 "Filebeat-07: real container rejects 6-space indented http:// ES host" "rc=$rc out=$out"
+  fi
 }
 
 run_bridgewatcher_parity() {
@@ -432,7 +486,7 @@ PWSH
     )
   fi
 
-  local run_out
+  local run_out docker_rc=0
   run_out=$(docker run --rm --pull=never --name "$APP" --network "$NET" \
     --read-only --tmpfs /tmp:rw,noexec,nosuid --cap-drop ALL --security-opt no-new-privileges \
     -e PARITY_HOST="$host" \
@@ -442,16 +496,21 @@ PWSH
     -v "$WORK/ca-empty:/e2e/ca-empty:ro" \
     "${extra_mounts[@]}" \
     --entrypoint pwsh "$IMAGE_TAG" \
-    -NoLogo -NoProfile -NonInteractive -Command "$pwsh_checks" 2>&1) || true
+    -NoLogo -NoProfile -NonInteractive -Command "$pwsh_checks" 2>&1) || docker_rc=$?
+
+  if [[ "$docker_rc" -ne 0 ]]; then
+    record_result 1 "BridgeWatcher container parity execution exited $docker_rc" "$run_out"
+    return
+  fi
 
   local line status name detail found=0
   while IFS= read -r line; do
     if [[ "$line" == PASS\|* ]]; then
-      found=1
+      found=$((found + 1))
       name="${line#PASS|}"
       record_result 0 "$name"
     elif [[ "$line" == FAIL\|* ]]; then
-      found=1
+      found=$((found + 1))
       status="${line#FAIL|}"
       name="${status%%|*}"
       detail="${status#*|}"
@@ -459,8 +518,8 @@ PWSH
     fi
   done <<< "$run_out"
 
-  if [[ "$found" -eq 0 ]]; then
-    record_result 1 "BridgeWatcher container parity execution" "$run_out"
+  if [[ "$found" -ne 6 ]]; then
+    record_result 1 "BridgeWatcher container parity check count" "expected 6 checks, got $found; output=$run_out"
     return
   fi
 

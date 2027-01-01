@@ -35,9 +35,13 @@ Coordinated disclosure credits reporters unless anonymity is requested.
 
 BridgeWatcher implements the following security controls:
 
-- Container isolation: All services run as non-root users inside Docker containers.
+- Container isolation: `bridgewatcher` runs as non-root `appuser` (UID 99) with a read-only root filesystem,
+  `cap_drop: [ALL]`, and `no-new-privileges:true`. The optional `siem` profile Filebeat sidecar enforces
+  read-only root, `cap_drop: [ALL]`, and `no-new-privileges:true`, running as `user: root` strictly to read
+  the `:ro` log volume mount.
 - Secrets management: Credentials are injected via Docker secrets, never baked into images.
-- Static analysis (SAST): Semgrep, Codacy, and PSScriptAnalyzer run in CI on every pull request.
+- Static analysis and secret scanning: Gitleaks, Codacy (`psscriptanalyzer`), and PSScriptAnalyzer run in CI
+  on every pull request (`ci.yml` and `codequality.yml`).
 - Container scanning: Trivy scans images for known CVEs before deployment.
 - Dependency pinning: All dependencies use pinned versions to prevent supply-chain drift.
 - Transport encryption: All external communication requires TLS 1.2 or higher.
@@ -89,7 +93,7 @@ BridgeWatcher credential and access controls align with NIST SP 800-53 IA-5 (Aut
 
 | Activity | Frequency | Method |
 | --- | --- | --- |
-| SAST and container scanning | Every PR | Automated via CI (Semgrep, Trivy) |
+| Static analysis and container scanning | Every PR | Automated via CI (Gitleaks, Codacy, Trivy) |
 | PSScriptAnalyzer security rules | Every PR | Automated via CI |
 | Risk assessment review | Annual | Manual review per `docs/RISK-ASSESSMENT.md` |
 | Credential rotation audit | Annual | Manual check of API key age and access logs |

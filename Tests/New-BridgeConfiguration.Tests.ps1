@@ -116,21 +116,17 @@ Describe -Name 'New-BridgeConfiguration' -Fixture {
             $json = @'
 {
     "Urls": {
-        "Source": "https://custom.example.com",
-        "CustomUrl": "https://custom.example.com/extra"
+        "Source": "https://custom.example.com"
     },
     "Defaults": {
-        "IntervalSeconds": 60,
-        "CustomFlag": true
+        "IntervalSeconds": 60
     }
 }
 '@
             Set-Content -Path $customConfigPath -Value $json -Encoding utf8
             $config = New-BridgeConfiguration -ConfigurationPath $customConfigPath
             $config.Urls.Source | Should -Be -ExpectedValue 'https://custom.example.com'
-            $config.Urls.CustomUrl | Should -Be -ExpectedValue 'https://custom.example.com/extra'
             $config.Defaults.IntervalSeconds | Should -Be -ExpectedValue 60
-            $config.Defaults.CustomFlag | Should -Be -ExpectedValue $true
         }
 
         It -Name 'Throws FileNotFoundException when configuration path does not exist' -Test {

@@ -1276,8 +1276,8 @@ Describe -Name 'Invoke-BridgeStatusComparison' -Fixture {
         $schedNoQuery = [PSCustomObject]@{ ImageUrl = 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-isthmia.php' }
 
         Test-BridgeCleanOpenPage -PreviousBridge $schedNoQuery -CurrentBridge $cleanNoQuery | Should -BeTrue
-        Test-BridgeCleanOpenPage -PreviousBridge ([PSCustomObject]@{ ImageUrl = '' }) -CurrentBridge $cleanNoQuery | Should -BeFalse
-        Test-BridgeCleanOpenPage -PreviousBridge ([PSCustomObject]@{ ImageUrl = '?1' }) -CurrentBridge $cleanNoQuery | Should -BeFalse
+        Test-BridgeCleanOpenPage -PreviousBridge ([PSCustomObject]@{ ImageUrl = '' }) -CurrentBridge $cleanNoQuery | Should -BeTrue
+        Test-BridgeCleanOpenPage -PreviousBridge ([PSCustomObject]@{ ImageUrl = '?1' }) -CurrentBridge $cleanNoQuery | Should -BeTrue
         Test-BridgeCleanOpenPage -PreviousBridge $schedNoQuery -CurrentBridge ([PSCustomObject]@{ ImageUrl = '?/image-bridge-open-no-schedule.php'; HasScheduleImage = $false }) | Should -BeFalse
 
         $cleanQuery1 = [PSCustomObject]@{ ImageUrl = 'https://www.topvision.gr/dioriga/image-bridge-open-no-schedule.php?1' }

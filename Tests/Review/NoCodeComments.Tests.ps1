@@ -295,6 +295,10 @@ Describe -Name 'Code Comment Ban and Ratchet Review' -Fixture {
             Get-RepoCommentFileKind -RelativePath 'Docker/Dockerfile' | Should -Be -ExpectedValue 'HashLine'
             Get-RepoCommentFileKind -RelativePath '.githooks/pre-commit' | Should -Be -ExpectedValue 'HashLine'
             Get-RepoCommentFileKind -RelativePath '.githooks/Invoke-StagedScriptAnalyzer.ps1' | Should -Be -ExpectedValue 'PowerShell'
+            Get-RepoCommentFileKind -RelativePath 'Docker/start-filebeat.sh' | Should -Be -ExpectedValue 'HashLine'
+            Get-RepoCommentFileKind -RelativePath 'Tests/E2E/fixture_server.py' | Should -Be -ExpectedValue 'HashLine'
+            Get-RepoCommentFileKind -RelativePath 'spec/verify.mjs' | Should -Be -ExpectedValue 'Markup'
+            Get-MarkupInitialMode -RelativePath 'spec/verify.mjs' | Should -Be -ExpectedValue 'Script'
             Get-RepoCommentFileKind -RelativePath 'docs/compliance_dashboard.html' | Should -Be -ExpectedValue 'Markup'
             Get-RepoCommentFileKind -RelativePath 'BridgeWatcher/Formats/BridgeStatus.format.ps1xml' | Should -Be -ExpectedValue 'Markup'
             Get-RepoCommentFileKind -RelativePath 'README.md' | Should -BeNullOrEmpty

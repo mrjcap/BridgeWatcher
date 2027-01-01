@@ -246,7 +246,7 @@ function Get-MarkupInitialMode {
         [Parameter(Mandatory)][string]$RelativePath
     )
 
-    if ($RelativePath -match '(?i)\.js$') { return 'Script' }
+    if ($RelativePath -match '(?i)\.(m|c)?js$') { return 'Script' }
     if ($RelativePath -match '(?i)\.css$') { return 'Style' }
     return 'Markup'
 }
@@ -489,8 +489,8 @@ function Get-RepoCommentFileKind {
     $leaf = $RelativePath.Substring($RelativePath.LastIndexOf('/') + 1)
 
     if ($leaf -match '(?i)\.(ps1|psm1|psd1)$') { return 'PowerShell' }
-    if ($leaf -match '(?i)\.(ya?ml)$') { return 'HashLine' }
-    if ($leaf -match '(?i)\.(html?|css|js|ps1xml|xml|xsl|xslt)$') { return 'Markup' }
+    if ($leaf -match '(?i)\.(ya?ml|sh|py)$') { return 'HashLine' }
+    if ($leaf -match '(?i)\.(html?|css|m?js|cjs|ps1xml|xml|xsl|xslt)$') { return 'Markup' }
     if ($leaf -in @('Dockerfile', '.gitignore', '.gitattributes', '.dockerignore', '.semgrepignore', '.gitleaksignore', '.editorconfig')) { return 'HashLine' }
     if ($RelativePath -match '^\.githooks/[^/]+$' -and $leaf -notmatch '\.') { return 'HashLine' }
 

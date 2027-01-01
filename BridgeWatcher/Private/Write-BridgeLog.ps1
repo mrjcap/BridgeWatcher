@@ -130,7 +130,7 @@ function Write-BridgeLogBatchFlush {
             }
         }
         if ($null -ne $flushFailure) {
-            Write-Warning -Message "Failed to write to log file '$targetLogPath': $($flushFailure.Exception.Message)"
+            Write-Warning -Message "Failed to write to log file '$targetLogPath': $($flushFailure.Exception.Message)" -WarningAction Continue
         } elseif ($isNewDailyLog) {
             Remove-BridgeExpiredLogFile -LogDirectory $logDir
         }
@@ -248,7 +248,24 @@ function Add-BridgeLogLine {
     )
 
     $encoding = if ($IsNewFile) { $script:BridgeLogUtf8Bom } else { $script:BridgeLogUtf8NoBom }
-    [System.IO.File]::AppendAllText($Path, "$Line$([System.Environment]::NewLine)", $encoding)
+    $payload = $encoding.GetBytes("$Line$([System.Environment]::NewLine)")
+    $fs = [System.IO.File]::Open(
+        $Path,
+        [System.IO.FileMode]::Append,
+        [System.IO.FileAccess]::Write,
+        [System.IO.FileShare]::ReadWrite
+    )
+    try {
+        if ($IsNewFile -and $fs.Length -eq 0) {
+            $preamble = $script:BridgeLogUtf8Bom.GetPreamble()
+            if ($preamble.Length -gt 0) {
+                $fs.Write($preamble, 0, $preamble.Length)
+            }
+        }
+        $fs.Write($payload, 0, $payload.Length)
+    } finally {
+        $fs.Dispose()
+    }
 }
 
 <#
@@ -276,27 +293,43 @@ function Resolve-BridgeLockFilePath {
 
     $parentDir = [System.IO.Path]::GetDirectoryName($FullKey)
     $leafName = [System.IO.Path]::GetFileName($FullKey)
-    $parentReady = -not [string]::IsNullOrEmpty($parentDir) -and -not [string]::IsNullOrEmpty($leafName)
-    if ($parentReady -and -not [System.IO.Directory]::Exists($parentDir)) {
-        try {
-            $null = [System.IO.Directory]::CreateDirectory($parentDir)
-        } catch {
-            $parentReady = $false
-            Write-Verbose -Message "Could not create lock parent directory '$parentDir': $($_.Exception.Message)"
-        }
+    if ([string]::IsNullOrEmpty($parentDir) -or [string]::IsNullOrEmpty($leafName)) {
+        throw [System.ArgumentException]::new("Cannot derive canonical lock path for '$FullKey'.", 'FullKey')
     }
-    $useParentDir = $parentReady -and [System.IO.Directory]::Exists($parentDir)
-    $lockDir = if ($useParentDir) { $parentDir } else { [System.IO.Path]::GetTempPath() }
-    $hashInput = if ($useParentDir) { $leafName } else { $FullKey }
-    $hashHex = Get-BridgeLockHashHex -InputKey $hashInput
-    $lockPath = [System.IO.Path]::Combine($lockDir, ".${Prefix}_$hashHex.lock")
-    if ($useParentDir) {
-        if ($script:BridgeLockPathByKey.Count -ge 64) {
-            $script:BridgeLockPathByKey.Clear()
-        }
-        $script:BridgeLockPathByKey[$LockCacheKey] = @{ ParentDir = $parentDir; LockPath = $lockPath }
+    if (-not [System.IO.Directory]::Exists($parentDir)) {
+        $null = [System.IO.Directory]::CreateDirectory($parentDir)
     }
+    $hashHex = Get-BridgeLockHashHex -InputKey $leafName
+    $lockPath = [System.IO.Path]::Combine($parentDir, ".${Prefix}_$hashHex.lock")
+    if ($script:BridgeLockPathByKey.Count -ge 64) {
+        $script:BridgeLockPathByKey.Clear()
+    }
+    $script:BridgeLockPathByKey[$LockCacheKey] = @{ ParentDir = $parentDir; LockPath = $lockPath }
     return $lockPath
+}
+
+<#
+.SYNOPSIS
+Determines whether an IOException represents a permanent filesystem failure that should not be retried.
+
+.DESCRIPTION
+Returns true for PathTooLongException and disk-full, read-only, or invalid-path HResult values on Windows and Unix.
+
+.PARAMETER Exception
+The caught IOException instance.
+
+.OUTPUTS
+[bool]
+#>
+function Test-BridgePermanentLockException {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNull()][System.IO.IOException]$Exception
+    )
+
+    if ($Exception -is [System.IO.PathTooLongException]) { return $true }
+    return ($Exception.HResult -in @(-2147024784, -2147024857, 30, 28))
 }
 
 <#
@@ -304,7 +337,7 @@ function Resolve-BridgeLockFilePath {
 Acquires an exclusive cross-process file lock for a logical target file path.
 
 .DESCRIPTION
-Places a deterministic SHA-256 lock file beside the target file (creating its parent directory when absent so concurrent workers share the same underlying lock inode regardless of temporary-directory settings, initialization ordering, or directory symlinks), falling back to the system temporary directory only when the parent directory cannot be created. Retries with jitter until an exclusive FileStream handle is obtained or the timeout elapses.
+Places a deterministic SHA-256 lock file beside the target file (creating its parent directory when absent so concurrent workers share the same underlying lock inode regardless of temporary-directory settings, initialization ordering, or directory symlinks). Retries with jitter until an exclusive FileStream handle is obtained or the timeout elapses.
 
 .PARAMETER Prefix
 Short namespace prefix for the lock file name.
@@ -336,7 +369,8 @@ function Wait-BridgePathLock {
         $lockPath = Resolve-BridgeLockFilePath -Prefix $Prefix -FullKey $fullKey -LockCacheKey $lockCacheKey
     }
     $lockStream = $null
-    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $timeoutMs = $TimeoutSeconds * 1000.0
     while ($null -eq $lockStream) {
         try {
             $lockStream = [System.IO.File]::Open(
@@ -346,16 +380,15 @@ function Wait-BridgePathLock {
                 [System.IO.FileShare]::None
             )
         } catch [System.IO.IOException] {
-            $lastError = $_
-            if ([DateTime]::UtcNow -ge $deadline) {
-                throw [System.TimeoutException]::new("Timed out waiting for lock '$lockPath'.", $lastError.Exception)
+            if (Test-BridgePermanentLockException -Exception $_.Exception) { throw }
+            if ($sw.Elapsed.TotalMilliseconds -ge $timeoutMs) {
+                throw [System.TimeoutException]::new("Timed out waiting for lock '$lockPath'.", $_.Exception)
             }
-            if ($lastError.Exception -is [System.IO.DirectoryNotFoundException]) {
+            if ($_.Exception -is [System.IO.DirectoryNotFoundException]) {
                 $null = $script:BridgeLockPathByKey.Remove($lockCacheKey)
                 $lockPath = Resolve-BridgeLockFilePath -Prefix $Prefix -FullKey $fullKey -LockCacheKey $lockCacheKey
             }
-            $delayMs = Get-Random -Minimum 10 -Maximum 40
-            Start-Sleep -Milliseconds $delayMs
+            Start-Sleep -Milliseconds (Get-Random -Minimum 10 -Maximum 40)
         }
     }
     return $lockStream
@@ -387,13 +420,19 @@ function Remove-BridgeExpiredLogFile {
         [Parameter()][ValidateRange(1, 3650)][int]$RetentionDays = 7
     )
 
-    $cutoff = (Get-Date).AddDays(-$RetentionDays)
-    $activeLockName = ".BridgeWatcherLog_$(Get-BridgeLockHashHex -InputKey 'BridgeWatcher.log').lock"
+    $cutoff = (Get-Date).AddDays(-$RetentionDays).Date
+    $dateRegex = [regex]::new('^BridgeWatcher-(\d{4}-\d{2}-\d{2})\.log$', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    $invariant = [System.Globalization.CultureInfo]::InvariantCulture
     Get-ChildItem -LiteralPath $LogDirectory -Filter 'BridgeWatcher-*.log' -File -ErrorAction SilentlyContinue |
-        Where-Object -FilterScript { $_.LastWriteTime -lt $cutoff } |
-        Remove-Item -Force -ErrorAction SilentlyContinue
-    Get-ChildItem -LiteralPath $LogDirectory -Filter '.BridgeWatcherLog_*.lock' -File -Force -ErrorAction SilentlyContinue |
-        Where-Object -FilterScript { $_.Name -ne $activeLockName -and $_.LastWriteTime -lt $cutoff } |
+        Where-Object -FilterScript {
+            $m = $dateRegex.Match($_.Name)
+            if (-not $m.Success) { return $false }
+            $fileDate = [datetime]::MinValue
+            if (-not [datetime]::TryParseExact($m.Groups[1].Value, 'yyyy-MM-dd', $invariant, [System.Globalization.DateTimeStyles]::None, [ref]$fileDate)) {
+                return $false
+            }
+            return ($fileDate -lt $cutoff -and $_.LastWriteTime -lt $cutoff)
+        } |
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
@@ -414,7 +453,7 @@ function Resolve-BridgeLogDirectory {
 
     $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RawLogDirectory)
     $isWinRooted = $RawLogDirectory.Length -ge 3 -and $RawLogDirectory[1] -eq ':' -and ($RawLogDirectory[2] -eq '\' -or $RawLogDirectory[2] -eq '/')
-    $isUnixRooted = $RawLogDirectory.Length -ge 1 -and $RawLogDirectory[0] -eq '/'
+    $isUnixRooted = (-not $IsWindows) -and $RawLogDirectory.Length -ge 1 -and $RawLogDirectory[0] -eq '/'
     if ($isWinRooted -or $isUnixRooted) {
         $script:BridgeLogLastRawDir = $RawLogDirectory
         $script:BridgeLogLastResolvedDir = $resolved
@@ -445,13 +484,14 @@ function Resolve-BridgeLogPathCache {
         [string]$LogDirectory
     )
 
+    $invariant = [System.Globalization.CultureInfo]::InvariantCulture
     $dateTicks = $Now.Date.Ticks
     if ($dateTicks -ne $script:BridgeLogLastDateTicks) {
-        $script:BridgeLogLastDateStr = $Now.ToString('yyyy-MM-dd')
+        $script:BridgeLogLastDateStr = $Now.ToString('yyyy-MM-dd', $invariant)
         $script:BridgeLogLastDateTicks = $dateTicks
     }
     if ($SecondTicks -ne $script:BridgeLogLastSecondTicks) {
-        $script:BridgeLogLastTimeStr = $Now.ToString('HH:mm:ss')
+        $script:BridgeLogLastTimeStr = $Now.ToString('HH:mm:ss', $invariant)
         $script:BridgeLogLastSecondTicks = $SecondTicks
     }
     if ($dateTicks -ne $script:BridgeLogLastPathDateTicks -or $LogDirectory -cne $script:BridgeLogLastPathDir) {
@@ -579,6 +619,37 @@ function Write-BridgeLogEntryToDisk {
 
 <#
 .SYNOPSIS
+Sanitizes control characters, ANSI escape sequences, BiDi overrides, and line breaks in log text.
+
+.DESCRIPTION
+Strips ANSI/BiDi/control sequences, flattens line breaks to single spaces, and truncates messages above 8,192 characters.
+
+.PARAMETER Message
+The raw log message string.
+
+.OUTPUTS
+[string]
+#>
+function Format-BridgeSanitizedLogText {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Message
+    )
+
+    if ($Message -match '[\r\n\x1b\u0085\u2028\u2029\u202A-\u202E\u2066-\u2069]') {
+        $Message = $Message -replace '\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)', ''
+        $Message = $Message -replace '\r\n|[\r\n\u0085\u2028\u2029]', ' '
+        $Message = $Message -replace '[\x00-\x1f\u202A-\u202E\u2066-\u2069]', ''
+    }
+    if ($Message.Length -gt 8192) {
+        return $Message.Substring(0, 8189) + '...'
+    }
+    return $Message
+}
+
+<#
+.SYNOPSIS
 Καταγράφει μηνύματα λειτουργίας του συστήματος.
 
 .DESCRIPTION
@@ -618,19 +689,8 @@ function Write-BridgeLog {
         [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration
     )
 
-    if ($Message -match '[\r\n]') {
-        $Message = $Message -replace '\r\n|\r|\n', ' '
-    }
+    $Message = Format-BridgeSanitizedLogText -Message $Message
     $isBatched = $script:BridgeLogBatchDepth -gt 0
-    $streamPrefByLevel = @{
-        Verbose = $VerbosePreference
-        Debug   = $DebugPreference
-        Warning = 'Continue'
-    }
-    if ((-not $isBatched) -or ($streamPrefByLevel[$Level] -ne 'SilentlyContinue')) {
-        Write-BridgeLogStream -Stage $Stage -Message $Message -Level $Level
-    }
-
     $rawLogDir = $Configuration.Defaults.LogDirectory
     $logDir = if ($rawLogDir -ceq $script:BridgeLogLastRawDir) { $script:BridgeLogLastResolvedDir } else { Resolve-BridgeLogDirectory -RawLogDirectory $rawLogDir }
     $now = if ($isBatched) { [DateTime]::Now } else { Get-Date }
@@ -641,18 +701,24 @@ function Write-BridgeLog {
 
     $logPath = $script:BridgeLogLastLogPath
     $logLine = "[$($script:BridgeLogLastTimeStr)] [$Stage] $Message"
-
     if (-not $isBatched) {
         Write-BridgeLogEntryToDisk -LogDirectory $logDir -LogPath $logPath -LogLine $logLine -Cmdlet $PSCmdlet
-        return
-    }
-    if ($logPath -ceq $script:BridgeLogBatchActivePath) {
-        $script:BridgeLogBatchActiveList.Add($logLine)
     } else {
-        Add-BridgeLogBatchEntry -LogPath $logPath -LogDirectory $logDir -LogLine $logLine
+        if ($logPath -ceq $script:BridgeLogBatchActivePath) {
+            $script:BridgeLogBatchActiveList.Add($logLine)
+        } else {
+            Add-BridgeLogBatchEntry -LogPath $logPath -LogDirectory $logDir -LogLine $logLine
+        }
+        if ($Level -eq 'Warning') { Write-BridgeLogBatchFlush -LogPath $logPath }
     }
-    if ($Level -eq 'Warning') {
-        Write-BridgeLogBatchFlush -LogPath $logPath
+
+    $streamPrefByLevel = @{
+        Verbose = $VerbosePreference
+        Debug   = $DebugPreference
+        Warning = 'Continue'
+    }
+    if ((-not $isBatched) -or ($streamPrefByLevel[$Level] -ne 'SilentlyContinue')) {
+        Write-BridgeLogStream -Stage $Stage -Message $Message -Level $Level
     }
 }
 

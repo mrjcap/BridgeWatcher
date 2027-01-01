@@ -89,10 +89,17 @@ function Resolve-BridgeScheduleComparableWindow {
     $zone = Resolve-BridgeScheduleTimeZone -TimezoneIds $TimezoneIds
     if ($null -ne $zone) {
         $nowComparable = (Get-Date).ToUniversalTime()
+        $fromSpec = [datetime]::SpecifyKind($From, [System.DateTimeKind]::Unspecified)
+        $toSpec = [datetime]::SpecifyKind($To, [System.DateTimeKind]::Unspecified)
+        $bothAmbiguous = $zone.IsAmbiguousTime($fromSpec) -and $zone.IsAmbiguousTime($toSpec) -and ($fromSpec -lt $toSpec)
         $fromComparable = ConvertTo-BridgeScheduleInstantUtc -WallTime $From -TimeZone $zone -PreferEarlierOffset
-        $toComparable = ConvertTo-BridgeScheduleInstantUtc -WallTime $To -TimeZone $zone
-        $displayFrom = if ($zone.IsInvalidTime([datetime]::SpecifyKind($From, [System.DateTimeKind]::Unspecified))) { $From.AddHours(1) } else { $From }
-        $displayTo = if ($zone.IsInvalidTime([datetime]::SpecifyKind($To, [System.DateTimeKind]::Unspecified))) { $To.AddHours(1) } else { $To }
+        $toComparable = if ($bothAmbiguous) {
+            ConvertTo-BridgeScheduleInstantUtc -WallTime $To -TimeZone $zone -PreferEarlierOffset
+        } else {
+            ConvertTo-BridgeScheduleInstantUtc -WallTime $To -TimeZone $zone
+        }
+        $displayFrom = if ($zone.IsInvalidTime($fromSpec)) { $From.AddHours(1) } else { $From }
+        $displayTo = if ($zone.IsInvalidTime($toSpec)) { $To.AddHours(1) } else { $To }
     } else {
         $nowComparable = Get-Date
         $fromComparable = $From
@@ -110,6 +117,115 @@ function Resolve-BridgeScheduleComparableWindow {
         DisplayFrom = $displayFrom
         DisplayTo   = $displayTo
         Duration    = $toComparable - $fromComparable
+    }
+}
+
+<#
+.SYNOPSIS
+Extracts extracted text and error indicators from a Google Cloud Vision OCR response object.
+
+.DESCRIPTION
+Reads textAnnotations[0].description with fallback to fullTextAnnotation.text and reports any top-level or per-image error objects without throwing.
+
+.PARAMETER ApiResponse
+The deserialized Google Cloud Vision API response object.
+
+.OUTPUTS
+[hashtable]
+#>
+function Get-BridgeOcrResponsePayload {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param (
+        [Parameter(Mandatory)][PSCustomObject]$ApiResponse
+    )
+
+    $topLevelError = Get-BridgeOptionalProperty -InputObject $ApiResponse -PropertyName 'error'
+    $responses = @(Get-BridgeOptionalProperty -InputObject $ApiResponse -PropertyName 'responses')
+    $imageError = $null
+    $annotations = @()
+    $fullText = $null
+    if ($responses.Count -gt 0 -and $null -ne $responses[0]) {
+        $imageError = Get-BridgeOptionalProperty -InputObject $responses[0] -PropertyName 'error'
+        $rawAnn = Get-BridgeOptionalProperty -InputObject $responses[0] -PropertyName 'textAnnotations'
+        if ($null -ne $rawAnn) { $annotations = @($rawAnn) }
+        $fullTextObj = Get-BridgeOptionalProperty -InputObject $responses[0] -PropertyName 'fullTextAnnotation'
+        if ($null -ne $fullTextObj) { $fullText = Get-BridgeOptionalProperty -InputObject $fullTextObj -PropertyName 'text' }
+    }
+    $ocrText = if ($annotations.Count -gt 0 -and $null -ne $annotations[0]) {
+        Get-BridgeOptionalProperty -InputObject $annotations[0] -PropertyName 'description'
+    } elseif (-not [string]::IsNullOrWhiteSpace([string]$fullText)) {
+        [string]$fullText
+    } else {
+        $null
+    }
+    return @{
+        OcrText  = $ocrText
+        HasError = ($null -ne $topLevelError -or $null -ne $imageError)
+    }
+}
+
+<#
+.SYNOPSIS
+Builds the Expired, Future, or Active OCR schedule result object from a normalized time window.
+
+.DESCRIPTION
+Formats display timestamps invariantly and computes Greek duration/advice text for the active schedule state.
+
+.PARAMETER Window
+Normalized comparable window returned by Resolve-BridgeScheduleComparableWindow.
+
+.PARAMETER Configuration
+BridgeWatcher configuration object.
+
+.OUTPUTS
+[PSCustomObject]
+#>
+function ConvertTo-BridgeScheduleStateObject {
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param (
+        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Window,
+        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration
+    )
+
+    $invariant = [System.Globalization.CultureInfo]::InvariantCulture
+    $fromStr = $Window.DisplayFrom.ToString('dd/MM/yyyy HH:mm', $invariant)
+    $toStr = $Window.DisplayTo.ToString('dd/MM/yyyy HH:mm', $invariant)
+    if ($Window.To -le $Window.Now) {
+        return [PSCustomObject]@{
+            'ScheduleState' = 'Expired'
+            'From'          = $fromStr
+            'To'            = $toStr
+            'ClosedFor'     = 'Ολοκληρώθηκε'
+            'OpensIn'       = 'Τώρα'
+            'Note1'         = 'Η γέφυρα έχει ανοίξει ή το χρονικό διάστημα έχει παρέλθει.'
+            'Note2'         = 'Η γέφυρα είναι ανοιχτή.'
+        }
+    }
+    $closedForText = ConvertTo-BridgeClosedDuration -Duration $Window.Duration
+    if ($Window.From -gt $Window.Now) {
+        return [PSCustomObject]@{
+            'ScheduleState' = 'Future'
+            'From'          = $fromStr
+            'To'            = $toStr
+            'ClosedFor'     = $closedForText
+            'OpensIn'       = ''
+            'Note1'         = ''
+            'Note2'         = "Η γέφυρα θα κλείσει στις $($Window.DisplayFrom.ToString('HH:mm', $invariant)) για $closedForText."
+        }
+    }
+    $minutesLeft = [Math]::Max(1, [int][Math]::Min([int]::MaxValue, ($Window.To - $Window.Now).TotalMinutes))
+    $minuteUnit = if ($minutesLeft -eq 1) { 'λεπτό' } else { 'λεπτά' }
+    $advice = Get-BridgeStatusAdvice -MinutesUntilOpen $minutesLeft -Configuration $Configuration
+    return [PSCustomObject]@{
+        'ScheduleState' = 'Active'
+        'From'          = $fromStr
+        'To'            = $toStr
+        'ClosedFor'     = $closedForText
+        'OpensIn'       = "$minutesLeft $minuteUnit"
+        'Note1'         = $advice
+        'Note2'         = "Η γέφυρα είναι ήδη κλειστή από τις $($Window.DisplayFrom.ToString('HH:mm', $invariant))."
     }
 }
 
@@ -146,30 +262,19 @@ function ConvertFrom-BridgeOCRResult {
 
     Enter-BridgeLogBatch
     try {
-    $textAnnotations = @()
-    $topLevelError = Get-BridgeOptionalProperty -InputObject $ApiResponse -PropertyName 'error'
-    $imageError = $null
-    $responses = @(Get-BridgeOptionalProperty -InputObject $ApiResponse -PropertyName 'responses')
-    if ($responses.Count -gt 0 -and $null -ne $responses[0]) {
-        $textAnnotations = @(Get-BridgeOptionalProperty -InputObject $responses[0] -PropertyName 'textAnnotations')
-        $imageError = Get-BridgeOptionalProperty -InputObject $responses[0] -PropertyName 'error'
-    }
+    $payload = Get-BridgeOcrResponsePayload -ApiResponse $ApiResponse
+    $ocrText = $payload.OcrText
 
     $timeRange = $null
-    if ($textAnnotations.Count -eq 0 -or $null -eq $textAnnotations[0]) {
+    if ($null -eq $ocrText) {
         $warningMessage = 'Δεν βρέθηκαν αποτελέσματα (textAnnotations) στην απόκριση OCR.'
     } else {
-        $ocrText = Get-BridgeOptionalProperty -InputObject $textAnnotations[0] -PropertyName 'description'
         Write-BridgeLogSafe -Stage 'Ανάλυση' -Message "Απόκριση OCR API: $ocrText" -Configuration $Configuration -WarningPrefix 'OCR response log write failed'
-        if ([string]::IsNullOrWhiteSpace($ocrText)) {
-            $warningMessage = 'Δεν κατέστη δυνατή η ανάλυση του κειμένου.'
-        } else {
-            $timeRange = ConvertTo-BridgeTimeRange -Lines $ocrText
-            $warningMessage = 'Δεν κατέστη δυνατή η ανάλυση χρονικού διαστήματος.'
-        }
+        $timeRange = if ([string]::IsNullOrWhiteSpace($ocrText)) { $null } else { ConvertTo-BridgeTimeRange -Lines $ocrText }
+        $warningMessage = if ([string]::IsNullOrWhiteSpace($ocrText)) { 'Δεν κατέστη δυνατή η ανάλυση του κειμένου.' } else { 'Δεν κατέστη δυνατή η ανάλυση χρονικού διαστήματος.' }
     }
     if (-not $timeRange) {
-        if ($null -ne $topLevelError -or $null -ne $imageError) {
+        if ($payload.HasError) {
             throw 'Google Vision reported an API or image error without a readable schedule.'
         }
         Write-BridgeLogSafe -Stage 'Σφάλμα' -Message $warningMessage -Level 'Warning' -Configuration $Configuration -WarningPrefix 'Empty OCR warning log write failed'
@@ -191,57 +296,7 @@ function ConvertFrom-BridgeOCRResult {
         Write-BridgeLogSafe -Stage 'Σφάλμα' -Message 'Δεν κατέστη δυνατή η ανάλυση χρονικού διαστήματος.' -Level 'Warning' -Configuration $Configuration -WarningPrefix 'Invalid DST schedule warning log write failed'
         return $null
     }
-    $nowComparable = $window.Now
-    $fromComparable = $window.From
-    $toComparable = $window.To
-    $displayFrom = $window.DisplayFrom
-    $displayTo = $window.DisplayTo
-    $duration = $window.Duration
-    $invariant = [System.Globalization.CultureInfo]::InvariantCulture
-
-    if ($toComparable -le $nowComparable) {
-        return [PSCustomObject]@{
-            'ScheduleState' = 'Expired'
-            'From'          = $displayFrom.ToString('dd/MM/yyyy HH:mm', $invariant)
-            'To'            = $displayTo.ToString('dd/MM/yyyy HH:mm', $invariant)
-            'ClosedFor'     = 'Ολοκληρώθηκε'
-            'OpensIn'       = 'Τώρα'
-            'Note1'         = 'Η γέφυρα έχει ανοίξει ή το χρονικό διάστημα έχει παρέλθει.'
-            'Note2'         = 'Η γέφυρα είναι ανοιχτή.'
-        }
-    }
-
-    $formatBridgeClosedDurationSplat = @{
-        Duration = $duration
-    }
-    $closedForText = ConvertTo-BridgeClosedDuration @formatBridgeClosedDurationSplat
-
-    if ($fromComparable -gt $nowComparable) {
-        return [PSCustomObject]@{
-            'ScheduleState' = 'Future'
-            'From'          = $displayFrom.ToString('dd/MM/yyyy HH:mm', $invariant)
-            'To'            = $displayTo.ToString('dd/MM/yyyy HH:mm', $invariant)
-            'ClosedFor'     = $closedForText
-            'OpensIn'       = ''
-            'Note1'         = ''
-            'Note2'         = "Η γέφυρα θα κλείσει στις $($displayFrom.ToString('HH:mm', $invariant)) για $closedForText."
-        }
-    }
-
-    $minutesLeft = [Math]::Max(1, [int]($toComparable - $nowComparable).TotalMinutes)
-    $getBridgeStatusAdviceSplat = @{
-        MinutesUntilOpen = $minutesLeft
-    }
-    $advice = Get-BridgeStatusAdvice @getBridgeStatusAdviceSplat -Configuration $Configuration
-    return [PSCustomObject]@{
-        'ScheduleState' = 'Active'
-        'From'          = $displayFrom.ToString('dd/MM/yyyy HH:mm', $invariant)
-        'To'            = $displayTo.ToString('dd/MM/yyyy HH:mm', $invariant)
-        'ClosedFor'     = $closedForText
-        'OpensIn'       = "$minutesLeft λεπτά"
-        'Note1'         = $advice
-        'Note2'         = "Η γέφυρα είναι ήδη κλειστή από τις $($displayFrom.ToString('HH:mm', $invariant))."
-    }
+    return (ConvertTo-BridgeScheduleStateObject -Window $window -Configuration $Configuration)
     } finally {
         Exit-BridgeLogBatch
     }

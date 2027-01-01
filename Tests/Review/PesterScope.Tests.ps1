@@ -1,18 +1,19 @@
-﻿$AutomaticVariables = @(
-    '_', 'input', 'args', 'this', 'true', 'false', 'null', 'MyInvocation',
-    'PSScriptRoot', 'PSCommandPath', 'ExecutionContext', 'Host', 'PID', 'Home',
-    'Error', 'EventError', 'foreach', 'LastExitCode', 'NestedPromptLevel',
-    'Profile', 'PSBoundParameters', 'PSCulture', 'PSDebugContext',
-    'PSHome', 'PSSenderInfo', 'PSUICulture', 'PSVersionTable', 'Pwd',
-    'ShellId', 'StackTrace', 'Matches'
-)
-
-$TestFiles = Get-ChildItem -Path "$PSScriptRoot/.." -Filter *.Tests.ps1 -Recurse | Where-Object -FilterScript {
-    $_.FullName -notlike "*Review*"
+﻿BeforeDiscovery -Scriptblock {
+    $script:TestFiles = @(Get-ChildItem -Path "$PSScriptRoot/.." -Filter *.Tests.ps1 -Recurse | Where-Object -FilterScript {
+        $_.FullName -notlike "*Review*"
+    })
 }
 
 Describe -Name "Pester 5 Scope Rule Compliance" -Fixture {
     BeforeAll -Scriptblock {
+        $script:AutomaticVariables = @(
+            '_', 'input', 'args', 'this', 'true', 'false', 'null', 'MyInvocation',
+            'PSScriptRoot', 'PSCommandPath', 'ExecutionContext', 'Host', 'PID', 'Home',
+            'Error', 'EventError', 'foreach', 'LastExitCode', 'NestedPromptLevel',
+            'Profile', 'PSBoundParameters', 'PSCulture', 'PSDebugContext',
+            'PSHome', 'PSSenderInfo', 'PSUICulture', 'PSVersionTable', 'Pwd',
+            'ShellId', 'StackTrace', 'Matches'
+        )
         <#
         .SYNOPSIS
         Extracts the direct ScriptBlockExpressionAst argument from a BeforeAll CommandAst.
@@ -47,7 +48,7 @@ Describe -Name "Pester 5 Scope Rule Compliance" -Fixture {
         }
     }
 
-    It -Name "Should use `$script:` scope for variables initialized inside BeforeAll blocks in <Name>" -ForEach $TestFiles -Test {
+    It -Name "Should use `$script:` scope for variables initialized inside BeforeAll blocks in <Name>" -ForEach $script:TestFiles -Test {
         $file = $_
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$null)
 
@@ -86,7 +87,7 @@ Describe -Name "Pester 5 Scope Rule Compliance" -Fixture {
                     $varPath = $left.VariablePath
                     $varName = $varPath.UserPath
 
-                    if (-not ($varPath.IsScript -or $varPath.IsGlobal) -and $varName -notin $AutomaticVariables) {
+                    if (-not ($varPath.IsScript -or $varPath.IsGlobal) -and $varName -notin $script:AutomaticVariables) {
                         $violations.Add([PSCustomObject]@{
                             Variable = $varName
                             Line     = $assign.Extent.StartLineNumber

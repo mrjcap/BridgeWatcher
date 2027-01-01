@@ -321,6 +321,7 @@ function Get-ChangedPathImpact {
             }
             '^run\.ps1$' {
                 $null = $selectedSet.Add('Tests/RunScript.Tests.ps1')
+                $null = $selectedSet.Add('Tests/DaemonSandboxE2E.Tests.ps1')
                 $null = $selectedSet.Add('Tests/LinterCompliance.Tests.ps1')
                 break
             }
@@ -338,6 +339,8 @@ function Get-ChangedPathImpact {
             }
             '^(README\.md|CHANGELOG\.md|LICENSE|docs/)' {
                 $null = $selectedSet.Add('Tests/DockerBuildWorkflow.Tests.ps1')
+                $null = $selectedSet.Add('Tests/PowerShellDocsWorkflow.Tests.ps1')
+                $null = $selectedSet.Add('Tests/ReleaseAutomation.Tests.ps1')
                 break
             }
             default { $unknownFiles.Add($file) }

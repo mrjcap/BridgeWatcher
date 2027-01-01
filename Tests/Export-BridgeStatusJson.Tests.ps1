@@ -26,7 +26,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
 
 
-            $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{Bridge = 'Test' }) -Path 'valid/path/file.json'
+            $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{Bridge = 'Test' }) -Path (Join-Path -Path $TestDrive -ChildPath 'valid/path/file.json')
 
 
 
@@ -47,7 +47,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
         It -Name 'Διαγράφει το προσωρινό αρχείο .tmp όταν το Move-Item αποτυγχάνει' -Test {
             $targetPath = Join-Path -Path $TestDrive -ChildPath 'atomic-fail.json'
-            Mock -CommandName Move-Item -MockWith { throw 'Simulated atomic move failure' }
+            $null = New-Item -ItemType Directory -Path $targetPath -Force
             Mock -CommandName Write-BridgeLog -MockWith {}
 
             $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ Bridge = 'Test' }) -Path $targetPath
@@ -86,36 +86,17 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
     Context -Name 'Όταν η αποθήκευση JSON είναι επιτυχής' -Fixture {
 
         It -Name 'Επιστρέφει BridgeResult με επιτυχία' -Test {
-
-            Mock -CommandName Test-Path -MockWith { $true }
-
-            Mock -CommandName New-Item -MockWith { }
-
-            Mock -CommandName Write-BridgeTempFile -MockWith {}
-
-            Mock -CommandName Move-Item -MockWith {}
-
+            $targetPath = Join-Path -Path $TestDrive -ChildPath 'valid-export.json'
             Mock -CommandName Write-BridgeLog -MockWith {}
 
-
-
-            $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{Bridge = 'Test' }) -Path 'valid/path/file.json'
-
-
+            $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{Bridge = 'Test' }) -Path $targetPath
 
             $result | Should -Not -BeNullOrEmpty
-
             $result.Success | Should -Be -ExpectedValue $true
-
-            $result.Data.ExportedPath | Should -Be -ExpectedValue 'valid/path/file.json'
-
+            $result.Data.ExportedPath | Should -Be -ExpectedValue $targetPath
             $result.Data.RecordCount | Should -Be -ExpectedValue 1
 
-
-
-
             Should -Invoke -CommandName Write-BridgeLog -Times 1 -Exactly -Scope It
-
         }
 
         It -Name 'Πρέπει να καταγράψει επιτυχές μήνυμα (Write-BridgeLog)' -Test {
@@ -130,7 +111,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
             Mock -CommandName Write-BridgeLog -MockWith {}
 
-            Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{Bridge = 'Test' }) -Path 'valid/path/file.json'
+            Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{Bridge = 'Test' }) -Path (Join-Path -Path $TestDrive -ChildPath 'valid/path/file.json')
 
 
             Should -Invoke -CommandName Write-BridgeLog -Times 1 -Exactly -Scope It
@@ -176,7 +157,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
 
 
-            $result = Export-BridgeStatusJson -Configuration $script:Config -Data @() -Path 'out.json'
+            $result = Export-BridgeStatusJson -Configuration $script:Config -Data @() -Path (Join-Path -Path $TestDrive -ChildPath 'out.json')
 
             $result | Should -Not -BeNullOrEmpty
 
@@ -204,7 +185,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
 
 
-            $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ gefyra = 'Ισθμία' }) -Path 'fake.json' -Verbose
+            $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ gefyra = 'Ισθμία' }) -Path (Join-Path -Path $TestDrive -ChildPath 'fake.json') -Verbose
 
 
 
@@ -241,7 +222,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
 
 
-            Export-BridgeStatusJson -Data @([pscustomobject]@{Test = 'Data' }) -Path 'test.json' -Configuration $config
+            Export-BridgeStatusJson -Data @([pscustomobject]@{Test = 'Data' }) -Path (Join-Path -Path $TestDrive -ChildPath 'test.json') -Configuration $config
 
 
 
@@ -259,7 +240,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
             $config = New-BridgeConfiguration
             $config.Defaults = [PSCustomObject]@{ }
 
-            Export-BridgeStatusJson -Data @([pscustomobject]@{Test = 'Data' }) -Path 'test.json' -Configuration $config
+            Export-BridgeStatusJson -Data @([pscustomobject]@{Test = 'Data' }) -Path (Join-Path -Path $TestDrive -ChildPath 'test.json') -Configuration $config
 
             Should -Invoke -CommandName ConvertTo-Json -ParameterFilter { $Depth -eq 10 } -Times 1
         }
@@ -284,7 +265,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
 
 
-            Export-BridgeStatusJson -Data @([pscustomobject]@{Test = 'Data' }) -Path 'test.json' -Configuration $config
+            Export-BridgeStatusJson -Data @([pscustomobject]@{Test = 'Data' }) -Path (Join-Path -Path $TestDrive -ChildPath 'test.json') -Configuration $config
 
 
 
@@ -312,7 +293,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
 
 
-            $result = Export-BridgeStatusJson -Data @([pscustomobject]@{Test = 'Data' }) -Path 'test.json' -Configuration $config
+            $result = Export-BridgeStatusJson -Data @([pscustomobject]@{Test = 'Data' }) -Path (Join-Path -Path $TestDrive -ChildPath 'test.json') -Configuration $config
 
 
 
@@ -337,7 +318,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
 
 
-            $result = Export-BridgeStatusJson -Data @([pscustomobject]@{Test = 'Data' }) -Path 'invalid/path/test.json' -Configuration $config
+            $result = Export-BridgeStatusJson -Data @([pscustomobject]@{Test = 'Data' }) -Path (Join-Path -Path $TestDrive -ChildPath 'invalid/path/test.json') -Configuration $config
 
 
 
@@ -370,7 +351,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
 
 
-            Export-BridgeStatusJson -Data @([pscustomobject]@{Test = 'Data' }) -Path 'test.json' -Configuration $config
+            Export-BridgeStatusJson -Data @([pscustomobject]@{Test = 'Data' }) -Path (Join-Path -Path $TestDrive -ChildPath 'test.json') -Configuration $config
 
 
 
@@ -398,7 +379,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
             Mock -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Disk full for log') }
             Mock -CommandName Write-Warning -MockWith {}
 
-            $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ GefyraName = 'Ισθμία' }) -Path 'bad-parent/out.json' -Confirm:$false
+            $result = Export-BridgeStatusJson -Configuration $script:Config -Data @([pscustomobject]@{ GefyraName = 'Ισθμία' }) -Path (Join-Path -Path $TestDrive -ChildPath 'bad-parent/out.json') -Confirm:$false
 
             $result.Success | Should -BeFalse
             $result.ErrorCode | Should -BeExactly -ExpectedValue 'DIRECTORY_NOT_EXISTS'
@@ -407,7 +388,7 @@ Describe -Name 'Δοκιμές Export-BridgeStatusJson' -Fixture {
 
         It -Name 'Returns structured JSON_EXPORT_FAILURE result when both JSON write and error logging fail' -Test {
             $targetPath = Join-Path -Path $TestDrive -ChildPath 'write-and-log-fail.json'
-            Mock -CommandName Move-Item -MockWith { throw [System.IO.IOException]::new('Target locked') }
+            Mock -CommandName Write-BridgeTempFile -MockWith { throw [System.IO.IOException]::new('Target locked') }
             Mock -CommandName Write-BridgeLog -MockWith { throw [System.IO.IOException]::new('Disk full for log') }
             Mock -CommandName Write-Warning -MockWith {}
 

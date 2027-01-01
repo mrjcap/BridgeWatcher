@@ -124,7 +124,7 @@ Describe -Name 'MC/DC Compound Predicate Truth-Table Matrix' -Fixture {
                     AllFourTrue  = Test-BridgeCleanOpenPage -PreviousBridge ([pscustomobject]@{ ImageUrl = $schedUrl }) -CurrentBridge ([pscustomobject]@{ ImageUrl = $openUrl; HasScheduleImage = $false })
                 }
             }
-            $res.NoPrevPath | Should -BeFalse
+            $res.NoPrevPath | Should -BeTrue
             $res.SamePath | Should -BeFalse
             $res.NotCleanUrl | Should -BeFalse
             $res.HasSchedImg | Should -BeFalse

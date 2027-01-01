@@ -40,6 +40,7 @@ function Invoke-BridgeOCRGoogleCloud {
     if (-not (Test-BridgeHttpsUrl -Url $ImageUri)) {
         throw [System.ArgumentException]::new('The OCR image must have an absolute HTTPS URL without embedded credentials.', 'ImageUri')
     }
+    $ImageUri = Resolve-BridgeTrustedImageUrl -BaseUrl $Configuration.Urls.BaseImage -ImageSrc $ImageUri -Cmdlet $PSCmdlet
 
     try {
         [byte[]]$imageBytes = Get-BridgeCachedImageBytes -Url $ImageUri -TimeoutSec $Configuration.Defaults.HttpRequestTimeout
@@ -48,7 +49,7 @@ function Invoke-BridgeOCRGoogleCloud {
             $DownloadedImageHash.Value = $imageHash
         }
         $base64Image = [System.Convert]::ToBase64String($imageBytes)
-        $requestBody = '{"requests":[{"image":{"content":"' + $base64Image + '"},"features":[{"type":"DOCUMENT_TEXT_DETECTION","model":"builtin/latest","maxResults":50}]}]}'
+        $requestBody = '{"requests":[{"image":{"content":"' + $base64Image + '"},"features":[{"type":"DOCUMENT_TEXT_DETECTION","model":"builtin/latest","maxResults":50}],"imageContext":{"languageHints":["el","en"]}}]}'
         $invokeOCRRequestSplat = @{
             ApiKey        = $ApiKey
             RequestBody   = $requestBody
@@ -74,9 +75,19 @@ function Invoke-BridgeOCRGoogleCloud {
         }
         return $result
     } catch {
+        $rawErrMsg = [string]$_.Exception.Message
+        $rxVar = Get-Variable -Scope Script -Name ErrorUrlSanitizeRegex -ErrorAction SilentlyContinue
+        $safeMsg = if ($null -ne $rxVar -and $null -ne $rxVar.Value) {
+            $rxVar.Value.Replace(
+                $rawErrMsg,
+                { param($match) Get-BridgeSanitizedDisplayUrl -Url $match.Value -BaseUrl $Configuration.Urls.BaseImage }
+            )
+        } else {
+            $rawErrMsg
+        }
         $writeBridgeLogSplat = @{
             Stage         = 'Σφάλμα'
-            Message       = "❌ Η αίτηση OCR απέτυχε: $_"
+            Message       = "❌ Η αίτηση OCR απέτυχε: $safeMsg"
             Level         = 'Warning'
             WarningPrefix = 'OCR orchestration error log write failed'
         }

@@ -419,12 +419,13 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
                 if ($script:ImgAttempt -eq 1) {
                     throw [System.Net.Http.HttpRequestException]::new('Transient 503')
                 }
-                return [pscustomobject]@{ Content = [byte[]]@(7, 8, 9) }
+                return [pscustomobject]@{ Content = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 7) }
             }
 
             $bytes = Get-BridgeImageBuffer -Url 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-posidonia.php?2' -TimeoutSec 5
-            $bytes.Length | Should -Be -ExpectedValue 3
-            $bytes[0] | Should -Be -ExpectedValue 7
+            $bytes.Length | Should -Be -ExpectedValue 9
+            $bytes[0] | Should -Be -ExpectedValue 0x89
+            $bytes[8] | Should -Be -ExpectedValue 7
             $script:ImgAttempt | Should -Be -ExpectedValue 2
 
             $script:FatalAttempt = 0
@@ -448,6 +449,19 @@ Describe -Name 'Get-BridgeStatusObject' -Fixture {
             { Get-BridgeImageBuffer -Url 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-posidonia.php?empty' -TimeoutSec 5 } |
                 Should -Throw -ExceptionType ([System.IO.InvalidDataException]) -ExpectedMessage '*empty*'
             $script:EmptyAttempt | Should -Be -ExpectedValue 3
+        }
+
+        It -Name 'Fails fast in one attempt with InvalidDataException when Get-BridgeImageBuffer receives non-image magic bytes' -Test {
+            $script:BadMagicAttempt = 0
+            Mock -CommandName Start-Sleep -MockWith {}
+            Mock -CommandName Invoke-WebRequest -MockWith {
+                $script:BadMagicAttempt++
+                return [pscustomobject]@{ Content = [System.Text.Encoding]::UTF8.GetBytes('<html>error</html>') }
+            }
+
+            { Get-BridgeImageBuffer -Url 'https://www.topvision.gr/dioriga/image-bridge-open-with-schedule-posidonia.php?badmagic' -TimeoutSec 5 } |
+                Should -Throw -ExceptionType ([System.IO.InvalidDataException]) -ExpectedMessage '*magic*'
+            $script:BadMagicAttempt | Should -Be -ExpectedValue 1
         }
     }
 }

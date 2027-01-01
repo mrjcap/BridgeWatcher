@@ -7,7 +7,7 @@
   "dependencyDashboard": {
     "autoclose": true
   },
-  "minimumReleaseAge": "0 days",
+  "minimumReleaseAge": "3 days",
   "customManagers": [
     {
       "customType": "regex",
@@ -100,6 +100,23 @@
       "automergeType": "pr",
       "platformAutomerge": true,
       "automergeStrategy": "squash"
+    },
+    {
+      "description": "Disable automerge for release-privileged workflows and Codacy analysis CLI",
+      "matchFileNames": [
+        ".github/workflows/release.yml",
+        ".github/workflows/publish.yml",
+        ".github/workflows/prepare-release.yml",
+        ".github/workflows/docker-build.yml"
+      ],
+      "automerge": false
+    },
+    {
+      "description": "Disable automerge for Codacy analysis CLI image",
+      "matchPackageNames": [
+        "codacy/codacy-analysis-cli"
+      ],
+      "automerge": false
     },
     {
       "description": "Update .NET 10/11 patches and Alpine versions; preserve amd64",

@@ -37,7 +37,7 @@ if (( ${#parents[@]} > 0 )); then
 fi
 
 snapshot=$(mktemp -d)
-trap 'rm -rf -- "$snapshot"' EXIT
+trap 'cd / && rm -rf -- "$snapshot"' EXIT
 
 git -C "$repo_root" diff --cached --name-only --diff-filter=ACMRT -z -- \
     ':(icase)*.ps1' ':(icase)*.psm1' ':(icase)*.psd1' > "$snapshot/paths"

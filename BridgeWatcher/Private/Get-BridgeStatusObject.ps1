@@ -1,7 +1,7 @@
 ﻿$script:BridgeImageBytesByUrl = [System.Collections.Generic.Dictionary[string, byte[]]]::new([System.StringComparer]::Ordinal)
 $script:BridgeImageHashByUrl = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
 $script:BridgeImageCacheOrder = [System.Collections.Generic.List[string]]::new()
-$script:ErrorUrlSanitizeRegex = [regex]::new('(?i)(?:(?:[a-z][a-z0-9+.-]*:)?//|mailto:)[^\s''")<>]+', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+$script:ErrorUrlSanitizeRegex = [regex]::new('(?:(?:[a-z][a-z0-9+.-]*:)?//|mailto:)[^\s''")<>]+', ([System.Text.RegularExpressions.RegexOptions]::Compiled -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant -bor [System.Text.RegularExpressions.RegexOptions]::IgnoreCase), [TimeSpan]::FromSeconds(1))
 $script:LastBaseUrlString = $null
 $script:LastBaseUriObject = $null
 $script:LastBaseHostStripped = $null
@@ -21,7 +21,24 @@ function Resolve-BridgeCachedBaseUri {
         [string]$BaseUrl
     )
 
-    $uriObj = [uri]("$($BaseUrl.TrimEnd('/'))/")
+    if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
+        $script:LastBaseUrlString = $BaseUrl
+        $script:LastBaseUriObject = $null
+        $script:LastBaseHostStripped = ''
+        return
+    }
+    $rawUri = $null
+    if (-not [uri]::TryCreate($BaseUrl, [UriKind]::Absolute, [ref]$rawUri)) {
+        $script:LastBaseUrlString = $BaseUrl
+        $script:LastBaseUriObject = $null
+        $script:LastBaseHostStripped = ''
+        return
+    }
+    $builder = [System.UriBuilder]::new($rawUri)
+    $builder.Query = ''
+    $builder.Fragment = ''
+    $builder.Path = $builder.Path.TrimEnd('/') + '/'
+    $uriObj = $builder.Uri
     $hostName = if ($uriObj.Host.StartsWith('www.', [System.StringComparison]::OrdinalIgnoreCase)) { $uriObj.Host.Substring(4) } else { $uriObj.Host }
     $script:LastBaseUrlString = $BaseUrl
     $script:LastBaseUriObject = $uriObj
@@ -46,7 +63,7 @@ function Get-BridgeImageCacheKey {
     $parsedUri = $null
     if ([uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$parsedUri)) {
         $authority = $parsedUri.GetLeftPart([System.UriPartial]::Authority).ToLowerInvariant()
-        return "$authority$($parsedUri.PathAndQuery)$($parsedUri.Fragment)"
+        return "$authority$($parsedUri.PathAndQuery)"
     }
     return $Url
 }
@@ -163,10 +180,79 @@ function Get-BridgeCachedImageHash {
 
 <#
 .SYNOPSIS
+Tests whether a byte array starts with a supported raster image magic header.
+
+.DESCRIPTION
+Accepts PNG, JPEG, GIF, BMP, and WebP magic-byte signatures while rejecting HTML, SVG, XML, and arbitrary non-image payloads.
+
+.PARAMETER Bytes
+The raw response bytes to validate.
+#>
+function Test-BridgeImageMagicByte {
+    param (
+        [byte[]]$Bytes
+    )
+
+    if ($null -eq $Bytes -or $Bytes.Length -lt 4) {
+        return $false
+    }
+    if ($Bytes.Length -ge 8 -and $Bytes[0] -eq 0x89 -and $Bytes[1] -eq 0x50 -and $Bytes[2] -eq 0x4E -and $Bytes[3] -eq 0x47 -and $Bytes[4] -eq 0x0D -and $Bytes[5] -eq 0x0A -and $Bytes[6] -eq 0x1A -and $Bytes[7] -eq 0x0A) {
+        return $true
+    }
+    if ($Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xD8 -and $Bytes[2] -eq 0xFF) {
+        return $true
+    }
+    if ($Bytes.Length -ge 6 -and $Bytes[0] -eq 0x47 -and $Bytes[1] -eq 0x49 -and $Bytes[2] -eq 0x46 -and $Bytes[3] -eq 0x38 -and ($Bytes[4] -eq 0x37 -or $Bytes[4] -eq 0x39) -and $Bytes[5] -eq 0x61) {
+        return $true
+    }
+    if ($Bytes.Length -ge 12 -and $Bytes[0] -eq 0x52 -and $Bytes[1] -eq 0x49 -and $Bytes[2] -eq 0x46 -and $Bytes[3] -eq 0x46 -and $Bytes[8] -eq 0x57 -and $Bytes[9] -eq 0x45 -and $Bytes[10] -eq 0x42 -and $Bytes[11] -eq 0x50) {
+        return $true
+    }
+    if ($Bytes[0] -eq 0x42 -and $Bytes[1] -eq 0x4D) {
+        return $true
+    }
+    return $false
+}
+
+<#
+.SYNOPSIS
+Extracts raw bytes from a web response stream, byte array, or string content.
+
+.DESCRIPTION
+Prefers RawContentStream to preserve binary payloads even when served with text content types, enforcing the 7.4 MB size cap before copying to a byte array.
+
+.PARAMETER Response
+The response object returned by Invoke-WebRequest.
+
+.OUTPUTS
+[byte[]]
+#>
+function Get-BridgeResponseRawByte {
+    [CmdletBinding()]
+    [OutputType([byte[]])]
+    param (
+        [Parameter(Mandatory)][object]$Response
+    )
+
+    $rawProp = $Response.PSObject.Properties['RawContentStream']
+    if ($null -ne $rawProp -and $rawProp.Value -is [System.IO.MemoryStream] -and $rawProp.Value.Length -gt 0) {
+        if ($rawProp.Value.Length -gt 7400000) {
+            throw [System.IO.InvalidDataException]::new('Schedule image response exceeded 7.4 MB limit.')
+        }
+        return $rawProp.Value.ToArray()
+    }
+    if ($Response.Content -is [byte[]]) {
+        return $Response.Content
+    }
+    return [System.Text.Encoding]::UTF8.GetBytes([string]$Response.Content)
+}
+
+<#
+.SYNOPSIS
 Extracts non-empty raw image bytes from a web response and disposes the response object.
 
 .DESCRIPTION
-Prefers RawContentStream to preserve binary image payloads even when served with text content types, falls back to byte array or UTF-8 string content, rejects zero-byte bodies with InvalidDataException, and always disposes IDisposable responses.
+Prefers RawContentStream to preserve binary image payloads even when served with text content types, falls back to byte array or UTF-8 string content, rejects zero-byte or non-image bodies with InvalidDataException, and always disposes IDisposable responses.
 
 .PARAMETER Response
 The response object returned by Invoke-WebRequest.
@@ -180,21 +266,34 @@ function Read-BridgeImageResponseBytes {
     )
 
     try {
-        $rawProp = $Response.PSObject.Properties['RawContentStream']
-        $bytes = if ($null -ne $rawProp -and $rawProp.Value -is [System.IO.MemoryStream] -and $rawProp.Value.Length -gt 0) {
-            [byte[]]($rawProp.Value.ToArray())
-        } elseif ($Response.Content -is [byte[]]) {
-            $Response.Content
-        } else {
-            [System.Text.Encoding]::UTF8.GetBytes([string]$Response.Content)
+        $scProp = $Response.PSObject.Properties['StatusCode']
+        if ($null -ne $scProp -and $null -ne $scProp.Value -and [int]$scProp.Value -ne 200) {
+            throw [System.IO.InvalidDataException]::new("Unexpected HTTP status code $([int]$scProp.Value) fetching schedule image.")
         }
+        [byte[]]$bytes = Get-BridgeResponseRawByte -Response $Response
         if ($null -eq $bytes -or $bytes.Length -eq 0) {
             throw [System.IO.InvalidDataException]::new('Schedule image response body was empty.')
+        }
+        if ($bytes.Length -gt 7400000) {
+            throw [System.IO.InvalidDataException]::new('Schedule image response exceeded 7.4 MB limit.')
+        }
+        if (-not (Test-BridgeImageMagicByte -Bytes $bytes)) {
+            $badMagic = [System.IO.InvalidDataException]::new('Schedule image response body did not match supported image magic bytes.')
+            $badMagic.Data['BridgeBadImageMagic'] = $true
+            throw $badMagic
         }
         $PSCmdlet.WriteObject($bytes, $false)
     } finally {
         if ($Response -is [System.IDisposable]) {
             $Response.Dispose()
+        }
+        $rawDisp = $Response.PSObject.Properties['RawContentStream']
+        if ($null -ne $rawDisp -and $rawDisp.Value -is [System.IDisposable]) {
+            $rawDisp.Value.Dispose()
+        }
+        $baseDisp = $Response.PSObject.Properties['BaseResponse']
+        if ($null -ne $baseDisp -and $baseDisp.Value -is [System.IDisposable]) {
+            $baseDisp.Value.Dispose()
         }
     }
 }
@@ -221,19 +320,21 @@ function Get-BridgeImageBuffer {
     if (-not (Test-BridgeHttpsUrl -Url $Url)) {
         throw [System.ArgumentException]::new('The image URL must be an absolute HTTPS URL without embedded credentials.')
     }
+    $effectiveTimeout = [Math]::Max(1, $TimeoutSec)
     $fatalCodes = @(300, 301, 302, 303, 307, 308, 400, 401, 403, 404)
     $maxRetries = 3
     for ($attempt = 1; $attempt -le $maxRetries; $attempt++) {
         try {
-            $response = Invoke-WebRequest -Uri $Url -TimeoutSec $TimeoutSec -UseBasicParsing -MaximumRedirection 0 -ErrorAction Stop -Method Get
+            $response = Invoke-WebRequest -Uri $Url -TimeoutSec $effectiveTimeout -OperationTimeoutSeconds $effectiveTimeout -UseBasicParsing -MaximumRedirection 0 -Debug:$false -ErrorAction Stop -Method Get
             [byte[]]$imageBytes = Read-BridgeImageResponseBytes -Response $response
             $PSCmdlet.WriteObject($imageBytes, $false)
             return
         } catch {
             $errInfo = Get-BridgeHttpExceptionInfo -Exception $_.Exception -FatalStatusCodes $fatalCodes
             if ($errInfo.Response -is [System.IDisposable]) { $errInfo.Response.Dispose() }
-            if ($errInfo.IsFatal -or $attempt -eq $maxRetries -or $_.Exception.Message -match '\((30[012378]|40[0134])\)') { throw }
-            Start-Sleep -Milliseconds ((200 * $attempt) + (Get-Random -Minimum 25 -Maximum 125))
+            if ($errInfo.IsFatal -or ($_.Exception.Data['BridgeBadImageMagic'] -eq $true) -or $attempt -eq $maxRetries -or $_.Exception.Message -match '\((30[012378]|40[0134])\)') { throw }
+            $sleepMs = if ($null -ne $errInfo.RetryAfterSeconds) { [Math]::Min(60000, [int]($errInfo.RetryAfterSeconds * 1000)) } else { (200 * $attempt) + (Get-Random -Minimum 25 -Maximum 125) }
+            Start-Sleep -Milliseconds $sleepMs
         }
     }
 }
@@ -302,6 +403,9 @@ function Get-BridgeSanitizedDisplayUrl {
         Resolve-BridgeCachedBaseUri -BaseUrl $BaseUrl
     }
     $baseUri = $script:LastBaseUriObject
+    if ($null -eq $baseUri) {
+        return '<unparseable-uri>'
+    }
     $parsedUri = $null
     $resolved = [uri]::TryCreate($baseUri, $Url, [ref]$parsedUri)
     if (-not $resolved -or $null -eq $parsedUri -or -not $parsedUri.IsAbsoluteUri) {
@@ -344,18 +448,27 @@ function Resolve-BridgeTrustedImageUrl {
     }
     $baseUri = $script:LastBaseUriObject
     $baseHost = $script:LastBaseHostStripped
+    if ($null -eq $baseUri) {
+        $Cmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(
+            [System.Exception]::new('Untrusted or invalid BaseUrl for image origin validation.'),
+            'INVALID_IMAGE_HOST',
+            [System.Management.Automation.ErrorCategory]::SecurityError,
+            '<unparseable-uri>'
+        ))
+    }
     $imageUriObj = $null
     $resolved = [uri]::TryCreate($baseUri, $ImageSrc, [ref]$imageUriObj)
-    $imageHost = if ($resolved) {
-        if ($imageUriObj.Host.StartsWith('www.', [System.StringComparison]::OrdinalIgnoreCase)) { $imageUriObj.Host.Substring(4) } else { $imageUriObj.Host }
-    } else {
-        ''
+    $hostMatches = $false
+    if ($resolved) {
+        $candHost = $imageUriObj.Host.ToLowerInvariant()
+        $baseFullHost = $baseUri.Host.ToLowerInvariant()
+        $hostMatches = ($candHost -ceq $baseFullHost) -or ($baseUri.Host.StartsWith('www.', [System.StringComparison]::OrdinalIgnoreCase) -and $candHost -ceq $baseHost.ToLowerInvariant())
     }
     $isTrusted = $resolved -and
         $imageUriObj.Scheme -eq 'https' -and
         $imageUriObj.Port -eq $baseUri.Port -and
         [string]::IsNullOrEmpty($imageUriObj.UserInfo) -and
-        [string]::Equals($imageHost, $baseHost, [System.StringComparison]::OrdinalIgnoreCase)
+        $hostMatches
     if (-not $isTrusted) {
         $displayUrl = Get-BridgeSanitizedDisplayUrl -Url $ImageSrc -BaseUrl $BaseUrl
         $Cmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new(

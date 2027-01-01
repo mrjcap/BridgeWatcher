@@ -22,6 +22,7 @@
         'Public/Get-BridgeStatus.ps1'
         'Public/Get-BridgePreviousStatus.ps1'
         'Public/Invoke-BridgeStatusComparison.ps1'
+        'Public/Send-BridgePushover.ps1'
         'Public/Update-BridgeStatus.ps1'
     )) {
         . (Join-Path -Path $script:ModuleRoot -ChildPath $relativePath)

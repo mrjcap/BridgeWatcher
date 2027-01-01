@@ -10,6 +10,7 @@ export const colors = {
 function formatDaemonState(v) {
   if (v.configState === 'Rejected') return 'Config Rejected';
   if (v.daemonState === 'Running') {
+    if (v.sideEffectState === 'Mutated') return 'WhatIf Mutated State';
     return v.consecutiveFailures > 0 ? 'Running (Retrying)' : 'Running Healthy';
   }
   if (v.daemonState === 'Halted') return 'Halted and Crash Alerted';
@@ -28,7 +29,7 @@ export const state = (v) => ({
 });
 
 export const group = (v) => {
-  if (v.configState === 'Rejected' || v.daemonState === 'Halted' || v.fbState === 'Rejected') return 'halt';
+  if (v.configState === 'Rejected' || v.daemonState === 'Halted' || v.fbState === 'Rejected' || v.sideEffectState === 'Mutated') return 'halt';
   if (v.consecutiveFailures > 0) return 'warn';
   if (v.daemonState === 'Running') return 'run';
   return 'init';
@@ -38,14 +39,21 @@ const STEP_HANDLERS = {
   ResetAll: () => null,
   LoadConfig: (to) => {
     if (to.configState === 'Valid') return 'valid HTTPS config loaded';
-    return to.configTopKeys === 'UnknownKey' ? 'unknown JSON section rejected' : 'plaintext URL rejected';
+    return 'invalid or SSRF config rejected';
   },
   PollSuccess: () => 'poll succeeds, reset failures',
   PollTransientFailure: (to) => (to.daemonState === 'Halted' ? 'failure threshold halts and alerts' : 'transient poll error logged'),
+  PollSilentNonTermError: () => 'non-terminating error captured',
+  PollFatalAuthFailure: (to) => (to.daemonState === 'Halted' ? 'fatal auth halts immediately' : 'fatal auth missed'),
   PollParameterBindingFailure: () => 'parameter binding error halts immediately',
+  InvokeUpdateWithWhatIf: (to) => (to.sideEffectState === 'Mutated' ? 'WhatIf bypassed and mutated' : 'WhatIf honored cleanly'),
   StartFilebeat: (to) => (to.fbState === 'Rejected' ? 'plaintext Elasticsearch blocked' : 'Filebeat sidecar starts')
 };
 
 export const step = (action, _from, to) => (
-  Object.hasOwn(STEP_HANDLERS, action) ? STEP_HANDLERS[action](to) : action
+  Object.hasOwn(STEP_LABELS_FALLBACK, action) ? STEP_LABELS_FALLBACK[action] : (
+    Object.hasOwn(STEP_HANDLERS, action) ? STEP_HANDLERS[action](to) : action
+  )
 );
+
+const STEP_LABELS_FALLBACK = {};

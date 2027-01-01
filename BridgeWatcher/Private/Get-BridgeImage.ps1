@@ -1,10 +1,10 @@
-﻿$script:HtmlStrippableMarkerPattern = '(?i)<!--|<(?:script|style|textarea|title)'
-$script:HtmlQuotedLtPattern = '(?is)<(?:[a-z/]|!(?!--))(?>[^''">]+|"[^"<]*"|''[^''<]*'')*(?:"[^"]*<[^"]*"|''[^'']*<[^'']*'')'
-$script:HtmlSimpleStripPattern = '(?is)<(?<raw>script|style|textarea|title)(?=[\s/>])(?>"[^"]*"|''[^'']*''|[^''">])*>(?:(?!</\k<raw>\s*>).)*?(?:</\k<raw>\s*>|$)|<!--(?:.*?-->|.*$)'
-$script:HtmlFullStripRegex = [regex]::new(
-    '(?is)(?<strip><(?<raw>script|style|textarea|title)(?=[\s/>])(?>"[^"]*"|''[^'']*''|[^''">])*>(?:(?!</\k<raw>\s*>).)*?(?:</\k<raw>\s*>|$)|<!--(?:.*?-->|.*$))|<(?:[a-z/]|!(?!--))(?>"[^"]*"|''[^'']*''|[^''">])*>',
-    [System.Text.RegularExpressions.RegexOptions]::Compiled
-)
+﻿$script:HtmlRegexTimeout = [TimeSpan]::FromSeconds(2)
+$script:HtmlCiOpts = [System.Text.RegularExpressions.RegexOptions]::Compiled -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant -bor [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+$script:HtmlCiSingleOpts = $script:HtmlCiOpts -bor [System.Text.RegularExpressions.RegexOptions]::Singleline
+$script:HtmlStrippableMarkerRegex = [regex]::new('<!--|<(?:script|style|textarea|title|template|noscript|iframe|svg)', $script:HtmlCiOpts, $script:HtmlRegexTimeout)
+$script:HtmlQuotedLtRegex = [regex]::new('<(?:[a-z/]|!(?!--))(?>[^''"<>]+|"[^"<]*"|''[^''<]*'')*(?:"[^"]*<[^"]*"|''[^'']*<[^'']*'')', $script:HtmlCiSingleOpts, $script:HtmlRegexTimeout)
+$script:HtmlSimpleStripRegex = [regex]::new('<(?<raw>script|style|textarea|title|template|noscript|iframe|svg)(?=[\s/>])(?>"[^"]*"|''[^'']*''|[^''"<>])*(?:/>|>(?:(?!</\k<raw>\s*>).)*?(?:</\k<raw>\s*>|$))|<!--(?:.*?-->|.*$)', $script:HtmlCiSingleOpts, $script:HtmlRegexTimeout)
+$script:HtmlFullStripRegex = [regex]::new('(?<strip><(?<raw>script|style|textarea|title|template|noscript|iframe|svg)(?=[\s/>])(?>"[^"]*"|''[^'']*''|[^''"<>])*(?:/>|>(?:(?!</\k<raw>\s*>).)*?(?:</\k<raw>\s*>|$))|<!--(?:.*?-->|.*$))|<(?:[a-z/]|!(?!--))(?>"[^"]*"|''[^'']*''|[^''"<>])*>', $script:HtmlCiSingleOpts, $script:HtmlRegexTimeout)
 $script:HtmlStripEvaluator = [System.Text.RegularExpressions.MatchEvaluator]{
     param($match)
     if ($match.Groups['strip'].Success) {
@@ -12,37 +12,62 @@ $script:HtmlStripEvaluator = [System.Text.RegularExpressions.MatchEvaluator]{
     }
     return $match.Value
 }
-$script:PanelPrimarySplitPattern = '(?is)<div(?=\s)(?>"[^"]*"|''[^'']*''|\s+|[^''">\s]+)*?(?<=[\s"''])class\s*=\s*(?:"[^"]*\bpanel-primary\b[^"]*"|''[^'']*\bpanel-primary\b[^'']*'')(?>"[^"]*"|''[^'']*''|[^''">]+)*>'
-$script:TrailingDivRegex = [regex]::new('(?i)class=["''][^"'']*(?:\bpanel-(?!heading\b|body\b|title\b)[a-z0-9_-]+|\bfooter\b)[^"'']*["'']', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:PanelBodyRegex = [regex]::new('(?i)class=["''][^"'']*panel-body[^"'']*["'']', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:HeadingOnlyRegex = [regex]::new('(?is)^\s*<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?</h\1\s*>\s*$', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:NextPanelBodyRegex = [regex]::new('(?is)^\s*<div(?=\s)(?>"[^"]*"|''[^'']*''|\s+|[^''">\s]+)*?(?<=[\s"''])class\s*=\s*(?:"[^"]*\bpanel-body\b[^"]*"|''[^'']*\bpanel-body\b[^'']*'')', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:DivTagRegex = [regex]::new('(?is)(?<divtag><(?<close>/?)div(?=[\s/>])(?>"[^"]*"|''[^'']*''|[^''">]+)*>)|<[a-z/!][^\s/>]*(?>"[^"]*"|''[^'']*''|[^''">]+)*>', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:FallbackLandmarkRegex = [regex]::new('(?i)<(?:footer|nav|aside|section)\b', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:AnyHeadingTagPattern = '(?i)<h[1-6]\b'
-$script:ImgTagRegex = [regex]::new('(?is)<img\b(?=\s)(?<attrs>(?>"[^"]*"|''[^'']*''|[^''">])*)>', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:AttrRegex = [regex]::new('(?is)(?:(?<=\s)|(?<=["'']))(?<name>[^\s"''=<>`/]+)(?:\s*=\s*(?:"(?<val>[^"]*)"|''(?<val>[^'']*)''|(?<val>[^\s"''=<>`]+)))?', [System.Text.RegularExpressions.RegexOptions]::Compiled)
-$script:PngExtPattern = '(?i)\.png([?#].*)?$'
-$script:BridgeSrcPattern = '(?i)image-bridge|info\.php'
-$script:LocationPatternMap = @{
-    'poseidonia' = @{
-        Heading = '(?is)<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?Ποσειδων[ιίΙΊ]α(?:(?!</?h[1-6]\b).)*?</h\1\s*>'
-        Name    = '(?i)Ποσειδων[ιίΙΊ]α'
-    }
-    'isthmia'    = @{
-        Heading = '(?is)<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?Ισθμ[ιίΙΊ]α(?:(?!</?h[1-6]\b).)*?</h\1\s*>'
-        Name    = '(?i)Ισθμ[ιίΙΊ]α'
-    }
+$script:PanelPrimarySplitRegex = [regex]::new('<div(?=\s)(?>"[^"]*"|''[^'']*''|[^''"<>])*?(?<=[\s"''])class\s*=\s*(?:"(?:[^"]*\s)?panel-primary(?:\s[^"]*)?"|''(?:[^'']*\s)?panel-primary(?:\s[^'']*)?''|panel-primary(?=[\s/>]))(?>"[^"]*"|''[^'']*''|[^''"<>])*>', $script:HtmlCiSingleOpts, $script:HtmlRegexTimeout)
+$script:PanelPrimarySplitPattern = $script:PanelPrimarySplitRegex.ToString()
+$script:TrailingDivRegex = [regex]::new('(?<=[\s"''])class\s*=\s*["''][^"'']*(?:\bpanel-(?!heading\b|body\b|title\b|collapse\b)[a-z0-9_-]+|\bfooter\b)[^"'']*["'']', $script:HtmlCiOpts, $script:HtmlRegexTimeout)
+$script:PanelBodyRegex = [regex]::new('(?<=[\s"''])class\s*=\s*["''][^"'']*(?:^|\s)panel-body(?:\s|$)[^"'']*["'']', $script:HtmlCiOpts, $script:HtmlRegexTimeout)
+$script:HeadingOnlyRegex = [regex]::new('^\s*<h([1-6])\b[^>]*>(?:(?!</?h[1-6]\b).)*?</h\1\s*>\s*$', $script:HtmlCiSingleOpts, $script:HtmlRegexTimeout)
+$script:NextPanelBodyRegex = [regex]::new('^\s*<div(?=\s)(?>"[^"]*"|''[^'']*''|[^''"<>])*?(?<=[\s"''])class\s*=\s*(?:"[^"]*\bpanel-body\b[^"]*"|''[^'']*\bpanel-body\b[^'']*'')', $script:HtmlCiSingleOpts, $script:HtmlRegexTimeout)
+$script:DivTagRegex = [regex]::new('(?<divtag><(?<close>/?)div(?=[\s/>])(?>"[^"]*"|''[^'']*''|[^''"<>])*>)|<[a-z/!][^\s/>]*(?>"[^"]*"|''[^'']*''|[^''"<>])*>', $script:HtmlCiSingleOpts, $script:HtmlRegexTimeout)
+$script:FallbackLandmarkRegex = [regex]::new('<(?:footer|nav|aside|section)\b', $script:HtmlCiOpts, $script:HtmlRegexTimeout)
+$script:AnyHeadingTagRegex = [regex]::new('<h[1-6]\b', $script:HtmlCiOpts, $script:HtmlRegexTimeout)
+$script:HeadingExtractRegex = [regex]::new('<h([1-6])\b[^>]*>(?<inner>(?:(?!</?h[1-6]\b).)*?)</h\1\s*>', $script:HtmlCiSingleOpts, $script:HtmlRegexTimeout)
+$script:HtmlTagRegex = [regex]::new('<[^>]*>', $script:HtmlCiSingleOpts, $script:HtmlRegexTimeout)
+$script:ImgTagRegex = [regex]::new('<img(?=[\s/])(?<attrs>(?>"[^"]*"|''[^'']*''|[^''"<>])*)>', $script:HtmlCiSingleOpts, $script:HtmlRegexTimeout)
+$script:AttrRegex = [regex]::new('(?:(?<=\s)|(?<=["''])|(?<=^)|(?<=/))(?<name>[^\s"''=<>`/]+)(?:\s*=\s*(?:"(?<val>[^"]*)"|''(?<val>[^'']*)''|(?<val>[^\s"''=<>`]+)))?', $script:HtmlCiSingleOpts, $script:HtmlRegexTimeout)
+$script:PngExtRegex = [regex]::new('\.png([?#].*)?$', $script:HtmlCiOpts, $script:HtmlRegexTimeout)
+$script:BridgeSrcRegex = [regex]::new('image-bridge|info\.php', $script:HtmlCiOpts, $script:HtmlRegexTimeout)
+$script:LocationPlainMap = @{
+    'poseidonia' = 'ποσειδωνια'
+    'isthmia'    = 'ισθμια'
 }
 $script:LastParsedHtml = $null
 $script:LastParsedPanelBlocks = $null
 
 <#
 .SYNOPSIS
-Removes HTML comments and raw script or style blocks while preserving comment-like text inside quoted tag attributes.
+Normalizes Greek text by decoding HTML entities, removing combining diacritics, and invariant lowercasing.
 
 .DESCRIPTION
-Scans HTML left-to-right so script and style blocks and real HTML comments are replaced with spaces while quoted attribute values in HTML tags remain intact.
+Converts HTML-encoded and NFD-accented Greek location labels into plain lowercase characters for deterministic matching across locales.
+
+.PARAMETER Text
+The raw HTML or heading text to normalize.
+#>
+function ConvertTo-BridgeNormalizedGreekText {
+    param (
+        [AllowEmptyString()][string]$Text
+    )
+
+    if ([string]::IsNullOrEmpty($Text)) {
+        return ''
+    }
+    $decoded = [System.Net.WebUtility]::HtmlDecode($Text).Normalize([System.Text.NormalizationForm]::FormD)
+    $sb = [System.Text.StringBuilder]::new($decoded.Length)
+    foreach ($ch in $decoded.ToCharArray()) {
+        if ([System.Globalization.CharUnicodeInfo]::GetUnicodeCategory($ch) -ne [System.Globalization.UnicodeCategory]::NonSpacingMark) {
+            $null = $sb.Append($ch)
+        }
+    }
+    return $sb.ToString().Normalize([System.Text.NormalizationForm]::FormC).ToLowerInvariant()
+}
+
+<#
+.SYNOPSIS
+Removes HTML comments and raw script, style, template, noscript, iframe, or svg blocks while preserving quoted attributes.
+
+.DESCRIPTION
+Scans HTML left-to-right with invariant regex timeouts so inert subtrees and real HTML comments are replaced with spaces while quoted attribute values in HTML tags remain intact.
 
 .PARAMETER HtmlContent
 The raw HTML string to sanitize for panel and image extraction.
@@ -54,11 +79,11 @@ function Get-BridgeHtmlWithoutComment {
         [Parameter(Mandatory)][AllowEmptyString()][string]$HtmlContent
     )
 
-    if ($HtmlContent -notmatch $script:HtmlStrippableMarkerPattern) {
+    if (-not $script:HtmlStrippableMarkerRegex.IsMatch($HtmlContent)) {
         return $HtmlContent
     }
-    if ($HtmlContent -notmatch $script:HtmlQuotedLtPattern) {
-        return ($HtmlContent -replace $script:HtmlSimpleStripPattern, ' ')
+    if (-not $script:HtmlQuotedLtRegex.IsMatch($HtmlContent)) {
+        return $script:HtmlSimpleStripRegex.Replace($HtmlContent, ' ')
     }
     return $script:HtmlFullStripRegex.Replace($HtmlContent, $script:HtmlStripEvaluator)
 }
@@ -165,7 +190,7 @@ function Get-BridgePanelBlockList {
         return ,$script:LastParsedPanelBlocks
     }
     $commentFreeHtml = Get-BridgeHtmlWithoutComment -HtmlContent $HtmlContent
-    $blocks = $commentFreeHtml -split $script:PanelPrimarySplitPattern
+    $blocks = $script:PanelPrimarySplitRegex.Split($commentFreeHtml)
     $panelList = [System.Collections.Generic.List[string]]::new([Math]::Max(0, $blocks.Length - 1))
     for ($i = 1; $i -lt $blocks.Length; $i++) {
         $panelList.Add((Select-BridgePanelScopeHtml -BlockHtml $blocks[$i] -SkipCommentStrip))
@@ -181,7 +206,7 @@ function Get-BridgePanelBlockList {
 Selects the panel HTML block corresponding to a bridge location.
 
 .DESCRIPTION
-Prefers a panel whose heading element contains the location name and falls back to a headingless panel matching the location name.
+Prefers a panel whose decoded heading text contains the normalized location name and falls back to a headingless panel matching the normalized location name.
 
 .PARAMETER PanelBlocks
 Scoped panel-primary HTML fragments from the bridge webpage.
@@ -195,15 +220,21 @@ function Select-BridgeLocationBlock {
         [string]$Location
     )
 
-    $locPattern = $script:LocationPatternMap[$Location]
+    $needle = $script:LocationPlainMap[$Location]
     foreach ($candidate in $PanelBlocks) {
-        if ($candidate -match $locPattern.Heading) {
-            return $candidate
+        foreach ($hMatch in $script:HeadingExtractRegex.Matches($candidate)) {
+            $headingText = $script:HtmlTagRegex.Replace($hMatch.Groups['inner'].Value, ' ')
+            if ((ConvertTo-BridgeNormalizedGreekText -Text $headingText).Contains($needle)) {
+                return $candidate
+            }
         }
     }
     foreach ($candidate in $PanelBlocks) {
-        if ($candidate -notmatch $script:AnyHeadingTagPattern -and $candidate -match $locPattern.Name) {
-            return $candidate
+        if (-not $script:AnyHeadingTagRegex.IsMatch($candidate)) {
+            $plainText = $script:HtmlTagRegex.Replace($candidate, ' ')
+            if ((ConvertTo-BridgeNormalizedGreekText -Text $plainText).Contains($needle)) {
+                return $candidate
+            }
         }
     }
     return $null
@@ -227,7 +258,7 @@ function Select-BridgeLocationBlock {
 [System.Collections.ArrayList] - Λίστα από αντικείμενα εικόνων με την ιδιότητα 'src'.
 
 .NOTES
-Η ανάλυση βασίζεται σε κανονικές εκφράσεις (regex) για την εύρεση εικόνων.
+Η ανάλυση βασίζεται σε invariant compiled regexes με χρονικό όριο MatchTimeout.
 
 .PARAMETER Configuration
 Η διαμόρφωση της BridgeWatcher που χρησιμοποιεί η συνάρτηση.
@@ -266,11 +297,14 @@ function Get-BridgeImage {
         $src = ''
         foreach ($attrMatch in $script:AttrRegex.Matches($imgMatch.Groups['attrs'].Value)) {
             if ([string]::Equals($attrMatch.Groups['name'].Value, 'src', [System.StringComparison]::OrdinalIgnoreCase)) {
-                $src = $attrMatch.Groups['val'].Value
+                $src = [System.Net.WebUtility]::HtmlDecode($attrMatch.Groups['val'].Value)
+                if ($src.EndsWith('/')) {
+                    $src = $src.TrimEnd('/')
+                }
                 break
             }
         }
-        if ($src.Length -gt 0 -and $src -notmatch $script:PngExtPattern -and $src -match $script:BridgeSrcPattern) {
+        if ($src.Length -gt 0 -and -not $script:PngExtRegex.IsMatch($src) -and $script:BridgeSrcRegex.IsMatch($src)) {
             $null = $imageList.Add([pscustomobject]@{ src = $src })
         }
     }

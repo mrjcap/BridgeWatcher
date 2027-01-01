@@ -1,192 +1,276 @@
 -------------------- MODULE CrossProcessLockingAndLogs --------------------
-EXTENDS Integers, Sequences
+(*
+REFINEMENT MAPPING
+  CrossProcessLockingAndLogs models two independent cross-process lock domains
+  (parentDir lock file vs tempDir fallback lock file), unlocked post-release
+  log retention pruning, cold-start atomic snapshot replacement, post-commit
+  backup deletion handling, daily log BOM emission, and log-batch Exit hygiene.
 
-CONSTANTS MaxLogLen
+  Variables -> source state:
+    pc                    -> Worker execution phase
+    parentLockHolder      -> Process holding <parentDir>/.Prefix_<hash(leaf)>.lock (BridgeWatcher/Private/Write-BridgeLog.ps1:L282-L305)
+    tempLockHolder        -> Process holding <Temp>/.Prefix_<hash(fullKey)>.lock (Write-BridgeLog.ps1:L282-L305)
+    tempLockFilePresent   -> Existence of active temp-domain lock file on disk (Write-BridgeLog.ps1:L391-L397)
+    parentDirState        -> Filesystem state of lock parent dir ("Exists", "Missing", "Blocked")
+    snapPresent           -> Existence of bridge_status.json (BridgeWatcher/Private/Export-BridgeStatusJson.ps1:L183-L206)
+    tmpPresent            -> Existence of staged *.tmp file (Export-BridgeStatusJson.ps1:L177-L193)
+    bakPresent            -> Existence of *.bak file (Export-BridgeStatusJson.ps1:L184, L194-L205)
+    committedExportResult -> Reported result of committed snapshot write ("None", "Success", "FalseFailure") (Export-BridgeStatusJson.ps1:L195)
+    snapVersion           -> Monotonic committed snapshot version (0..2)
+    logBomCount           -> Number of UTF-8 BOMs written to daily log file (0..2)
+    logFileCreated        -> Whether today's daily log file already has non-empty content
+    batchDepth            -> $script:BridgeLogBatchDepth per worker poll (Write-BridgeLog.ps1:L28-L30, Update-BridgeStatus.ps1:L1176-L1279)
+
+  Atomic actions -> source ranges:
+    RequestLock                    -> Wait-BridgePathLock entry (Write-BridgeLog.ps1:L321)
+    CreateMissingParentAndAcquire  -> Directory.CreateDirectory + File.Open (Write-BridgeLog.ps1:L280-L347)
+    AcquireParentLock              -> Parent lock acquisition (Write-BridgeLog.ps1:L342-L347)
+    FallbackTempLockWhenBlocked    -> Silent fallback to GetTempPath() (Write-BridgeLog.ps1:L282-L305)
+    StageTempSnapshot              -> Write-BridgeTempFile (Export-BridgeStatusJson.ps1:L182)
+    ColdStartNonAtomicRace         -> Check-then-Move-Item -Force delete window (Export-BridgeStatusJson.ps1:L183-L188)
+    AtomicReplaceSuccess           -> File.Move(..., $true) / File.Replace + File.Delete(.bak) (Export-BridgeStatusJson.ps1:L184-L196)
+    AtomicReplaceFailLeavingBackup -> File.Replace failure leaving backup (Export-BridgeStatusJson.ps1:L184, L196-L205)
+    RestoreBackupSnapshot          -> Backup restore in finally (Export-BridgeStatusJson.ps1:L198-L205)
+    AppendDailyLog                 -> Add-BridgeLogLine (Write-BridgeLog.ps1:L249-L252)
+    ReleaseLock                    -> $lockStream.Dispose() + Exit-BridgeLogBatch (Update-BridgeStatus.ps1:L1274-L1279)
+    PruneExpiredLogsAfterRelease   -> Remove-BridgeExpiredLogFile after lock release (Write-BridgeLog.ps1:L140, L391-L397, L554)
+    ParentDirRemovedBetweenRuns    -> External directory removal
+    ParentDirBlockedBetweenRuns    -> External directory permission/mount fault
+
+  External boundary assumptions:
+    - Real Linux ext4/XFS power-loss directory fsync semantics cannot be executed inside TLC or Windows;
+      reported explicitly as a verification boundary.
+*)
+EXTENDS Integers
+
+CONSTANTS
+    GuardNoTempLockFallback,
+    GuardNeverPruneTempLock,
+    GuardAtomicColdStartMove,
+    GuardSafeBackupDelete,
+    GuardSafeBatchExitAndDrain
 
 VARIABLES
     pc,
-    lockHolder,
-    lockDomain,
+    parentLockHolder,
+    tempLockHolder,
+    tempLockFilePresent,
     parentDirState,
     snapPresent,
     tmpPresent,
     bakPresent,
+    committedExportResult,
     snapVersion,
     logBomCount,
-    activeLockPresent,
-    eventLog
+    logFileCreated,
+    batchDepth
 
-vars == <<pc, lockHolder, lockDomain, parentDirState, snapPresent, tmpPresent,
-          bakPresent, snapVersion, logBomCount, activeLockPresent, eventLog>>
+vars == <<pc, parentLockHolder, tempLockHolder, tempLockFilePresent,
+          parentDirState, snapPresent, tmpPresent, bakPresent,
+          committedExportResult, snapVersion, logBomCount, logFileCreated,
+          batchDepth>>
 
 Workers == {"w1", "w2"}
 PCs == {"Idle", "Acquiring", "CS", "WritingTmp", "Restoring", "Done"}
-Domains == {"None", "ParentDir", "TempDir"}
 ParentStates == {"Exists", "Missing", "Blocked"}
-Events == {
-    "AcquireParent", "AcquireTemp", "CreateParent",
-    "StageTmp", "AtomicReplace", "ReplaceFail", "RestoreBak",
-    "PruneExpired", "Release", "ResetCycle"
-}
+ExportResults == {"None", "Success", "FalseFailure"}
 
-AppendEvent(e) ==
-    IF Len(eventLog) < MaxLogLen
-    THEN Append(eventLog, e)
-    ELSE Append(Tail(eventLog), e)
+HoldsAnyLock(w) == parentLockHolder = w \/ tempLockHolder = w
 
 TypeOK ==
     /\ pc \in [Workers -> PCs]
-    /\ lockHolder \in (Workers \cup {"None"})
-    /\ lockDomain \in [Workers -> Domains]
+    /\ parentLockHolder \in (Workers \cup {"None"})
+    /\ tempLockHolder \in (Workers \cup {"None"})
+    /\ tempLockFilePresent \in BOOLEAN
     /\ parentDirState \in ParentStates
     /\ snapPresent \in BOOLEAN
     /\ tmpPresent \in BOOLEAN
     /\ bakPresent \in BOOLEAN
+    /\ committedExportResult \in ExportResults
     /\ snapVersion \in 0..2
-    /\ logBomCount \in 0..1
-    /\ activeLockPresent \in BOOLEAN
-    /\ eventLog \in Seq(Events)
+    /\ logBomCount \in 0..2
+    /\ logFileCreated \in BOOLEAN
+    /\ batchDepth \in [Workers -> 0..1]
 
 Init ==
     /\ pc = [w \in Workers |-> "Idle"]
-    /\ lockHolder = "None"
-    /\ lockDomain = [w \in Workers |-> "None"]
+    /\ parentLockHolder = "None"
+    /\ tempLockHolder = "None"
+    /\ tempLockFilePresent = TRUE
     /\ parentDirState = "Missing"
     /\ snapPresent = TRUE
     /\ tmpPresent = FALSE
     /\ bakPresent = FALSE
+    /\ committedExportResult = "None"
     /\ snapVersion = 0
     /\ logBomCount = 0
-    /\ activeLockPresent = TRUE
-    /\ eventLog = << >>
+    /\ logFileCreated = FALSE
+    /\ batchDepth = [w \in Workers |-> 0]
 
 RequestLock(w) ==
     /\ pc[w] = "Idle"
     /\ pc' = [pc EXCEPT ![w] = "Acquiring"]
-    /\ UNCHANGED <<lockHolder, lockDomain, parentDirState, snapPresent,
-                   tmpPresent, bakPresent, snapVersion, logBomCount,
-                   activeLockPresent, eventLog>>
+    /\ batchDepth' = [batchDepth EXCEPT ![w] = 1]
+    /\ UNCHANGED <<parentLockHolder, tempLockHolder, tempLockFilePresent,
+                   parentDirState, snapPresent, tmpPresent, bakPresent,
+                   committedExportResult, snapVersion, logBomCount, logFileCreated>>
 
 CreateMissingParentAndAcquire(w) ==
     /\ pc[w] = "Acquiring"
     /\ parentDirState = "Missing"
-    /\ lockHolder = "None"
+    /\ parentLockHolder = "None"
     /\ parentDirState' = "Exists"
-    /\ lockHolder' = w
-    /\ lockDomain' = [lockDomain EXCEPT ![w] = "ParentDir"]
+    /\ parentLockHolder' = w
     /\ pc' = [pc EXCEPT ![w] = "CS"]
-    /\ eventLog' = AppendEvent("CreateParent")
-    /\ UNCHANGED <<snapPresent, tmpPresent, bakPresent, snapVersion,
-                   logBomCount, activeLockPresent>>
+    /\ UNCHANGED <<tempLockHolder, tempLockFilePresent, snapPresent, tmpPresent,
+                   bakPresent, committedExportResult, snapVersion, logBomCount,
+                   logFileCreated, batchDepth>>
 
 AcquireParentLock(w) ==
     /\ pc[w] = "Acquiring"
     /\ parentDirState = "Exists"
-    /\ lockHolder = "None"
-    /\ lockHolder' = w
-    /\ lockDomain' = [lockDomain EXCEPT ![w] = "ParentDir"]
+    /\ parentLockHolder = "None"
+    /\ parentLockHolder' = w
     /\ pc' = [pc EXCEPT ![w] = "CS"]
-    /\ eventLog' = AppendEvent("AcquireParent")
-    /\ UNCHANGED <<parentDirState, snapPresent, tmpPresent, bakPresent,
-                   snapVersion, logBomCount, activeLockPresent>>
+    /\ UNCHANGED <<tempLockHolder, tempLockFilePresent, parentDirState, snapPresent,
+                   tmpPresent, bakPresent, committedExportResult, snapVersion,
+                   logBomCount, logFileCreated, batchDepth>>
 
 FallbackTempLockWhenBlocked(w) ==
     /\ pc[w] = "Acquiring"
     /\ parentDirState = "Blocked"
-    /\ lockHolder = "None"
-    /\ lockHolder' = w
-    /\ lockDomain' = [lockDomain EXCEPT ![w] = "TempDir"]
-    /\ pc' = [pc EXCEPT ![w] = "CS"]
-    /\ eventLog' = AppendEvent("AcquireTemp")
-    /\ UNCHANGED <<parentDirState, snapPresent, tmpPresent, bakPresent,
-                   snapVersion, logBomCount, activeLockPresent>>
+    /\ tempLockHolder = "None"
+    /\ IF GuardNoTempLockFallback
+       THEN /\ tempLockHolder' = tempLockHolder
+            /\ tempLockFilePresent' = tempLockFilePresent
+            /\ pc' = [pc EXCEPT ![w] = "Idle"]
+            /\ batchDepth' = [batchDepth EXCEPT ![w] = 0]
+       ELSE /\ tempLockHolder' = w
+            /\ tempLockFilePresent' = TRUE
+            /\ pc' = [pc EXCEPT ![w] = "CS"]
+            /\ batchDepth' = batchDepth
+    /\ UNCHANGED <<parentLockHolder, parentDirState, snapPresent, tmpPresent,
+                   bakPresent, committedExportResult, snapVersion, logBomCount,
+                   logFileCreated>>
 
 StageTempSnapshot(w) ==
     /\ pc[w] = "CS"
-    /\ lockHolder = w
+    /\ HoldsAnyLock(w)
     /\ ~tmpPresent
     /\ ~bakPresent
     /\ tmpPresent' = TRUE
+    /\ committedExportResult' = "None"
     /\ pc' = [pc EXCEPT ![w] = "WritingTmp"]
-    /\ eventLog' = AppendEvent("StageTmp")
-    /\ UNCHANGED <<lockHolder, lockDomain, parentDirState, snapPresent,
-                   bakPresent, snapVersion, logBomCount, activeLockPresent>>
+    /\ UNCHANGED <<parentLockHolder, tempLockHolder, tempLockFilePresent,
+                   parentDirState, snapPresent, bakPresent, snapVersion,
+                   logBomCount, logFileCreated, batchDepth>>
+
+ColdStartNonAtomicRace(w) ==
+    /\ pc[w] = "WritingTmp"
+    /\ HoldsAnyLock(w)
+    /\ tmpPresent
+    /\ IF GuardAtomicColdStartMove
+       THEN /\ snapPresent' = snapPresent
+            /\ bakPresent' = bakPresent
+            /\ tmpPresent' = tmpPresent
+       ELSE /\ snapPresent' = FALSE
+            /\ bakPresent' = FALSE
+            /\ tmpPresent' = TRUE
+    /\ UNCHANGED <<pc, parentLockHolder, tempLockHolder, tempLockFilePresent,
+                   parentDirState, committedExportResult, snapVersion,
+                   logBomCount, logFileCreated, batchDepth>>
 
 AtomicReplaceSuccess(w) ==
     /\ pc[w] = "WritingTmp"
-    /\ lockHolder = w
+    /\ HoldsAnyLock(w)
     /\ tmpPresent
     /\ tmpPresent' = FALSE
     /\ snapPresent' = TRUE
     /\ bakPresent' = FALSE
     /\ snapVersion' = IF snapVersion < 2 THEN snapVersion + 1 ELSE 2
-    /\ logBomCount' = 1
+    /\ committedExportResult' = IF GuardSafeBackupDelete THEN "Success" ELSE "FalseFailure"
     /\ pc' = [pc EXCEPT ![w] = "Done"]
-    /\ eventLog' = AppendEvent("AtomicReplace")
-    /\ UNCHANGED <<lockHolder, lockDomain, parentDirState, activeLockPresent>>
+    /\ UNCHANGED <<parentLockHolder, tempLockHolder, tempLockFilePresent,
+                   parentDirState, logBomCount, logFileCreated, batchDepth>>
 
 AtomicReplaceFailLeavingBackup(w) ==
     /\ pc[w] = "WritingTmp"
-    /\ lockHolder = w
+    /\ HoldsAnyLock(w)
     /\ tmpPresent
     /\ snapPresent
     /\ tmpPresent' = FALSE
     /\ snapPresent' = FALSE
     /\ bakPresent' = TRUE
+    /\ committedExportResult' = "None"
     /\ pc' = [pc EXCEPT ![w] = "Restoring"]
-    /\ eventLog' = AppendEvent("ReplaceFail")
-    /\ UNCHANGED <<lockHolder, lockDomain, parentDirState, snapVersion,
-                   logBomCount, activeLockPresent>>
+    /\ UNCHANGED <<parentLockHolder, tempLockHolder, tempLockFilePresent,
+                   parentDirState, snapVersion, logBomCount, logFileCreated, batchDepth>>
 
 RestoreBackupSnapshot(w) ==
     /\ pc[w] = "Restoring"
-    /\ lockHolder = w
+    /\ HoldsAnyLock(w)
     /\ bakPresent
     /\ ~snapPresent
     /\ snapPresent' = TRUE
     /\ bakPresent' = FALSE
     /\ pc' = [pc EXCEPT ![w] = "Done"]
-    /\ eventLog' = AppendEvent("RestoreBak")
-    /\ UNCHANGED <<lockHolder, lockDomain, parentDirState, tmpPresent,
-                   snapVersion, logBomCount, activeLockPresent>>
+    /\ UNCHANGED <<parentLockHolder, tempLockHolder, tempLockFilePresent,
+                   parentDirState, tmpPresent, committedExportResult, snapVersion,
+                   logBomCount, logFileCreated, batchDepth>>
 
-PruneExpiredLogsSafe(w) ==
+AppendDailyLog(w) ==
     /\ pc[w] = "CS"
-    /\ lockHolder = w
-    /\ activeLockPresent' = TRUE
-    /\ logBomCount' = 1
+    /\ HoldsAnyLock(w)
+    /\ logBomCount' = IF ~logFileCreated /\ logBomCount < 2
+                      THEN logBomCount + 1
+                      ELSE logBomCount
+    /\ logFileCreated' = TRUE
     /\ pc' = [pc EXCEPT ![w] = "Done"]
-    /\ eventLog' = AppendEvent("PruneExpired")
-    /\ UNCHANGED <<lockHolder, lockDomain, parentDirState, snapPresent,
-                   tmpPresent, bakPresent, snapVersion>>
+    /\ UNCHANGED <<parentLockHolder, tempLockHolder, tempLockFilePresent,
+                   parentDirState, snapPresent, tmpPresent, bakPresent,
+                   committedExportResult, snapVersion, batchDepth>>
 
 ReleaseLock(w) ==
     /\ pc[w] = "Done"
-    /\ lockHolder = w
-    /\ lockHolder' = "None"
-    /\ lockDomain' = [lockDomain EXCEPT ![w] = "None"]
+    /\ HoldsAnyLock(w)
+    /\ parentLockHolder' = IF parentLockHolder = w THEN "None" ELSE parentLockHolder
+    /\ tempLockHolder' = IF tempLockHolder = w THEN "None" ELSE tempLockHolder
+    /\ batchDepth' = IF GuardSafeBatchExitAndDrain
+                     THEN [batchDepth EXCEPT ![w] = 0]
+                     ELSE batchDepth
     /\ pc' = [pc EXCEPT ![w] = "Idle"]
-    /\ eventLog' = AppendEvent("Release")
-    /\ UNCHANGED <<parentDirState, snapPresent, tmpPresent, bakPresent,
-                   snapVersion, logBomCount, activeLockPresent>>
+    /\ UNCHANGED <<tempLockFilePresent, parentDirState, snapPresent, tmpPresent,
+                   bakPresent, committedExportResult, snapVersion, logBomCount,
+                   logFileCreated>>
+
+PruneExpiredLogsAfterRelease ==
+    /\ parentLockHolder = "None"
+    /\ logFileCreated
+    /\ tempLockFilePresent
+    /\ IF GuardNeverPruneTempLock \/ tempLockHolder = "None"
+       THEN tempLockFilePresent' = tempLockFilePresent
+       ELSE tempLockFilePresent' = FALSE
+    /\ UNCHANGED <<pc, parentLockHolder, tempLockHolder, parentDirState,
+                   snapPresent, tmpPresent, bakPresent, committedExportResult,
+                   snapVersion, logBomCount, logFileCreated, batchDepth>>
 
 ParentDirRemovedBetweenRuns ==
-    /\ lockHolder = "None"
+    /\ parentLockHolder = "None"
+    /\ tempLockHolder = "None"
     /\ \A w \in Workers : pc[w] = "Idle"
     /\ parentDirState \in {"Exists", "Blocked"}
     /\ parentDirState' = "Missing"
-    /\ eventLog' = AppendEvent("ResetCycle")
-    /\ UNCHANGED <<pc, lockHolder, lockDomain, snapPresent, tmpPresent,
-                   bakPresent, snapVersion, logBomCount, activeLockPresent>>
+    /\ UNCHANGED <<pc, parentLockHolder, tempLockHolder, tempLockFilePresent,
+                   snapPresent, tmpPresent, bakPresent, committedExportResult,
+                   snapVersion, logBomCount, logFileCreated, batchDepth>>
 
 ParentDirBlockedBetweenRuns ==
-    /\ lockHolder = "None"
-    /\ \A w \in Workers : pc[w] = "Idle"
+    /\ (parentLockHolder = "None" \/ ~GuardNoTempLockFallback)
     /\ parentDirState \in {"Missing", "Exists"}
     /\ parentDirState' = "Blocked"
-    /\ eventLog' = AppendEvent("ResetCycle")
-    /\ UNCHANGED <<pc, lockHolder, lockDomain, snapPresent, tmpPresent,
-                   bakPresent, snapVersion, logBomCount, activeLockPresent>>
+    /\ UNCHANGED <<pc, parentLockHolder, tempLockHolder, tempLockFilePresent,
+                   snapPresent, tmpPresent, bakPresent, committedExportResult,
+                   snapVersion, logBomCount, logFileCreated, batchDepth>>
 
 Next ==
     \/ \E w \in Workers :
@@ -195,11 +279,13 @@ Next ==
         \/ AcquireParentLock(w)
         \/ FallbackTempLockWhenBlocked(w)
         \/ StageTempSnapshot(w)
+        \/ ColdStartNonAtomicRace(w)
         \/ AtomicReplaceSuccess(w)
         \/ AtomicReplaceFailLeavingBackup(w)
         \/ RestoreBackupSnapshot(w)
-        \/ PruneExpiredLogsSafe(w)
+        \/ AppendDailyLog(w)
         \/ ReleaseLock(w)
+    \/ PruneExpiredLogsAfterRelease
     \/ ParentDirRemovedBetweenRuns
     \/ ParentDirBlockedBetweenRuns
 
@@ -232,24 +318,30 @@ MutualExclusion ==
       pc["w2"] \in {"CS", "WritingTmp", "Restoring", "Done"})
 
 NoSplitBrainLockDomain ==
-    ~(lockDomain["w1"] = "ParentDir" /\ lockDomain["w2"] = "TempDir") /\
-    ~(lockDomain["w2"] = "ParentDir" /\ lockDomain["w1"] = "TempDir")
+    ~(parentLockHolder # "None" /\ tempLockHolder # "None")
 
 SnapshotNeverLost ==
     snapPresent \/ bakPresent
+
+CommittedSnapshotNeverReportsFailure ==
+    committedExportResult # "FalseFailure"
 
 SingleBomOnDailyLog ==
     logBomCount <= 1
 
 ActiveLockNeverPruned ==
-    activeLockPresent = TRUE
+    tempLockHolder # "None" => tempLockFilePresent = TRUE
+
+BatchDepthCleanWhenIdle ==
+    \A w \in Workers : pc[w] = "Idle" => batchDepth[w] = 0
 
 SystemLockProgress ==
-    (\E w \in Workers : pc[w] = "Acquiring") ~> (\E w \in Workers : pc[w] = "Done")
+    (\E w \in Workers : pc[w] = "Acquiring") ~>
+        (\E w \in Workers : pc[w] = "Done" \/ (parentDirState = "Blocked" /\ pc[w] = "Idle"))
 
 HolderAlwaysReleases ==
     \A w \in Workers : (pc[w] = "CS") ~> (pc[w] = "Idle")
 
 NoWorkerStarvation ==
-    \A w \in Workers : (pc[w] = "Acquiring") ~> (pc[w] = "CS")
+    \A w \in Workers : (pc[w] = "Acquiring") ~> (pc[w] = "CS" \/ (parentDirState = "Blocked" /\ pc[w] = "Idle"))
 =============================================================================

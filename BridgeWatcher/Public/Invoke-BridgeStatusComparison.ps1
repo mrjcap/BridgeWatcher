@@ -120,7 +120,8 @@ function Test-BridgeRecordHasProperty {
         [string]$PropertyName
     )
     if ($InputObject -is [System.Collections.IDictionary]) {
-        return $InputObject.Contains($PropertyName)
+        $dict = [System.Collections.IDictionary]$InputObject
+        return $dict.Contains($PropertyName)
     }
     return ($null -ne $InputObject.PSObject.Properties[$PropertyName])
 }
@@ -420,7 +421,6 @@ function Test-BridgeCleanOpenPage {
         $currentPath = $currentPath.Substring(0, $currIdx)
     }
     return [bool](
-        $previousPath -and
         $currentPath -ne $previousPath -and
         $script:BridgeCleanOpenPathRegex.IsMatch($currentPath) -and
         -not (Get-BridgeOptionalProperty -InputObject $CurrentBridge -PropertyName 'HasScheduleImage')
@@ -481,7 +481,8 @@ function Test-BridgeTimestampPassed {
         [Parameter()][AllowNull()][object]$ReferenceTimestamp = $null
     )
     $end = [datetime]::MinValue
-    if ($TimestampText -isnot [string] -or -not [datetime]::TryParseExact($TimestampText, 'dd/MM/yyyy HH:mm',
+    $acceptedFormats = [string[]]@('dd/MM/yyyy HH:mm', 'dd/MM/yyyy HH:mm:ss', 'd/M/yyyy H:mm', 'd/M/yyyy H:mm:ss')
+    if ($TimestampText -isnot [string] -or -not [datetime]::TryParseExact($TimestampText, $acceptedFormats,
             [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$end)) {
         return [PSCustomObject]@{ Valid = $false; Passed = $false }
     }
@@ -499,18 +500,19 @@ function Test-BridgeTimestampPassed {
                 continue
             }
         }
-        if ($zone.IsInvalidTime($end)) {
-            return [PSCustomObject]@{ Valid = $true; Passed = $false }
+        $endCandidate = [datetime]::SpecifyKind($end, [System.DateTimeKind]::Unspecified)
+        if ($zone.IsInvalidTime($endCandidate)) {
+            $endCandidate = $endCandidate.AddHours(1)
         }
-        $endUtc = if ($zone.IsAmbiguousTime($end)) {
-            $offset = $zone.GetAmbiguousTimeOffsets($end) | Sort-Object | Select-Object -First 1
-            [datetimeoffset]::new($end, $offset).UtcDateTime
+        $endUtc = if ($zone.IsAmbiguousTime($endCandidate)) {
+            $offset = $zone.GetAmbiguousTimeOffsets($endCandidate) | Sort-Object | Select-Object -First 1
+            [datetimeoffset]::new($endCandidate, $offset).UtcDateTime
         } else {
-            [TimeZoneInfo]::ConvertTimeToUtc($end, $zone)
+            [TimeZoneInfo]::ConvertTimeToUtc($endCandidate, $zone)
         }
         return [PSCustomObject]@{ Valid = $true; Passed = ($endUtc -lt $referenceUtc) }
     }
-    return [PSCustomObject]@{ Valid = $true; Passed = $false }
+    return [PSCustomObject]@{ Valid = $false; Passed = $false }
 }
 
 <#
@@ -541,8 +543,15 @@ function Get-BridgeOpenObservationCount {
         return 0
     }
     $rawCount = Get-BridgeOptionalProperty -InputObject $observation -PropertyName 'ConsecutiveOpenCount'
-    if ($rawCount -is [int] -or $rawCount -is [long]) {
-        return [Math]::Max(0, [int]$rawCount)
+    if ($rawCount -is [int]) {
+        return [Math]::Max(0, $rawCount)
+    }
+    if ($rawCount -is [long]) {
+        return [int][Math]::Max(0L, [Math]::Min([long][int]::MaxValue, $rawCount))
+    }
+    $parsedCount = 0
+    if ($null -ne $rawCount -and [int]::TryParse([string]$rawCount, [System.Globalization.NumberStyles]::Integer, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedCount)) {
+        return [Math]::Max(0, $parsedCount)
     }
     return 0
 }
@@ -568,7 +577,7 @@ function Get-BridgeReopenConfirmPollCount {
     [OutputType([int])]
     param (
         [Parameter()][AllowNull()][object]$Configuration,
-        [Parameter(Mandatory)][string]$PropertyName,
+        [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$PropertyName,
         [Parameter(Mandatory)][int]$Fallback
     )
     $defaults = Get-BridgeOptionalProperty -InputObject $Configuration -PropertyName 'Defaults'
@@ -649,6 +658,72 @@ function Test-BridgeScheduledOpening {
 }
 
 <#
+.SYNOPSIS
+Evaluates one actionable comparison diff record into an alert event or deferred opening entry.
+
+.DESCRIPTION
+Preserves prior state on unmapped transitions, checks scheduled-opening confirmation gates, and returns a diff event PSCustomObject or $null when deferred or skipped.
+
+.PARAMETER Change
+Actionable diff entry returned by Get-BridgeRawComparisonDiff.
+
+.PARAMETER PreviousStateArray
+Normalized list of previously persisted bridge status records.
+
+.PARAMETER CurrentStateArray
+Normalized list of current bridge status records.
+
+.PARAMETER HandlerMap
+Map of status|indicator keys to alert types (Closed or Opened).
+
+.PARAMETER Configuration
+BridgeWatcher configuration object.
+
+.PARAMETER DeferredOpenings
+Hashtable mutated with deferred bridge entries when openings cannot be confirmed yet.
+
+.OUTPUTS
+[object]
+#>
+function Resolve-BridgeComparisonTransition {
+    [CmdletBinding()]
+    [OutputType([object])]
+    param (
+        [Parameter(Mandatory)][object]$Change,
+        [Parameter()][AllowNull()][AllowEmptyCollection()][object[]]$PreviousStateArray = @(),
+        [Parameter()][AllowNull()][AllowEmptyCollection()][object[]]$CurrentStateArray = @(),
+        [Parameter(Mandatory)][hashtable]$HandlerMap,
+        [Parameter(Mandatory)][ValidateNotNull()][PSCustomObject]$Configuration,
+        [Parameter(Mandatory)][hashtable]$DeferredOpenings
+    )
+
+    $key = "$($Change.GefyraStatus)|$($Change.SideIndicator)"
+    if (-not $HandlerMap.ContainsKey($key)) {
+        $savedUnknown = Find-BridgeRecordByName -Records $PreviousStateArray -Name $Change.GefyraName
+        if ($null -ne $savedUnknown) { $DeferredOpenings[$Change.GefyraName] = $savedUnknown }
+        Write-BridgeLogSafe -Stage 'Σφάλμα' -Message "❓ Άγνωστο combo: $key" -Level 'Warning' -Configuration $Configuration -WarningPrefix 'Unknown status combo log write failed'
+        return $null
+    }
+    $type = $HandlerMap[$key]
+    $changedBridgeState = Resolve-BridgeStateForChange -Change $Change -PreviousState $PreviousStateArray -CurrentState $CurrentStateArray
+    if ($changedBridgeState.Count -eq 0) { return $null }
+    if ($type -eq 'Opened') {
+        $saved = Find-BridgeRecordByName -Records $PreviousStateArray -Name $Change.GefyraName -PreferredStatus $Configuration.Statuses.ClosedWithSchedule
+        if ($saved -and $saved.GefyraStatus -eq $Configuration.Statuses.ClosedWithSchedule -and
+            -not (Test-BridgeScheduledOpening -PreviousBridge $saved -CurrentBridge $changedBridgeState[0] -Configuration $Configuration)) {
+            $DeferredOpenings[$Change.GefyraName] = $saved
+            return $null
+        }
+    }
+    return [PSCustomObject]@{
+        BridgeName = $Change.GefyraName
+        Status     = $Change.GefyraStatus
+        Type       = $type
+        StateInfo  = $changedBridgeState
+    }
+}
+
+<#
     .SYNOPSIS
     Συγκρίνει τις λίστες καταστάσεων γεφυρών και επιστρέφει γεγονότα διαφορών.
 
@@ -718,46 +793,11 @@ function Invoke-BridgeStatusComparison {
 
         foreach ($change in $diff) {
             Write-BridgeLogSafe -Level 'Verbose' -Stage 'Ανάλυση' -Message "🌉 $($change.GefyraName) ➜ $($change.GefyraStatus) ($($change.SideIndicator))" -Configuration $Configuration -WarningPrefix 'Comparison diff log write failed'
-
-            $actionableSplat = @{
-                Change             = $change
-                PreviousStateArray = $previousStateArray
-                CurrentStateArray  = $currentStateArray
-                Configuration      = $Configuration
-            }
-            if (-not (Test-BridgeChangeIsActionable @actionableSplat)) {
+            if (-not (Test-BridgeChangeIsActionable -Change $change -PreviousStateArray $previousStateArray -CurrentStateArray $currentStateArray -Configuration $Configuration)) {
                 continue
             }
-
-            $key = "$($change.GefyraStatus)|$($change.SideIndicator)"
-            if (-not $handlerMap.ContainsKey($key)) {
-                $writeBridgeLogSplat = @{
-                    Stage   = 'Σφάλμα'
-                    Message = "❓ Άγνωστο combo: $key"
-                    Level   = 'Warning'
-                }
-                Write-BridgeLogSafe @writeBridgeLogSplat -Configuration $Configuration -WarningPrefix 'Unknown status combo log write failed'
-                continue
-            }
-
-            $type = $handlerMap[$key]
-            $changedBridgeState = Resolve-BridgeStateForChange -Change $change -PreviousState $previousStateArray -CurrentState $currentStateArray
-            if ($changedBridgeState.Count -eq 0) { continue }
-
-            if ($type -eq 'Opened') {
-                $saved = Find-BridgeRecordByName -Records $previousStateArray -Name $change.GefyraName
-                if ($saved -and $saved.GefyraStatus -eq $Configuration.Statuses.ClosedWithSchedule -and
-                    -not (Test-BridgeScheduledOpening -PreviousBridge $saved -CurrentBridge $changedBridgeState[0] -Configuration $Configuration)) {
-                    $DeferredOpenings[$change.GefyraName] = $saved
-                    continue
-                }
-            }
-            $diffEvents.Add([PSCustomObject]@{
-                BridgeName = $change.GefyraName
-                Status     = $change.GefyraStatus
-                Type       = $type
-                StateInfo  = $changedBridgeState
-            })
+            $eventObj = Resolve-BridgeComparisonTransition -Change $change -PreviousStateArray $previousStateArray -CurrentStateArray $currentStateArray -HandlerMap $handlerMap -Configuration $Configuration -DeferredOpenings $DeferredOpenings
+            if ($null -ne $eventObj) { $diffEvents.Add($eventObj) }
         }
         return $diffEvents.ToArray()
     } catch {
