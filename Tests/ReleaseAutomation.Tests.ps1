@@ -69,6 +69,70 @@
 
         <#
         .SYNOPSIS
+        Initializes a bare remote with a seeded main worker and a second peer clone for concurrency tests.
+        .DESCRIPTION
+        Creates a bare Git repository on main, seeds docs/cmdlets/Update-BridgeStatus.md and README.md
+        in worker-main, pushes to origin, and clones a second worker (optionally detached at the seed SHA).
+        .PARAMETER MatrixDir
+        Parent directory for origin.git, worker-main, and the peer worker clone.
+        .PARAMETER PeerName
+        Directory name for the second clone.
+        .PARAMETER DetachPeer
+        Checks out the peer clone in detached HEAD at the initial release SHA instead of tracking main.
+        #>
+        function script:Initialize-ReleaseBareMatrix {
+            param(
+                [Parameter(Mandatory)][string]$MatrixDir,
+                [Parameter(Mandatory)][string]$PeerName,
+                [switch]$DetachPeer
+            )
+            $bareRemote = Join-Path -Path $MatrixDir -ChildPath 'origin.git'
+            $workerMain = Join-Path -Path $MatrixDir -ChildPath 'worker-main'
+            $workerPeer = Join-Path -Path $MatrixDir -ChildPath $PeerName
+            $null = New-Item -Path $MatrixDir -ItemType Directory -Force
+            $null = git init --bare -q $bareRemote
+            $null = git -C $bareRemote symbolic-ref HEAD refs/heads/main
+
+            $null = git clone -q $bareRemote $workerMain 2>&1
+            $null = git -C $workerMain checkout -q -B main 2>&1
+            $null = git -C $workerMain config user.name 'Release Bot'
+            $null = git -C $workerMain config user.email 'bot@example.com'
+            $null = git -C $workerMain config commit.gpgsign false
+            $null = git -C $workerMain config core.hooksPath .git/hooks
+            $docsSubdir = Join-Path -Path $workerMain -ChildPath 'docs/cmdlets'
+            $null = New-Item -Path $docsSubdir -ItemType Directory -Force
+            Set-Content -LiteralPath (Join-Path -Path $docsSubdir -ChildPath 'Update-BridgeStatus.md') -Value 'v1 doc line' -Encoding utf8
+            Set-Content -LiteralPath (Join-Path -Path $workerMain -ChildPath 'README.md') -Value 'baseline readme' -Encoding utf8
+            $null = git -C $workerMain add -A
+            $null = git -C $workerMain commit --no-verify -q -m 'chore: seed docs'
+            $null = git -C $workerMain push -q -u origin main 2>&1
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+            $seedSha = (git -C $workerMain rev-parse HEAD).Trim()
+
+            if ($DetachPeer) {
+                $null = git clone -q $bareRemote $workerPeer 2>&1
+                $LASTEXITCODE | Should -Be -ExpectedValue 0
+                $null = git -C $workerPeer checkout -q --detach $seedSha 2>&1
+                $LASTEXITCODE | Should -Be -ExpectedValue 0
+            } else {
+                $null = git clone -q -b main $bareRemote $workerPeer 2>&1
+                $LASTEXITCODE | Should -Be -ExpectedValue 0
+            }
+            $null = git -C $workerPeer config user.name 'Docs Bot'
+            $null = git -C $workerPeer config user.email 'docs@example.com'
+            $null = git -C $workerPeer config commit.gpgsign false
+            $null = git -C $workerPeer config core.hooksPath .git/hooks
+
+            return [pscustomobject]@{
+                BareRemote = $bareRemote
+                WorkerMain = $workerMain
+                WorkerPeer = $workerPeer
+                SeedSha    = $seedSha
+            }
+        }
+
+        <#
+        .SYNOPSIS
         Writes a baseline Greek CHANGELOG.md fixture for promotion tests.
         .DESCRIPTION
         Creates CHANGELOG.md in the specified directory with optional Unreleased fix bullets
@@ -483,115 +547,49 @@
         }
 
         It -Name 'Rebases non-overlapping concurrent docs push cleanly and aborts overlapping conflict without corrupting origin' -Test {
-            $matrixDir = Join-Path -Path $TestDrive -ChildPath 'docs-rebase-matrix'
-            $bareRemote = Join-Path -Path $matrixDir -ChildPath 'origin.git'
-            $workerMain = Join-Path -Path $matrixDir -ChildPath 'worker-main'
-            $workerDocs = Join-Path -Path $matrixDir -ChildPath 'worker-docs'
-            $null = New-Item -ItemType Directory -Path $matrixDir -Force
-            $null = git init --bare -q $bareRemote
-            $null = git -C $bareRemote symbolic-ref HEAD refs/heads/main
+            $matrix = Initialize-ReleaseBareMatrix -MatrixDir (Join-Path -Path $TestDrive -ChildPath 'docs-rebase-matrix') -PeerName 'worker-docs'
 
-            $null = git clone -q $bareRemote $workerMain 2>&1
-            $null = git -C $workerMain checkout -q -B main 2>&1
-            $null = git -C $workerMain config user.name 'Release Bot'
-            $null = git -C $workerMain config user.email 'bot@example.com'
-            $null = git -C $workerMain config commit.gpgsign false
-            $docsSubdir = Join-Path -Path $workerMain -ChildPath 'docs/cmdlets'
-            $null = New-Item -ItemType Directory -Path $docsSubdir -Force
-            Set-Content -LiteralPath (Join-Path -Path $docsSubdir -ChildPath 'Update-BridgeStatus.md') -Value 'v1 doc line' -Encoding utf8
-            Set-Content -LiteralPath (Join-Path -Path $workerMain -ChildPath 'README.md') -Value 'baseline readme' -Encoding utf8
-            $null = git -C $workerMain add -A
-            $null = git -C $workerMain commit --no-verify -q -m 'chore: seed docs'
-            $null = git -C $workerMain push -q -u origin main 2>&1
+            Add-ReleaseTestCommit -RepoPath $matrix.WorkerMain -RelativePath 'README.md' -Content 'concurrent main update' -Message 'docs: concurrent readme tweak'
+            $null = git -C $matrix.WorkerMain push -q origin main 2>&1
+
+            Add-ReleaseTestCommit -RepoPath $matrix.WorkerPeer -RelativePath 'docs/cmdlets/Update-BridgeStatus.md' -Content 'v2 regenerated doc' -Message 'docs: regenerate cmdlet reference'
+
+            $null = git -C $matrix.WorkerPeer pull --rebase -q origin main 2>&1
+            $LASTEXITCODE | Should -Be -ExpectedValue 0
+            $null = git -C $matrix.WorkerPeer push -q origin 'HEAD:main' 2>&1
             $LASTEXITCODE | Should -Be -ExpectedValue 0
 
-            $null = git clone -q -b main $bareRemote $workerDocs 2>&1
-            $LASTEXITCODE | Should -Be -ExpectedValue 0
-            $null = git -C $workerDocs config user.name 'Docs Bot'
-            $null = git -C $workerDocs config user.email 'docs@example.com'
-            $null = git -C $workerDocs config commit.gpgsign false
+            $null = git -C $matrix.WorkerMain pull -q origin main 2>&1
+            Add-ReleaseTestCommit -RepoPath $matrix.WorkerMain -RelativePath 'docs/cmdlets/Update-BridgeStatus.md' -Content 'main conflicting edit' -Message 'docs: main overlapping edit'
+            $null = git -C $matrix.WorkerMain push -q origin main 2>&1
+            $originBeforeConflict = (git -C $matrix.BareRemote rev-parse main).Trim()
 
-            Set-Content -LiteralPath (Join-Path -Path $workerMain -ChildPath 'README.md') -Value 'concurrent main update' -Encoding utf8
-            $null = git -C $workerMain add -A
-            $null = git -C $workerMain commit --no-verify -q -m 'docs: concurrent readme tweak'
-            $null = git -C $workerMain push -q origin main 2>&1
-
-            Set-Content -LiteralPath (Join-Path -Path $workerDocs -ChildPath 'docs/cmdlets/Update-BridgeStatus.md') -Value 'v2 regenerated doc' -Encoding utf8
-            $null = git -C $workerDocs add -A
-            $null = git -C $workerDocs commit --no-verify -q -m 'docs: regenerate cmdlet reference'
-
-            $null = git -C $workerDocs pull --rebase -q origin main 2>&1
-            $LASTEXITCODE | Should -Be -ExpectedValue 0
-            $null = git -C $workerDocs push -q origin 'HEAD:main' 2>&1
-            $LASTEXITCODE | Should -Be -ExpectedValue 0
-
-            $null = git -C $workerMain pull -q origin main 2>&1
-            Set-Content -LiteralPath (Join-Path -Path $workerMain -ChildPath 'docs/cmdlets/Update-BridgeStatus.md') -Value 'main conflicting edit' -Encoding utf8
-            $null = git -C $workerMain add -A
-            $null = git -C $workerMain commit --no-verify -q -m 'docs: main overlapping edit'
-            $null = git -C $workerMain push -q origin main 2>&1
-            $originBeforeConflict = (git -C $bareRemote rev-parse main).Trim()
-
-            Set-Content -LiteralPath (Join-Path -Path $workerDocs -ChildPath 'docs/cmdlets/Update-BridgeStatus.md') -Value 'docs conflicting edit' -Encoding utf8
-            $null = git -C $workerDocs add -A
-            $null = git -C $workerDocs commit --no-verify -q -m 'docs: overlapping regenerated edit'
-            $null = git -C $workerDocs pull --rebase -q origin main 2>&1
+            Add-ReleaseTestCommit -RepoPath $matrix.WorkerPeer -RelativePath 'docs/cmdlets/Update-BridgeStatus.md' -Content 'docs conflicting edit' -Message 'docs: overlapping regenerated edit'
+            $null = git -C $matrix.WorkerPeer pull --rebase -q origin main 2>&1
             $rebaseExit = $LASTEXITCODE
             $rebaseExit | Should -Not -Be -ExpectedValue 0
-            $null = git -C $workerDocs rebase --abort 2>&1
-            (git -C $bareRemote rev-parse main).Trim() | Should -Be -ExpectedValue $originBeforeConflict
+            $null = git -C $matrix.WorkerPeer rebase --abort 2>&1
+            (git -C $matrix.BareRemote rev-parse main).Trim() | Should -Be -ExpectedValue $originBeforeConflict
         }
 
         It -Name 'Keeps detached release HEAD pinned on concurrent main merge and rebases detached docs commit cleanly' -Test {
-            $matrixDir = Join-Path -Path $TestDrive -ChildPath 'detached-pin-matrix'
-            $bareRemote = Join-Path -Path $matrixDir -ChildPath 'origin.git'
-            $workerMain = Join-Path -Path $matrixDir -ChildPath 'worker-main'
-            $workerPin = Join-Path -Path $matrixDir -ChildPath 'worker-pin'
-            $null = New-Item -ItemType Directory -Path $matrixDir -Force
-            $null = git init --bare -q $bareRemote
-            $null = git -C $bareRemote symbolic-ref HEAD refs/heads/main
+            $matrix = Initialize-ReleaseBareMatrix -MatrixDir (Join-Path -Path $TestDrive -ChildPath 'detached-pin-matrix') -PeerName 'worker-pin' -DetachPeer
 
-            $null = git clone -q $bareRemote $workerMain 2>&1
-            $null = git -C $workerMain checkout -q -B main 2>&1
-            $null = git -C $workerMain config user.name 'Release Bot'
-            $null = git -C $workerMain config user.email 'bot@example.com'
-            $null = git -C $workerMain config commit.gpgsign false
-            $docsSubdir = Join-Path -Path $workerMain -ChildPath 'docs/cmdlets'
-            $null = New-Item -ItemType Directory -Path $docsSubdir -Force
-            Set-Content -LiteralPath (Join-Path -Path $docsSubdir -ChildPath 'Update-BridgeStatus.md') -Value 'v1 doc' -Encoding utf8
-            Set-Content -LiteralPath (Join-Path -Path $workerMain -ChildPath 'README.md') -Value 'v1 readme' -Encoding utf8
-            $null = git -C $workerMain add -A
-            $null = git -C $workerMain commit --no-verify -q -m 'chore: seed release commit'
-            $null = git -C $workerMain push -q -u origin main 2>&1
-            $LASTEXITCODE | Should -Be -ExpectedValue 0
-            $releaseSha = (git -C $workerMain rev-parse HEAD).Trim()
-
-            $null = git clone -q $bareRemote $workerPin 2>&1
-            $null = git -C $workerPin checkout -q --detach $releaseSha 2>&1
-            $LASTEXITCODE | Should -Be -ExpectedValue 0
-            $null = git -C $workerPin config user.name 'Release Bot'
-            $null = git -C $workerPin config user.email 'bot@example.com'
-            $null = git -C $workerPin config commit.gpgsign false
-
-            Set-Content -LiteralPath (Join-Path -Path $workerMain -ChildPath 'README.md') -Value 'concurrent main commit' -Encoding utf8
-            $null = git -C $workerMain add -A
-            $null = git -C $workerMain commit --no-verify -q -m 'ci: concurrent merge'
-            $null = git -C $workerMain push -q origin main 2>&1
+            Add-ReleaseTestCommit -RepoPath $matrix.WorkerMain -RelativePath 'README.md' -Content 'concurrent main commit' -Message 'ci: concurrent merge'
+            $null = git -C $matrix.WorkerMain push -q origin main 2>&1
             $LASTEXITCODE | Should -Be -ExpectedValue 0
 
-            $null = git -C $workerPin fetch origin '+refs/heads/main:refs/remotes/origin/main' 2>&1
+            $null = git -C $matrix.WorkerPeer fetch origin '+refs/heads/main:refs/remotes/origin/main' 2>&1
             $LASTEXITCODE | Should -Be -ExpectedValue 0
-            $aheadCount = [int](git -C $workerPin rev-list --count 'origin/main..HEAD').Trim()
+            $aheadCount = [int](git -C $matrix.WorkerPeer rev-list --count 'origin/main..HEAD').Trim()
             $aheadCount | Should -Be -ExpectedValue 0
-            (git -C $workerPin rev-parse HEAD).Trim() | Should -Be -ExpectedValue $releaseSha
+            (git -C $matrix.WorkerPeer rev-parse HEAD).Trim() | Should -Be -ExpectedValue $matrix.SeedSha
 
-            Set-Content -LiteralPath (Join-Path -Path $workerPin -ChildPath 'docs/cmdlets/Update-BridgeStatus.md') -Value 'v2 regenerated doc' -Encoding utf8
-            $null = git -C $workerPin add -A
-            $null = git -C $workerPin commit --no-verify -q -m 'docs: regenerate cmdlet reference'
+            Add-ReleaseTestCommit -RepoPath $matrix.WorkerPeer -RelativePath 'docs/cmdlets/Update-BridgeStatus.md' -Content 'v2 regenerated doc' -Message 'docs: regenerate cmdlet reference'
             $LASTEXITCODE | Should -Be -ExpectedValue 0
-            $null = git -C $workerPin pull --rebase -q origin main 2>&1
+            $null = git -C $matrix.WorkerPeer pull --rebase -q origin main 2>&1
             $LASTEXITCODE | Should -Be -ExpectedValue 0
-            $null = git -C $workerPin push -q origin 'HEAD:main' 2>&1
+            $null = git -C $matrix.WorkerPeer push -q origin 'HEAD:main' 2>&1
             $LASTEXITCODE | Should -Be -ExpectedValue 0
         }
     }
