@@ -829,9 +829,36 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
         <#
         .SYNOPSIS
+        Checks reusable workflows for shared github.workflow concurrency group keys.
+        .DESCRIPTION
+        Under workflow_call, github.workflow resolves to the caller workflow name, causing parallel reusable
+        workflows to collide on one concurrency group and cancel jobs. Requires a static prefix instead.
+        .PARAMETER Content
+        Raw workflow YAML text.
+        .PARAMETER Path
+        Display path for violation messages.
+        #>
+        function Get-ReusableWorkflowConcurrencyViolation {
+            [CmdletBinding()]
+            [OutputType([string[]])]
+            param (
+                [Parameter(Mandatory)][AllowEmptyString()][string]$Content,
+                [Parameter(Mandatory)][string]$Path
+            )
+            $violations = [System.Collections.Generic.List[string]]::new()
+            $isReusable = ($Content -match '(?m)^  workflow_call:')
+            $usesCallerName = ($Content -match '(?ms)^concurrency:\r?\n[ \t]+group:[^\r\n]*\$\{\{\s*github\.workflow\s*\}\}')
+            if ($isReusable -and $usesCallerName) {
+                $violations.Add("${Path}:1 [M6.10] Reusable workflow must use a static concurrency group prefix instead of github.workflow to avoid workflow_call collisions.")
+            }
+            return $violations.ToArray()
+        }
+
+        <#
+        .SYNOPSIS
         Checks GitHub Actions workflow content for all M6 workflow hygiene rules.
         .DESCRIPTION
-        Combines per-step rules (M6.2, M6.4, M6.5), document-level rules (M6.5, M6.6), and curl TLS enforcement (M6.9).
+        Combines per-step rules (M6.2, M6.4, M6.5), document-level rules (M6.5, M6.6), curl TLS enforcement (M6.9), and reusable workflow concurrency prefix checks (M6.10).
         .PARAMETER Content
         Raw workflow YAML text.
         .PARAMETER Path
@@ -854,6 +881,9 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                 $violations.Add($v)
             }
             foreach ($v in @(Get-WorkflowCurlTlsViolation -Content $Content -Path $Path)) {
+                $violations.Add($v)
+            }
+            foreach ($v in @(Get-ReusableWorkflowConcurrencyViolation -Content $Content -Path $Path)) {
                 $violations.Add($v)
             }
             return $violations.ToArray()
@@ -1554,6 +1584,14 @@ jobs:
 
             $dockerBlindRelease = $validRelease -replace ' && "\$DOCKER_BUILD_RESULT" == "success"', ''
             @(Get-ReleasePipelineIntegrityViolation -PublishContent $validPublish -DocsContent $validDocs -ReleaseContent $dockerBlindRelease -FormalContent $validFormal) | Should -Match -RegularExpression '\[M6\.10\].*DOCKER_BUILD_RESULT'
+        }
+
+        It -Name 'Detects shared github.workflow concurrency groups in reusable workflows (M6.10)' -Test {
+            $badReusable = "on:`n  workflow_call:`nconcurrency:`n  group: `${{ github.workflow }}-`${{ github.run_id }}`n"
+            @(Get-ReusableWorkflowConcurrencyViolation -Content $badReusable -Path 'ci.yml') | Should -Match -RegularExpression '\[M6\.10\].*concurrency group prefix'
+
+            $goodReusable = "on:`n  workflow_call:`nconcurrency:`n  group: ci-`${{ github.run_id }}`n"
+            @(Get-ReusableWorkflowConcurrencyViolation -Content $goodReusable -Path 'ci.yml') | Should -BeNullOrEmpty
         }
     }
 }
