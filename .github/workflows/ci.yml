@@ -111,7 +111,7 @@ jobs:
           }
 
           if ($toInstall.Count -gt 0) {
-            Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+            & ./scripts/Initialize-TrustedPSGallery.ps1
             foreach ($m in $toInstall) {
               Write-Output "Installing pinned $($m.Name) $($m.RequiredVersion)..."
               Install-Module -Name $m.Name -RequiredVersion $m.RequiredVersion -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
@@ -299,7 +299,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $manifestFile)) {
             $found = Get-Module -ListAvailable -Name 'Pester' | Where-Object { $_.Version -eq [version]$env:PESTER_VERSION }
             if (-not $found) {
-              Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+              & ./scripts/Initialize-TrustedPSGallery.ps1
               Write-Output "Installing pinned Pester $($env:PESTER_VERSION)..."
               Install-Module -Name Pester -RequiredVersion $env:PESTER_VERSION -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
             }
@@ -440,7 +440,7 @@ jobs:
           }
 
           if ($toInstall.Count -gt 0) {
-            Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+            & ./scripts/Initialize-TrustedPSGallery.ps1
             foreach ($m in $toInstall) {
               Write-Output "Installing pinned $($m.Name) $($m.RequiredVersion)..."
               Install-Module -Name $m.Name -RequiredVersion $m.RequiredVersion -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
@@ -552,7 +552,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $manifestFile)) {
             $found = Get-Module -ListAvailable -Name Pester | Where-Object { $_.Version -eq [version]$env:PESTER_VERSION }
             if (-not $found) {
-              Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+              & ./scripts/Initialize-TrustedPSGallery.ps1
               Install-Module -Name Pester -RequiredVersion $env:PESTER_VERSION -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
             }
           }
@@ -614,12 +614,19 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
-          foreach ($m in @(
-            @{ Name = 'Pester'; RequiredVersion = $env:PESTER_VERSION }
-            @{ Name = 'PSScriptAnalyzer'; RequiredVersion = $env:PSSA_VERSION }
-          )) {
-            if (-not (Get-Module -ListAvailable -Name $m.Name | Where-Object { $_.Version -eq [version]$m.RequiredVersion })) {
+          $missing = @(
+            foreach ($m in @(
+              @{ Name = 'Pester'; RequiredVersion = $env:PESTER_VERSION }
+              @{ Name = 'PSScriptAnalyzer'; RequiredVersion = $env:PSSA_VERSION }
+            )) {
+              if (-not (Get-Module -ListAvailable -Name $m.Name | Where-Object { $_.Version -eq [version]$m.RequiredVersion })) {
+                $m
+              }
+            }
+          )
+          if ($missing.Count -gt 0) {
+            & ./scripts/Initialize-TrustedPSGallery.ps1
+            foreach ($m in $missing) {
               Install-Module -Name $m.Name -RequiredVersion $m.RequiredVersion -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
             }
           }

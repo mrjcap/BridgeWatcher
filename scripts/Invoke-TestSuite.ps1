@@ -288,6 +288,7 @@ function Test-IsStaticNonCoverageTestFile {
         'Tests/DockerBuildWorkflow.Tests.ps1',
         'Tests/Format-PlatyPSMarkdown.Tests.ps1',
         'Tests/Get-GitCommitsSinceLastRelease.Tests.ps1',
+        'Tests/Initialize-TrustedPSGallery.Tests.ps1',
         'Tests/LinterCompliance.Tests.ps1',
         'Tests/PowerShellDocsWorkflow.Tests.ps1',
         'Tests/PublishWorkflow.Tests.ps1',

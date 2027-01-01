@@ -856,9 +856,33 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
 
         <#
         .SYNOPSIS
+        Checks workflow YAML content for direct Set-PSRepository calls targeting PSGallery.
+        .DESCRIPTION
+        Reports [M6.11] for any non-comment line calling Set-PSRepository on PSGallery instead of using ./scripts/Initialize-TrustedPSGallery.ps1.
+        .PARAMETER Content
+        Raw workflow YAML text.
+        .PARAMETER Path
+        Display path for violation messages.
+        #>
+        function Get-UnguardedPSGalleryViolation {
+            [CmdletBinding()]
+            [OutputType([string[]])]
+            param (
+                [Parameter(Mandatory)][AllowEmptyString()][string]$Content,
+                [Parameter(Mandatory)][string]$Path
+            )
+            $violations = [System.Collections.Generic.List[string]]::new()
+            if ($Content -match '(?im)^[ \t]*[^#\r\n]*\bSet-PSRepository\b[^\r\n]*PSGallery') {
+                $violations.Add("${Path}:1 [M6.11] Workflow must use ./scripts/Initialize-TrustedPSGallery.ps1 instead of calling Set-PSRepository directly on PSGallery.")
+            }
+            return $violations.ToArray()
+        }
+
+        <#
+        .SYNOPSIS
         Checks GitHub Actions workflow content for all M6 workflow hygiene rules.
         .DESCRIPTION
-        Combines per-step rules (M6.2, M6.4, M6.5), document-level rules (M6.5, M6.6), curl TLS enforcement (M6.9), and reusable workflow concurrency prefix checks (M6.10).
+        Combines per-step rules (M6.2, M6.4, M6.5), document-level rules (M6.5, M6.6), curl TLS enforcement (M6.9), reusable workflow concurrency prefix checks (M6.10), and guarded PSGallery initialization checks (M6.11).
         .PARAMETER Content
         Raw workflow YAML text.
         .PARAMETER Path
@@ -884,6 +908,9 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
                 $violations.Add($v)
             }
             foreach ($v in @(Get-ReusableWorkflowConcurrencyViolation -Content $Content -Path $Path)) {
+                $violations.Add($v)
+            }
+            foreach ($v in @(Get-UnguardedPSGalleryViolation -Content $Content -Path $Path)) {
                 $violations.Add($v)
             }
             return $violations.ToArray()
@@ -1592,6 +1619,19 @@ jobs:
 
             $goodReusable = "on:`n  workflow_call:`nconcurrency:`n  group: ci-`${{ github.run_id }}`n"
             @(Get-ReusableWorkflowConcurrencyViolation -Content $goodReusable -Path 'ci.yml') | Should -BeNullOrEmpty
+        }
+
+        It -Name 'Requires guarded PSGallery initialization instead of direct Set-PSRepository calls (M6.11)' -Test {
+            foreach ($bad in @(
+                'Set-PSRepository -Name PSGallery -InstallationPolicy Trusted',
+                "Set-PSRepository -Name 'PSGallery' -InstallationPolicy Trusted"
+            )) {
+                @(Get-UnguardedPSGalleryViolation -Content "steps:`n  - run: |`n      $bad`n" -Path 'ci.yml') |
+                    Should -Match -RegularExpression '\[M6\.11\].*Initialize-TrustedPSGallery\.ps1'
+            }
+
+            @(Get-UnguardedPSGalleryViolation -Content "steps:`n  - run: |`n      & ./scripts/Initialize-TrustedPSGallery.ps1`n" -Path 'ci.yml') |
+                Should -BeNullOrEmpty
         }
     }
 }
