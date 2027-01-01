@@ -41,13 +41,29 @@ trap 'cd / && rm -rf -- "$snapshot"' EXIT
 
 git -C "$repo_root" diff --cached --name-only --diff-filter=ACMRT -z -- \
     ':(icase)*.ps1' ':(icase)*.psm1' ':(icase)*.psd1' > "$snapshot/paths"
-[[ -s "$snapshot/paths" ]] || exit 0
+git -C "$repo_root" diff --cached --name-only --diff-filter=ACMRT -z -- \
+    '.github/workflows/*.yml' '.github/workflows/*.yaml' > "$snapshot/workflow-paths"
+git -C "$repo_root" diff --cached --name-only --diff-filter=ACMRT -z -- \
+    ':(icase)*.ps1' ':(icase)*.psm1' '*.sh' '.githooks/pre-commit' '.githooks/pre-push' '*.mjs' '*.js' > "$snapshot/dup-paths"
+
+[[ -s "$snapshot/paths" || -s "$snapshot/workflow-paths" || -s "$snapshot/dup-paths" ]] || exit 0
 
 require_pwsh
 
 git -C "$repo_root" ls-files --cached -z -- \
-    ':(icase)*.ps1' ':(icase)*.psm1' ':(icase)*.psd1' |
+    ':(icase)*.ps1' ':(icase)*.psm1' ':(icase)*.psd1' \
+    '.github/workflows/*.yml' '.github/workflows/*.yaml' \
+    '*.sh' '.githooks/pre-commit' '.githooks/pre-push' '*.mjs' '*.js' |
     git -C "$repo_root" checkout-index --prefix="$snapshot/staged/" -z --stdin
 
-cd "$snapshot"
-pwsh -NoProfile -NonInteractive -File "$repo_root/.githooks/Invoke-StagedScriptAnalyzer.ps1"
+if [[ -s "$snapshot/paths" ]]; then
+    (cd "$snapshot" && pwsh -NoProfile -NonInteractive -File "$repo_root/.githooks/Invoke-StagedScriptAnalyzer.ps1")
+fi
+
+if [[ -s "$snapshot/workflow-paths" || -s "$snapshot/dup-paths" ]]; then
+    if [[ -s "$snapshot/dup-paths" ]]; then
+        git -C "$repo_root" -c core.quotepath=false diff --cached --unified=0 --no-color --no-ext-diff -M -- \
+            ':(icase)*.ps1' ':(icase)*.psm1' '*.sh' '.githooks/pre-commit' '.githooks/pre-push' '*.mjs' '*.js' > "$snapshot/staged-diff.patch"
+    fi
+    (cd "$snapshot" && pwsh -NoProfile -NonInteractive -File "$repo_root/.githooks/Invoke-StagedPreCommitGuard.ps1")
+fi
