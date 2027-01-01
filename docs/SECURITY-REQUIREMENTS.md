@@ -65,7 +65,10 @@ The HTTPS requirement covers `Source`, `BaseImage`, `OCRApi`, and `PushoverApi`.
 | Root filesystem must be immutable | `--read-only` with `--tmpfs /tmp:rw,noexec,nosuid` |
 | Private checkpoint directory permissions | `/app/checkpoints` mode `0700`, UID 99 (`BRIDGEWATCHER_PENDING_DIR`) |
 | Unnecessary ports must not be exposed | No EXPOSE directives active |
-| Health check must validate output freshness | HEALTHCHECK reads `/tmp/.bridgewatcher-health`; threshold is at least 10 minutes, longer when `IntervalSeconds` is large |
+| Health check must validate output freshness | HEALTHCHECK reads `/tmp/.bridgewatcher-health` (>= 10 min threshold) |
+
+`run.ps1` writes `/tmp/.bridgewatcher-health` with a freshness threshold of at least 10 minutes, scaling up when
+`IntervalSeconds` is large.
 
 ## 7. Data protection at rest
 

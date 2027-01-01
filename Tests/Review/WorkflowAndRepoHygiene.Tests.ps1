@@ -1037,6 +1037,50 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             }
             return $violations.ToArray()
         }
+
+        <#
+        .SYNOPSIS
+        Checks release-pipeline workflows for commit pinning, formal verification gating, and Docker summary integrity.
+        .DESCRIPTION
+        Verifies M6.10 invariants across publish.yml, powershell-docs.yml, release.yml, and formal-verification.yml so releases cannot drift across commits, skip formal verification, or report success when Docker fails.
+        .PARAMETER PublishContent
+        Raw content of .github/workflows/publish.yml.
+        .PARAMETER DocsContent
+        Raw content of .github/workflows/powershell-docs.yml.
+        .PARAMETER ReleaseContent
+        Raw content of .github/workflows/release.yml.
+        .PARAMETER FormalContent
+        Raw content of .github/workflows/formal-verification.yml.
+        #>
+        function Get-ReleasePipelineIntegrityViolation {
+            [CmdletBinding()]
+            [OutputType([string[]])]
+            param (
+                [Parameter(Mandatory)][AllowEmptyString()][string]$PublishContent,
+                [Parameter(Mandatory)][AllowEmptyString()][string]$DocsContent,
+                [Parameter(Mandatory)][AllowEmptyString()][string]$ReleaseContent,
+                [Parameter(Mandatory)][AllowEmptyString()][string]$FormalContent
+            )
+            $violations = [System.Collections.Generic.List[string]]::new()
+            if ($PublishContent -match 'git\s+merge\s+--ff-only\s+["'']?origin/') {
+                $violations.Add('.github/workflows/publish.yml [M6.10] publish.yml must not fast-forward HEAD to origin before tagging a release.')
+            }
+            if ($DocsContent -notmatch "ref:\s*\$\{\{\s*github\.event_name\s*==\s*'pull_request'\s*&&\s*github\.ref\s*\|\|\s*github\.sha\s*\}\}") {
+                $violations.Add('.github/workflows/powershell-docs.yml [M6.10] powershell-docs.yml must pin non-PR checkout ref to github.sha.')
+            }
+            $hasWorkflowCall = ($FormalContent -match '(?m)^  workflow_call:\s*$')
+            $hasFormalJob = ($ReleaseContent -match '(?s)formal-verification:.*?uses:\s*\./\.github/workflows/formal-verification\.yml')
+            $hasGatekeeperGate = ($ReleaseContent -match "needs:\s*\[ci,\s*security-analysis,\s*formal-verification\]") -and
+                ($ReleaseContent -match "needs\.formal-verification\.result\s*==\s*'success'")
+            $hasPublishGate = ($ReleaseContent -match 'needs:\s*\[gatekeeper,\s*security-analysis,\s*docs-generation,\s*ci,\s*formal-verification\]')
+            if (-not ($hasWorkflowCall -and $hasFormalJob -and $hasGatekeeperGate -and $hasPublishGate)) {
+                $violations.Add('.github/workflows/release.yml [M6.10] release.yml must invoke formal-verification.yml via workflow_call and gate gatekeeper and publish-module on its success.')
+            }
+            if ($ReleaseContent -notmatch '"\$PROCEED_WITH_RELEASE"\s*==\s*"true"\s*&&\s*"\$MODULE_PUBLISH_RESULT"\s*==\s*"success"\s*&&\s*"\$DOCKER_BUILD_RESULT"\s*==\s*"success"') {
+                $violations.Add(".github/workflows/release.yml [M6.10] release.yml Release Summary must require DOCKER_BUILD_RESULT == 'success' before reporting SUCCESS.")
+            }
+            return $violations.ToArray()
+        }
     }
 
     Context -Name 'Codebase Compliance' -Fixture {
@@ -1099,6 +1143,15 @@ Describe -Name 'Workflow and Repository Hygiene Guardrails (M6)' -Fixture {
             Test-Path -LiteralPath $dockerfile | Should -BeTrue
             $content = Get-Content -LiteralPath $dockerfile -Raw -Encoding utf8
             @(Get-DockerfileHygieneViolation -Content $content -Path 'Docker/Dockerfile') | Should -BeNullOrEmpty
+        }
+
+        It -Name 'Enforces release commit pinning, formal verification gating, and Docker summary integrity (M6.10)' -Test {
+            $publishContent = Get-Content -LiteralPath (Join-Path -Path $script:RepoRoot -ChildPath '.github/workflows/publish.yml') -Raw -Encoding utf8
+            $docsContent = Get-Content -LiteralPath (Join-Path -Path $script:RepoRoot -ChildPath '.github/workflows/powershell-docs.yml') -Raw -Encoding utf8
+            $releaseContent = Get-Content -LiteralPath (Join-Path -Path $script:RepoRoot -ChildPath '.github/workflows/release.yml') -Raw -Encoding utf8
+            $formalContent = Get-Content -LiteralPath (Join-Path -Path $script:RepoRoot -ChildPath '.github/workflows/formal-verification.yml') -Raw -Encoding utf8
+            $violations = @(Get-ReleasePipelineIntegrityViolation -PublishContent $publishContent -DocsContent $docsContent -ReleaseContent $releaseContent -FormalContent $formalContent)
+            $violations | Should -BeNullOrEmpty
         }
     }
 
@@ -1463,6 +1516,44 @@ $gitArgs = @('-C', $RepositoryPath, 'log', $RangeSpec, '--no-merges', '--encodin
 
             $commentOnly = "# curl -fsSL https://example.com"
             @(Get-WorkflowCurlTlsViolation -Content $commentOnly -Path 'wf.yml') | Should -BeNullOrEmpty
+        }
+
+        It -Name 'Detects release fast-forward drift, moving docs ref, missing formal gate, and Docker-blind summary (M6.10)' -Test {
+            $validPublish = 'echo "No version commit to push; keeping HEAD pinned at $(git rev-parse HEAD)."'
+            $validDocs = "ref: `${{ github.event_name == 'pull_request' && github.ref || github.sha }}"
+            $validFormal = "on:`n  workflow_dispatch:`n  workflow_call:`n"
+            $validRelease = @'
+jobs:
+  formal-verification:
+    uses: ./.github/workflows/formal-verification.yml
+  gatekeeper:
+    needs: [ci, security-analysis, formal-verification]
+    if: needs.ci.result == 'success' && needs.security-analysis.result == 'success' && needs.formal-verification.result == 'success'
+  publish-module:
+    needs: [gatekeeper, security-analysis, docs-generation, ci, formal-verification]
+  release-summary:
+    steps:
+      - run: |
+          if [[ "$PROCEED_WITH_RELEASE" == "true" && "$MODULE_PUBLISH_RESULT" == "success" && "$DOCKER_BUILD_RESULT" == "success" ]]; then
+            echo ok
+          fi
+'@
+            @(Get-ReleasePipelineIntegrityViolation -PublishContent $validPublish -DocsContent $validDocs -ReleaseContent $validRelease -FormalContent $validFormal) | Should -BeNullOrEmpty
+
+            $driftPublish = 'git merge --ff-only "origin/$REF_NAME"'
+            @(Get-ReleasePipelineIntegrityViolation -PublishContent $driftPublish -DocsContent $validDocs -ReleaseContent $validRelease -FormalContent $validFormal) | Should -Match -RegularExpression '\[M6\.10\].*fast-forward'
+
+            $movingDocs = "ref: `${{ github.event_name == 'pull_request' && github.ref || (github.head_ref || github.ref_name) }}"
+            @(Get-ReleasePipelineIntegrityViolation -PublishContent $validPublish -DocsContent $movingDocs -ReleaseContent $validRelease -FormalContent $validFormal) | Should -Match -RegularExpression '\[M6\.10\].*github\.sha'
+
+            $noWorkflowCallFormal = "on:`n  workflow_dispatch:`n"
+            @(Get-ReleasePipelineIntegrityViolation -PublishContent $validPublish -DocsContent $validDocs -ReleaseContent $validRelease -FormalContent $noWorkflowCallFormal) | Should -Match -RegularExpression '\[M6\.10\].*formal-verification\.yml'
+
+            $missingGatekeeperFormal = $validRelease -replace 'needs: \[ci, security-analysis, formal-verification\]', 'needs: [ci, security-analysis]'
+            @(Get-ReleasePipelineIntegrityViolation -PublishContent $validPublish -DocsContent $validDocs -ReleaseContent $missingGatekeeperFormal -FormalContent $validFormal) | Should -Match -RegularExpression '\[M6\.10\].*formal-verification\.yml'
+
+            $dockerBlindRelease = $validRelease -replace ' && "\$DOCKER_BUILD_RESULT" == "success"', ''
+            @(Get-ReleasePipelineIntegrityViolation -PublishContent $validPublish -DocsContent $validDocs -ReleaseContent $dockerBlindRelease -FormalContent $validFormal) | Should -Match -RegularExpression '\[M6\.10\].*DOCKER_BUILD_RESULT'
         }
     }
 }

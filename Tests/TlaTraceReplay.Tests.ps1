@@ -727,7 +727,8 @@ Describe -Name 'TLA+ Execution-Path Trace Replay' -Fixture {
             $releaseYml = Get-Content -LiteralPath (Join-Path -Path $repoRoot -ChildPath '.github/workflows/release.yml') -Raw
             $publishYml = Get-Content -LiteralPath (Join-Path -Path $repoRoot -ChildPath '.github/workflows/publish.yml') -Raw
 
-            $releaseYml | Should -Match -RegularExpression 'needs:\s*\[gatekeeper,\s*security-analysis,\s*docs-generation,\s*ci\]'
+            $releaseYml | Should -Match -RegularExpression 'needs:\s*\[gatekeeper,\s*security-analysis,\s*docs-generation,\s*ci,\s*formal-verification\]'
+            $releaseYml | Should -Match -RegularExpression "needs\.formal-verification\.result\s*==\s*'success'"
             $releaseYml | Should -Match -RegularExpression "needs\.docs-generation\.result\s*==\s*'success'"
             $publishYml | Should -Match -RegularExpression '(?s)WhatIf\s*=\s*\$true.*?Publish-Module\s+@publishSplat'
             $publishYml | Should -Match -RegularExpression 'target_commitish:'

@@ -328,8 +328,7 @@ jobs:
           git fetch origin "+refs/heads/$REF_NAME:refs/remotes/origin/$REF_NAME"
           AHEAD_COUNT=$(git rev-list --count "origin/$REF_NAME..HEAD")
           if [[ "$AHEAD_COUNT" -eq 0 ]]; then
-            echo "No version commit to push; advancing HEAD to origin/$REF_NAME."
-            git merge --ff-only "origin/$REF_NAME"
+            echo "No version commit to push; keeping HEAD pinned at $(git rev-parse HEAD)."
           else
             git pull --rebase origin "$REF_NAME"
             git push origin "HEAD:$REF_NAME"

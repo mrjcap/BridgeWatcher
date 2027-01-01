@@ -14,9 +14,9 @@
         $script:composeContent = Get-Content -Path $script:composePath -Raw
     }
 
-    It -Name 'Requires CI and security-analysis success before gatekeeper commits changelog and resumes untagged releases' -Test {
-        $script:releaseContent | Should -Match -RegularExpression "needs:\s*\[ci,\s*security-analysis\]"
-        $script:releaseContent | Should -Match -RegularExpression "if:\s*needs\.ci\.result\s*==\s*'success'\s*&&\s*needs\.security-analysis\.result\s*==\s*'success'"
+    It -Name 'Requires CI, security-analysis, and formal-verification success before gatekeeper commits changelog and resumes untagged releases' -Test {
+        $script:releaseContent | Should -Match -RegularExpression "needs:\s*\[ci,\s*security-analysis,\s*formal-verification\]"
+        $script:releaseContent | Should -Match -RegularExpression "if:\s*needs\.ci\.result\s*==\s*'success'\s*&&\s*needs\.security-analysis\.result\s*==\s*'success'\s*&&\s*needs\.formal-verification\.result\s*==\s*'success'"
         $script:releaseContent | Should -Match -RegularExpression 'refs/tags/v\$NEXT_VERSION'
     }
 
@@ -112,7 +112,7 @@
 
     It -Name 'Integrates upstream branch changes without --force-with-lease in powershell-docs.yml' -Test {
         $script:docsContent | Should -Not -Match -RegularExpression '--force-with-lease'
-        $script:docsContent | Should -Match -RegularExpression "ref:\s*\$\{\{\s*github\.event_name\s*==\s*'pull_request'\s*&&\s*github\.ref\s*\|\|\s*\(github\.head_ref\s*\|\|\s*github\.ref_name\)\s*\}\}"
+        $script:docsContent | Should -Match -RegularExpression "ref:\s*\$\{\{\s*github\.event_name\s*==\s*'pull_request'\s*&&\s*github\.ref\s*\|\|\s*github\.sha\s*\}\}"
         $script:docsContent | Should -Match -RegularExpression 'git pull --rebase origin "\$BRANCH_NAME"'
         $script:docsContent | Should -Match -RegularExpression 'git push origin "HEAD:\$BRANCH_NAME"'
     }

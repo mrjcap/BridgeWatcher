@@ -96,7 +96,8 @@ Detailed controls live in [SECURITY-REQUIREMENTS.md](SECURITY-REQUIREMENTS.md),
   `readonly-locks`) on an `--internal` Docker network with an ephemeral ECDSA CA and zero internet access.
 - **Two-stage Greek releases:** Releases flow through `Prepare Release PR` (promoting Greek `CHANGELOG.md`
   entries, bumping `BridgeWatcher.psd1`, regenerating `docs/cmdlets/*.md`) followed by `Release Orchestrator`
-  (gating on CI + security analysis before tagging, GitHub Release, PowerShell Gallery, and Docker Hub).
+  (gating on CI, security analysis, and formal verification before tagging, GitHub Release, PowerShell
+  Gallery, and Docker Hub).
 
 ## 6. Explicit non-goals and trade-offs
 
